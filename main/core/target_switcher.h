@@ -1,5 +1,5 @@
 /*
- * target_switcher.h -- Detects RAlt+F1-F4 combos and manages active target.
+ * target_switcher.h -- Detects LAlt+1-4 combos and manages active target.
  *
  * Pure logic module with no hardware dependencies. Receives keyboard reports
  * and determines whether they are target-switch combos. Tracks the active
@@ -23,14 +23,16 @@ typedef void (*target_switch_cb_t)(uint8_t old_target, uint8_t new_target,
                                    void *ctx);
 
 /*
- * Initialize the target switcher. Resets active target to 0.
+ * Initialize the target switcher.
+ * initial_target: starting target index (restored from NVS on boot)
  * on_switch: optional callback for switch notifications (may be NULL)
  * ctx: passed to callback
  */
-void target_switcher_init(target_switch_cb_t on_switch, void *ctx);
+void target_switcher_init(uint8_t initial_target, target_switch_cb_t on_switch,
+                          void *ctx);
 
 /*
- * Check a keyboard report for RAlt+F1-F4 combo.
+ * Check a keyboard report for LAlt+1-4 combo.
  *
  * Returns true if the report was consumed (it was a switch combo).
  * Returns false if the report should be forwarded normally.

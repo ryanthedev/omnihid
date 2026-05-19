@@ -4,7 +4,7 @@
  * The bridge is the central routing module. Adapters call hid_bridge_on_keyboard()
  * and hid_bridge_on_mouse() directly from their receive callbacks. The bridge
  * checks each keyboard report against the target switcher: switch combos
- * (RAlt+F1-F4) are consumed and trigger a zero-report release to the old target;
+ * (LAlt+1-4) are consumed and trigger a zero-report release to the old target;
  * all other reports are forwarded to the currently active target. Mouse events
  * always pass through without interception.
  *
@@ -28,15 +28,16 @@
  * output: pointer to a filled hid_output_port_t struct owned by the adapter.
  *         The bridge stores this pointer and uses it for all sends.
  *         May be NULL (bridge will silently drop events -- useful for testing).
+ * initial_target: active target slot restored from NVS (0-3).
  *
- * Also resets the target switcher to its initial state (active target = 0).
+ * Also initializes the target switcher starting at initial_target.
  */
-void hid_bridge_init(const hid_output_port_t *output);
+void hid_bridge_init(const hid_output_port_t *output, uint8_t initial_target);
 
 /*
  * Process a keyboard report received from the input adapter.
  *
- * If the report is a RAlt+F1-F4 combo:
+ * If the report is a LAlt+1-4 combo:
  *   - The combo is consumed (not forwarded)
  *   - A zero keyboard report and zero mouse report are sent to the old target
  *   - The active target is updated
