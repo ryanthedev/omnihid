@@ -8,9 +8,12 @@
  *   1. Erase + init NVS (dev mode: always start clean to clear stale bonds)
  *   2. Create BLE HID adapter (handles all BLE init internally)
  *   3. Init HID bridge with BLE adapter's output port
+ *   4. Init USB Host HID adapter (starts background tasks for USB events)
  *
- * After init, the NimBLE host task runs independently. The bridge is called
- * by input adapters (USB Host, added in Phase 4) when HID reports arrive.
+ * After init, three FreeRTOS tasks run independently:
+ *   - NimBLE host task (BLE output)
+ *   - USB lib task + HID background task + USB event task (USB input)
+ * The bridge is called by the USB adapter when keyboard reports arrive.
  */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -18,6 +21,7 @@
 #include "nvs_flash.h"
 
 #include "adapters/ble_hid_adapter.h"
+#include "adapters/usb_hid_adapter.h"
 #include "core/hid_bridge.h"
 
 #define TAG "omnihid"
@@ -43,8 +47,16 @@ void app_main(void)
      * keyboard/mouse event. */
     hid_bridge_init(&ble_port);
 
-    ESP_LOGI(TAG, "OmniHID ready -- advertising as \"OmniHID\"");
+    /* Step 4: Init USB Host HID adapter.
+     * Starts three background tasks: usb_lib_task (USB bus events),
+     * HID background task (HID class events, created internally by
+     * hid_host_install), and usb_event_task (device open/start).
+     * Keyboard reports from the Cyboard arrive in the HID background task
+     * and are forwarded to the bridge via hid_bridge_on_keyboard(). */
+    usb_hid_adapter_init();
 
-    /* app_main may return; the NimBLE host task keeps the system running.
-     * USB Host adapter (Phase 4) will be added here alongside the BLE adapter. */
+    ESP_LOGI(TAG, "OmniHID ready -- BLE advertising + USB Host active");
+
+    /* app_main may return; all work happens in background tasks:
+     *   NimBLE host task, usb_lib_task, HID background task, usb_event_task */
 }

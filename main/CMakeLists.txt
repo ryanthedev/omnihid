@@ -3,6 +3,7 @@ idf_component_register(
           "core/target_switcher.c"
           "core/hid_bridge.c"
           "adapters/ble_hid_adapter.c"
+          "adapters/usb_hid_adapter.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_hid nvs_flash
+    REQUIRES esp_hid nvs_flash usb espressif__usb_host_hid
 )
