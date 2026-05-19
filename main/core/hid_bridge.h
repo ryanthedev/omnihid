@@ -1,0 +1,56 @@
+/*
+ * hid_bridge.h -- Routes HID input events to the active output target.
+ *
+ * The bridge is the central routing module. Adapters call hid_bridge_on_keyboard()
+ * and hid_bridge_on_mouse() directly from their receive callbacks. The bridge
+ * checks each keyboard report against the target switcher: switch combos
+ * (RAlt+F1-F4) are consumed and trigger a zero-report release to the old target;
+ * all other reports are forwarded to the currently active target. Mouse events
+ * always pass through without interception.
+ *
+ * No ESP-IDF includes -- compiles with plain gcc for host-based testing.
+ *
+ * Usage:
+ *   hid_bridge_init(&ble_output_port);
+ *   // ... from adapter callback:
+ *   hid_bridge_on_keyboard(&report);
+ *   hid_bridge_on_mouse(&report);
+ */
+#ifndef HID_BRIDGE_H
+#define HID_BRIDGE_H
+
+#include "core/hid_event.h"
+#include "ports/hid_output_port.h"
+
+/*
+ * Initialize the bridge.
+ *
+ * output: pointer to a filled hid_output_port_t struct owned by the adapter.
+ *         The bridge stores this pointer and uses it for all sends.
+ *         May be NULL (bridge will silently drop events -- useful for testing).
+ *
+ * Also resets the target switcher to its initial state (active target = 0).
+ */
+void hid_bridge_init(const hid_output_port_t *output);
+
+/*
+ * Process a keyboard report received from the input adapter.
+ *
+ * If the report is a RAlt+F1-F4 combo:
+ *   - The combo is consumed (not forwarded)
+ *   - A zero keyboard report and zero mouse report are sent to the old target
+ *   - The active target is updated
+ * Otherwise:
+ *   - The report is forwarded to the active target via the output port
+ */
+void hid_bridge_on_keyboard(const hid_keyboard_report_t *report);
+
+/*
+ * Process a mouse report received from the input adapter.
+ *
+ * Always forwarded to the active target via the output port. No combo
+ * interception -- mouse events are never switch triggers.
+ */
+void hid_bridge_on_mouse(const hid_mouse_report_t *report);
+
+#endif /* HID_BRIDGE_H */

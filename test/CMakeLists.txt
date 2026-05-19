@@ -12,14 +12,35 @@ target_include_directories(unity PUBLIC unity)
 # Project source directories
 set(MAIN_DIR "${CMAKE_SOURCE_DIR}/../main")
 
-# Test executable
-add_executable(omnihid_test
+# Core source files (shared across test executables)
+set(CORE_SOURCES
+    "${MAIN_DIR}/core/target_switcher.c"
+    "${MAIN_DIR}/core/hid_bridge.c"
+)
+
+# Common include path so #include "core/hid_event.h" works
+set(CORE_INCLUDES "${MAIN_DIR}")
+
+# test_target_switcher: Phase 1 tests
+add_executable(test_target_switcher
     test_target_switcher.c
     "${MAIN_DIR}/core/target_switcher.c"
 )
+target_include_directories(test_target_switcher PRIVATE ${CORE_INCLUDES})
+target_link_libraries(test_target_switcher PRIVATE unity)
 
-target_include_directories(omnihid_test PRIVATE
-    "${MAIN_DIR}"    # So #include "core/hid_event.h" works
+# test_hid_bridge: Phase 2 tests
+add_executable(test_hid_bridge
+    test_hid_bridge.c
+    ${CORE_SOURCES}
 )
+target_include_directories(test_hid_bridge PRIVATE ${CORE_INCLUDES})
+target_link_libraries(test_hid_bridge PRIVATE unity)
 
-target_link_libraries(omnihid_test PRIVATE unity)
+# Convenience target: run all tests
+add_custom_target(run_tests
+    COMMAND test_target_switcher
+    COMMAND test_hid_bridge
+    DEPENDS test_target_switcher test_hid_bridge
+    COMMENT "Running all omnihid tests"
+)
