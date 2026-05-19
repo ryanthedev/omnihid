@@ -241,6 +241,15 @@ static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report
         return 0;
     }
 
+    /* Log at INFO to show the BLE end of the pipeline in serial monitor.
+     * Paired with the USB adapter's "USB received" log, this confirms the
+     * full path: USB report received → bridge → BLE send. */
+    ESP_LOGI(TAG, "BLE send: target=%u mod=0x%02x keys=[%02x %02x %02x %02x %02x %02x]",
+             target,
+             report->modifiers,
+             report->keys[0], report->keys[1], report->keys[2],
+             report->keys[3], report->keys[4], report->keys[5]);
+
     esp_err_t err = esp_hidd_dev_input_set(s_hid_dev, 0, 1,
                                             (uint8_t *)report,
                                             sizeof(hid_keyboard_report_t));

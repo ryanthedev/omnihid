@@ -130,7 +130,9 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
         report.reserved  = 0;
         memcpy(report.keys, kb->key, sizeof(report.keys));
 
-        ESP_LOGD(TAG, "keyboard report: mod=0x%02x keys=[%02x %02x %02x %02x %02x %02x]",
+        /* Log at INFO so the full pipeline is visible in serial monitor.
+         * Shows the USB-received report before it enters the bridge. */
+        ESP_LOGI(TAG, "USB received: mod=0x%02x keys=[%02x %02x %02x %02x %02x %02x]",
                  report.modifiers,
                  report.keys[0], report.keys[1], report.keys[2],
                  report.keys[3], report.keys[4], report.keys[5]);
@@ -147,6 +149,15 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
          * HID_HOST_DRIVER_EVENT_CONNECTED and the device re-opens. */
         ESP_LOGI(TAG, "USB HID device disconnected (protocol=%s)",
                  s_proto_names[params.proto]);
+
+        /* Send a zero keyboard report before closing so the BLE host releases
+         * any keys that were held when the USB device was unplugged.
+         * Must happen before hid_host_device_close() to avoid referencing the
+         * handle after it is freed. */
+        if (params.proto == HID_PROTOCOL_KEYBOARD) {
+            hid_keyboard_report_t zero = { 0 };
+            hid_bridge_on_keyboard(&zero);
+        }
 
         err = hid_host_device_close(handle);
         if (err != ESP_OK) {
