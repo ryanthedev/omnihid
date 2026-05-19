@@ -27,7 +27,6 @@ static const hid_output_port_t *s_output;
  */
 static void bridge_on_switch(uint8_t old_target, uint8_t new_target, void *ctx)
 {
-    (void)new_target;
     (void)ctx;
 
     if (s_output == NULL) {
@@ -43,6 +42,12 @@ static void bridge_on_switch(uint8_t old_target, uint8_t new_target, void *ctx)
     hid_mouse_report_t zero_mouse;
     memset(&zero_mouse, 0, sizeof(zero_mouse));
     s_output->send_mouse(old_target, &zero_mouse, s_output->ctx);
+
+    /* Notify adapter of target switch (e.g., to update connection parameters).
+     * Called after zero-reports so old target has released keys before params change. */
+    if (s_output->on_target_switch != NULL) {
+        s_output->on_target_switch(old_target, new_target, s_output->ctx);
+    }
 }
 
 void hid_bridge_init(const hid_output_port_t *output)
