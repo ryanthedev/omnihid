@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>omnihid_v1.0.0 --status</title>
+    <style>
+        :root {
+            --bg: #0c0c0c;
+            --fg: #dcdcdc;
+            --accent: #33ff33; /* Terminal Green */
+            --subtle: #444;
+            --cyan: #00ffff;
+            --yellow: #ffcc00;
+            --font-mono: 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'Liberation Mono', 'Courier New', monospace;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background-color: var(--bg);
+            color: var(--fg);
+            font-family: var(--font-mono);
+            line-height: 1.5;
+            padding: 2rem;
+            display: flex;
+            justify-content: center;
+        }
+
+        .terminal-container {
+            max-width: 900px;
+            width: 100%;
+            border: 1px solid var(--subtle);
+            box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+            background: #111;
+        }
+
+        .terminal-header {
+            background: #222;
+            padding: 0.5rem 1rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid var(--subtle);
+        }
+
+        .dots {
+            display: flex;
+            gap: 6px;
+        }
+
+        .dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: var(--subtle);
+        }
+
+        .dot.red { background: #ff5f56; }
+        .dot.yellow { background: #ffbd2e; }
+        .dot.green { background: #27c93f; }
+
+        .terminal-content {
+            padding: 2rem;
+        }
+
+        /* --- Components --- */
+        .section {
+            margin-bottom: 3rem;
+        }
+
+        h1 {
+            font-size: 1.5rem;
+            color: var(--accent);
+            margin-bottom: 0.5rem;
+        }
+
+        .cursor {
+            display: inline-block;
+            width: 10px;
+            height: 1.2em;
+            background: var(--accent);
+            vertical-align: middle;
+            margin-left: 5px;
+            animation: blink 1s step-end infinite;
+        }
+
+        @keyframes blink {
+            from, to { opacity: 1; }
+            50% { opacity: 0; }
+        }
+
+        .tagline {
+            color: var(--cyan);
+            margin-bottom: 2rem;
+        }
+
+        .diagram {
+            font-size: 0.85rem;
+            line-height: 1.2;
+            color: var(--accent);
+            background: #000;
+            padding: 1.5rem;
+            border: 1px solid var(--subtle);
+            margin: 1.5rem 0;
+            overflow-x: auto;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 1.5rem;
+            margin-top: 1rem;
+        }
+
+        .panel {
+            border: 1px solid var(--subtle);
+            padding: 1rem;
+            background: #181818;
+        }
+
+        .panel h2 {
+            font-size: 0.9rem;
+            text-transform: uppercase;
+            color: var(--cyan);
+            margin-bottom: 0.75rem;
+            border-bottom: 1px solid var(--subtle);
+            padding-bottom: 0.25rem;
+        }
+
+        .panel ul {
+            list-style: none;
+        }
+
+        .panel li {
+            font-size: 0.85rem;
+            margin-bottom: 0.4rem;
+        }
+
+        .panel li::before {
+            content: "> ";
+            color: var(--accent);
+        }
+
+        .log-box {
+            background: #000;
+            padding: 1rem;
+            border: 1px dashed var(--subtle);
+            font-size: 0.8rem;
+            color: #888;
+        }
+
+        .log-line .ts { color: #555; }
+        .log-line .level { font-weight: bold; }
+        .log-line.info .level { color: var(--cyan); }
+        .log-line.warn .level { color: var(--yellow); }
+        .log-line.success .level { color: var(--accent); }
+
+        .cta {
+            margin-top: 2rem;
+            text-align: right;
+        }
+
+        .cta a {
+            color: var(--bg);
+            background: var(--accent);
+            text-decoration: none;
+            padding: 0.5rem 1rem;
+            font-weight: bold;
+        }
+
+        .cta a:hover {
+            background: var(--fg);
+        }
+
+        @media (max-width: 600px) {
+            body { padding: 1rem; }
+            h1 { font-size: 1.2rem; }
+        }
+    </style>
+</head>
+<body>
+
+    <div class="terminal-container">
+        <div class="terminal-header">
+            <div class="dots">
+                <div class="dot red"></div>
+                <div class="dot yellow"></div>
+                <div class="dot green"></div>
+            </div>
+            <div style="font-size: 0.7rem; color: #666;">ssh root@omnihid.local</div>
+        </div>
+
+        <div class="terminal-content">
+            
+            <section class="section">
+                <h1>OMNIHID_V1.0.0<span class="cursor"></span></h1>
+                <div class="tagline">Bluetooth HID Multiplexer for Power Users</div>
+                <p>One keyboard. One mouse. Four machines. Seamless switching with zero reconnect delay.</p>
+            </section>
+
+            <section class="section">
+                <div class="diagram">
+   [INPUT]              [BRIDGE]              [OUTPUT]
+   +-------+           +----------+          +----------+
+   | USB   | --------> | ESP32-S3 | -------> | Target A |
+   | BT    |           |          |  |       +----------+
+   +-------+           +----------+  |       | Target B |
+                           |         |       +----------+
+                     [SWITCH COMBO]  |-----> | Target C |
+                     (R_ALT + F1-4)          +----------+
+                                             | Target D |
+                                             +----------+
+                </div>
+            </section>
+
+            <section class="section">
+                <div class="grid">
+                    <div class="panel">
+                        <h2>Hardware</h2>
+                        <ul>
+                            <li>MCU: ESP32-S3</li>
+                            <li>USB Host Library</li>
+                            <li>NimBLE BT Stack</li>
+                            <li>WS2812 Status LED</li>
+                        </ul>
+                    </div>
+                    <div class="panel">
+                        <h2>Protocols</h2>
+                        <ul>
+                            <li>USB HID (Boot)</li>
+                            <li>BLE HOGP (GATT)</li>
+                            <li>NVS Persistence</li>
+                            <li>Sub-10ms Latency</li>
+                        </ul>
+                    </div>
+                    <div class="panel">
+                        <h2>Features</h2>
+                        <ul>
+                            <li>4-Way Switching</li>
+                            <li>Dual-Role BLE</li>
+                            <li>Bonding Store</li>
+                            <li>Hot-Swap Support</li>
+                        </ul>
+                    </div>
+                </div>
+            </section>
+
+            <section class="section">
+                <div class="log-box">
+                    <div class="log-line info"><span class="ts">[00:04:12]</span> <span class="level">INFO:</span> USB HID Keyboard connected</div>
+                    <div class="log-line info"><span class="ts">[00:04:15]</span> <span class="level">INFO:</span> Advertising as OmniHID...</div>
+                    <div class="log-line success"><span class="ts">[00:04:22]</span> <span class="level">SUCCESS:</span> Connected to "MacBook Pro" (Target 1)</div>
+                    <div class="log-line success"><span class="ts">[00:04:30]</span> <span class="level">SUCCESS:</span> Connected to "Gaming Rig" (Target 2)</div>
+                    <div class="log-line warn"><span class="ts">[00:04:45]</span> <span class="level">SWITCH:</span> Executing target change [1 -> 2]</div>
+                    <div class="log-line info"><span class="ts">[00:04:45]</span> <span class="level">INFO:</span> Keyboard release all sent to T1</div>
+                    <div class="log-line success"><span class="ts">[00:04:45]</span> <span class="level">DONE:</span> Target 2 active (7.5ms interval)</div>
+                </div>
+            </section>
+
+            <div class="cta">
+                <a href="https://github.com/example/omnihid">FORK_PROJECT</a>
+            </div>
+
+        </div>
+    </div>
+
+</body>
+</html>
