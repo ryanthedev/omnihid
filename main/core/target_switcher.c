@@ -1,11 +1,11 @@
 /*
- * target_switcher.c -- Detects RAlt+F1-F4 combos and manages active target.
+ * target_switcher.c -- Detects LAlt+F1-F4 combos and manages active target.
  *
- * Detection logic (from DESIGN.md):
- *   1. If Right Alt modifier bit is NOT set, forward (return false)
+ * Detection logic:
+ *   1. If Left Alt modifier bit is NOT set, forward (return false)
  *   2. Scan all 6 key slots for F1-F4 (0x3A-0x3D)
  *   3. If found: compute target index, update state, invoke callback, consume
- *   4. If not found: forward (RAlt held for other combos)
+ *   4. If not found: forward (LAlt held for other combos)
  */
 #include "core/target_switcher.h"
 
@@ -23,16 +23,14 @@ void target_switcher_init(target_switch_cb_t on_switch, void *ctx)
 
 bool target_switcher_check_and_consume(const hid_keyboard_report_t *report)
 {
-    /* Check for Right Alt held */
-    if ((report->modifiers & HID_MOD_RIGHT_ALT) == 0) {
+    if ((report->modifiers & HID_MOD_LEFT_ALT) == 0) {
         return false;
     }
 
-    /* Right Alt is held -- scan key array for F1-F4 */
     for (int i = 0; i < 6; i++) {
         uint8_t key = report->keys[i];
-        if (key >= HID_KEY_F1 && key <= HID_KEY_F4) {
-            uint8_t new_target = key - HID_KEY_F1;
+        if (key >= HID_KEY_1 && key <= HID_KEY_4) {
+            uint8_t new_target = key - HID_KEY_1;
             if (new_target != s_active_target) {
                 uint8_t old_target = s_active_target;
                 s_active_target = new_target;
@@ -40,11 +38,10 @@ bool target_switcher_check_and_consume(const hid_keyboard_report_t *report)
                     s_on_switch(old_target, new_target, s_cb_ctx);
                 }
             }
-            return true;  /* Consumed -- combo detected */
+            return true;
         }
     }
 
-    /* Right Alt held but no F1-F4 found -- forward normally */
     return false;
 }
 

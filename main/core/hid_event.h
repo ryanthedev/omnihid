@@ -21,11 +21,11 @@
 #define HID_MOD_RIGHT_ALT   (1 << 6)
 #define HID_MOD_RIGHT_GUI   (1 << 7)
 
-/* ---------- HID usage codes for function keys ---------- */
-#define HID_KEY_F1  0x3A
-#define HID_KEY_F2  0x3B
-#define HID_KEY_F3  0x3C
-#define HID_KEY_F4  0x3D
+/* ---------- HID usage codes for target switching ---------- */
+#define HID_KEY_1   0x1E
+#define HID_KEY_2   0x1F
+#define HID_KEY_3   0x20
+#define HID_KEY_4   0x21
 
 /* ---------- Keyboard boot report (8 bytes) ---------- */
 typedef struct {

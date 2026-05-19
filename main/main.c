@@ -28,11 +28,13 @@
 
 void app_main(void)
 {
-    /* Step 1: Erase NVS on boot during development to clear stale BLE bonds.
-     * Remove nvs_flash_erase() before production to preserve pairing history. */
-    ESP_LOGW(TAG, "erasing NVS (dev mode)");
-    ESP_ERROR_CHECK(nvs_flash_erase());
-    ESP_ERROR_CHECK(nvs_flash_init());
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "NVS partition corrupt — erasing");
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
 
     /* Step 2: Create BLE HID adapter.
      * Encapsulates BT controller init, NimBLE host, GAP, HIDD service.

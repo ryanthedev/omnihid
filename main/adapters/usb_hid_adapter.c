@@ -91,14 +91,7 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
 
     switch (event) {
     case HID_HOST_INTERFACE_EVENT_INPUT_REPORT: {
-        /* Only process boot-protocol keyboard reports.
-         * Mouse and generic devices are ignored in Phase 4. */
-        if (params.sub_class != HID_SUBCLASS_BOOT_INTERFACE ||
-            params.proto != HID_PROTOCOL_KEYBOARD) {
-            break;
-        }
-
-        uint8_t data[8] = { 0 };
+        uint8_t data[64] = { 0 };
         size_t  data_len = 0;
 
         err = hid_host_device_get_raw_input_report_data(handle, data,
@@ -110,36 +103,93 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             break;
         }
 
-        /* Boot keyboard report must be exactly 8 bytes:
-         *   byte 0: modifiers, byte 1: reserved, bytes 2-7: key codes */
-        if (data_len < sizeof(hid_keyboard_input_report_boot_t)) {
-            ESP_LOGW(TAG, "short keyboard report: %u bytes (expected %u)",
-                     (unsigned)data_len,
-                     (unsigned)sizeof(hid_keyboard_input_report_boot_t));
-            break;
+        if (params.sub_class == HID_SUBCLASS_BOOT_INTERFACE &&
+            params.proto == HID_PROTOCOL_KEYBOARD) {
+            if (data_len < sizeof(hid_keyboard_input_report_boot_t)) {
+                ESP_LOGW(TAG, "short keyboard report: %u bytes (expected %u)",
+                         (unsigned)data_len,
+                         (unsigned)sizeof(hid_keyboard_input_report_boot_t));
+                break;
+            }
+
+            const hid_keyboard_input_report_boot_t *kb =
+                (const hid_keyboard_input_report_boot_t *)data;
+
+            hid_keyboard_report_t report;
+            report.modifiers = kb->modifier.val;
+            report.reserved  = 0;
+            memcpy(report.keys, kb->key, sizeof(report.keys));
+
+            hid_bridge_on_keyboard(&report);
+        } else if (data_len >= 4) {
+            /* Cyboard sends 6-byte reports with a report ID prefix:
+             *   byte 0: report ID (0x02 = mouse)
+             *   byte 1: buttons
+             *   byte 2: X (signed)
+             *   byte 3: Y (signed)
+             *   byte 4: vertical wheel (signed)
+             *   byte 5: horizontal pan (signed)
+             * For devices without a report ID, byte 0 is buttons directly. */
+            int off = 0;
+            if (data_len >= 5 && (data[0] == 0x01 || data[0] == 0x02 || data[0] == 0x03)) {
+                off = 1;
+            }
+
+            int8_t raw_x     = (int8_t)data[off + 1];
+            int8_t raw_y     = (int8_t)data[off + 2];
+            int8_t raw_wheel = (data_len > (size_t)(off + 3)) ? (int8_t)data[off + 3] : 0;
+
+            /* Mouse acceleration: slow moves stay precise, fast moves amplify.
+             * speed = magnitude of raw movement vector
+             * factor = base + speed * gain, ramping from ~3x to ~15x */
+            int abs_x = raw_x < 0 ? -raw_x : raw_x;
+            int abs_y = raw_y < 0 ? -raw_y : raw_y;
+            int speed = (abs_x > abs_y) ? abs_x + (abs_y >> 1)
+                                        : abs_y + (abs_x >> 1);
+
+            int factor;
+            if (speed <= 1)      factor = 2;
+            else if (speed <= 3) factor = 1 + (speed - 1) * 2;
+            else if (speed <= 8) factor = 5 + (speed - 3);
+            else                 factor = 12 + (speed - 8);
+            if (factor > 20) factor = 20;
+
+            int16_t scaled_x = (int16_t)raw_x * factor;
+            int16_t scaled_y = (int16_t)raw_y * factor;
+
+            if (scaled_x > 127) scaled_x = 127;
+            if (scaled_x < -128) scaled_x = -128;
+            if (scaled_y > 127) scaled_y = 127;
+            if (scaled_y < -128) scaled_y = -128;
+
+            static int16_t wheel_accum = 0;
+
+            /* Accumulate wheel ticks; only emit when threshold reached */
+            wheel_accum += raw_wheel;
+            int8_t emit_wheel = 0;
+            if (wheel_accum >= 4) {
+                emit_wheel = 1;
+                wheel_accum -= 4;
+            } else if (wheel_accum <= -4) {
+                emit_wheel = -1;
+                wheel_accum += 4;
+            }
+
+            hid_mouse_report_t mouse;
+            mouse.buttons = data[off];
+            mouse.x       = (int8_t)scaled_x;
+            mouse.y       = (int8_t)scaled_y;
+            mouse.wheel   = emit_wheel;
+
+            if (mouse.buttons || mouse.x || mouse.y || mouse.wheel) {
+                hid_bridge_on_mouse(&mouse);
+            }
+        } else if (data_len > 0) {
+            ESP_LOGI(TAG, "USB iface %u: len=%u data=[%02x %02x %02x]",
+                     params.iface_num, (unsigned)data_len,
+                     data[0], data_len > 1 ? data[1] : 0,
+                     data_len > 2 ? data[2] : 0);
         }
-
-        const hid_keyboard_input_report_boot_t *kb =
-            (const hid_keyboard_input_report_boot_t *)data;
-
-        /* Convert USB boot report to our portable hid_keyboard_report_t.
-         * modifier.val extracts all 8 modifier bits as a plain byte,
-         * matching our modifiers field without bitfield dependency. */
-        hid_keyboard_report_t report;
-        report.modifiers = kb->modifier.val;
-        report.reserved  = 0;
-        memcpy(report.keys, kb->key, sizeof(report.keys));
-
-        /* Log at INFO so the full pipeline is visible in serial monitor.
-         * Shows the USB-received report before it enters the bridge. */
-        ESP_LOGI(TAG, "USB received: mod=0x%02x keys=[%02x %02x %02x %02x %02x %02x]",
-                 report.modifiers,
-                 report.keys[0], report.keys[1], report.keys[2],
-                 report.keys[3], report.keys[4], report.keys[5]);
-
-        /* Forward to bridge. Bridge applies target switching and routes to
-         * the active output adapter (BLE). Called directly -- no extra queue. */
-        hid_bridge_on_keyboard(&report);
         break;
     }
 

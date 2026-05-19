@@ -22,6 +22,9 @@ CONFIG_BT_NIMBLE_SVC_GAP_APPEARANCE=0x03c1
 # Security
 CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
 
+# Persist bonds to NVS so auto-reconnect survives reboot
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+
 # Partition table (BLE needs more space)
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 
@@ -30,6 +33,9 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 
 # Console: UART primary (dead COM) + USB-Serial-JTAG secondary (works for us)
 # Don't set CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG — the secondary path captures logs earlier
+
+# USB Hub support (required for powered hub between ESP32 and keyboard)
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
 
 # Logging
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y

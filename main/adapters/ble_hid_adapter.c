@@ -533,9 +533,13 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
                  desc.peer_id_addr.val[1], desc.peer_id_addr.val[0],
                  desc.peer_id_addr.type);
 
-        /* Apply inactive connection parameters by default; on_target_switch will
-         * promote the active target to low-latency params. */
-        apply_conn_params(event->connect.conn_handle, false);
+        apply_conn_params(event->connect.conn_handle, true);
+
+        /* Initiate security so macOS can read the encrypted HID service */
+        rc = ble_gap_security_initiate(event->connect.conn_handle);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "security_initiate failed rc=%d", rc);
+        }
 
         /* Continue advertising if more slots remain */
         if (count_connected() < BLE_MAX_SLOTS) {
@@ -544,6 +548,24 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
             ESP_LOGI(TAG, "all %d slots filled, advertising stopped", BLE_MAX_SLOTS);
         }
         break;
+
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        ESP_LOGI(TAG, "GAP ENC_CHANGE: conn=%u status=%d",
+                 event->enc_change.conn_handle, event->enc_change.status);
+        if (event->enc_change.status != 0) {
+            ESP_LOGE(TAG, "encryption failed -- disconnecting");
+            ble_gap_terminate(event->enc_change.conn_handle,
+                              BLE_ERR_REM_USER_CONN_TERM);
+        }
+        break;
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING:
+        /* Delete old bond and allow re-pairing */
+        rc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
+        if (rc == 0) {
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
 
     case BLE_GAP_EVENT_DISCONNECT:
         slot = find_slot_by_conn(event->disconnect.conn.conn_handle);
@@ -598,13 +620,6 @@ static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report
         /* Target not connected or handle not resolved -- drop silently */
         return 0;
     }
-
-    ESP_LOGI(TAG, "BLE send KB: target=%u conn=%u mod=0x%02x "
-             "keys=[%02x %02x %02x %02x %02x %02x]",
-             target, conn_handle,
-             report->modifiers,
-             report->keys[0], report->keys[1], report->keys[2],
-             report->keys[3], report->keys[4], report->keys[5]);
 
     struct os_mbuf *om = ble_hs_mbuf_from_flat((const void *)report,
                                                 sizeof(hid_keyboard_report_t));
@@ -664,20 +679,7 @@ static int ble_send_mouse(uint8_t target, const hid_mouse_report_t *report,
 static void ble_on_target_switch(uint8_t old_target, uint8_t new_target, void *ctx)
 {
     (void)ctx;
-
     ESP_LOGI(TAG, "target switch: %u -> %u", old_target, new_target);
-
-    /* Demote old target to power-saving interval */
-    if (old_target < BLE_MAX_SLOTS &&
-        s_conn_handles[old_target] != BLE_HS_CONN_HANDLE_NONE) {
-        apply_conn_params(s_conn_handles[old_target], false);
-    }
-
-    /* Promote new target to low-latency interval */
-    if (new_target < BLE_MAX_SLOTS &&
-        s_conn_handles[new_target] != BLE_HS_CONN_HANDLE_NONE) {
-        apply_conn_params(s_conn_handles[new_target], true);
-    }
 }
 
 /* -------------------------------------------------------------------------

@@ -133,7 +133,7 @@ void test_DW_2_2_keyboard_uses_active_target_index(void)
     hid_bridge_init(&port);
 
     /* Switch to target 2 via RAlt+F3 */
-    hid_keyboard_report_t combo = make_kb(HID_MOD_RIGHT_ALT, HID_KEY_F3);
+    hid_keyboard_report_t combo = make_kb(HID_MOD_LEFT_ALT, HID_KEY_3);
     hid_bridge_on_keyboard(&combo);
 
     /* Now send a normal report -- should go to target 2 */
@@ -172,7 +172,7 @@ void test_DW_2_3_combo_not_forwarded(void)
     hid_bridge_init(&port);
 
     /* RAlt+F2 is a switch combo -- must not be forwarded as a keyboard report */
-    hid_keyboard_report_t combo = make_kb(HID_MOD_RIGHT_ALT, HID_KEY_F2);
+    hid_keyboard_report_t combo = make_kb(HID_MOD_LEFT_ALT, HID_KEY_2);
     hid_bridge_on_keyboard(&combo);
 
     /*
@@ -198,27 +198,27 @@ void test_DW_2_3_non_combo_forwarded(void)
     hid_bridge_init(&port);
 
     /* RAlt + 'A' (0x04) -- not a combo, must forward */
-    hid_keyboard_report_t report = make_kb(HID_MOD_RIGHT_ALT, 0x04);
+    hid_keyboard_report_t report = make_kb(HID_MOD_LEFT_ALT, 0x04);
     hid_bridge_on_keyboard(&report);
 
     TEST_ASSERT_EQUAL(1, m.keyboard_calls);
-    TEST_ASSERT_EQUAL_UINT8(HID_MOD_RIGHT_ALT, m.last_kb_report.modifiers);
+    TEST_ASSERT_EQUAL_UINT8(HID_MOD_LEFT_ALT, m.last_kb_report.modifiers);
     TEST_ASSERT_EQUAL_UINT8(0x04, m.last_kb_report.keys[0]);
 }
 
-void test_DW_2_3_left_alt_f1_not_consumed(void)
+void test_DW_2_3_non_switch_key_not_consumed(void)
 {
     mock_output_t m;
     hid_output_port_t port = make_port(&m);
     hid_bridge_init(&port);
 
-    /* Left Alt + F1 -- NOT a switch combo, must forward */
-    hid_keyboard_report_t report = make_kb(HID_MOD_LEFT_ALT, HID_KEY_F1);
+    /* LAlt + key outside 1-4 range -- not a combo, must forward */
+    hid_keyboard_report_t report = make_kb(HID_MOD_LEFT_ALT, 0x05);
     hid_bridge_on_keyboard(&report);
 
     TEST_ASSERT_EQUAL(1, m.keyboard_calls);
     TEST_ASSERT_EQUAL_UINT8(HID_MOD_LEFT_ALT, m.last_kb_report.modifiers);
-    TEST_ASSERT_EQUAL_UINT8(HID_KEY_F1, m.last_kb_report.keys[0]);
+    TEST_ASSERT_EQUAL_UINT8(0x05, m.last_kb_report.keys[0]);
 }
 
 /* ---- DW-2.4: switch sends zero-report to old target ---- */
@@ -230,7 +230,7 @@ void test_DW_2_4_switch_sends_zero_keyboard_to_old_target(void)
     hid_bridge_init(&port);
 
     /* Switch from target 0 to target 1 */
-    hid_keyboard_report_t combo = make_kb(HID_MOD_RIGHT_ALT, HID_KEY_F2);
+    hid_keyboard_report_t combo = make_kb(HID_MOD_LEFT_ALT, HID_KEY_2);
     hid_bridge_on_keyboard(&combo);
 
     /* Bridge must have sent a zero keyboard report to target 0 */
@@ -252,7 +252,7 @@ void test_DW_2_4_switch_sends_zero_mouse_to_old_target(void)
     hid_bridge_init(&port);
 
     /* Switch from target 0 to target 1 */
-    hid_keyboard_report_t combo = make_kb(HID_MOD_RIGHT_ALT, HID_KEY_F2);
+    hid_keyboard_report_t combo = make_kb(HID_MOD_LEFT_ALT, HID_KEY_2);
     hid_bridge_on_keyboard(&combo);
 
     /* Bridge must have sent a zero mouse report to target 0 */
@@ -270,7 +270,7 @@ void test_DW_2_4_zero_report_sent_before_forwarding_to_new_target(void)
     hid_bridge_init(&port);
 
     /* Switch from 0 to 2 */
-    hid_keyboard_report_t combo = make_kb(HID_MOD_RIGHT_ALT, HID_KEY_F3);
+    hid_keyboard_report_t combo = make_kb(HID_MOD_LEFT_ALT, HID_KEY_3);
     hid_bridge_on_keyboard(&combo);
 
     /* After the switch, send a normal report -- goes to new target 2 */
@@ -289,7 +289,7 @@ void test_DW_2_4_same_target_switch_no_zero_report(void)
     hid_bridge_init(&port);
 
     /* Switch to target 0 (already active) -- no actual switch occurs */
-    hid_keyboard_report_t combo = make_kb(HID_MOD_RIGHT_ALT, HID_KEY_F1);
+    hid_keyboard_report_t combo = make_kb(HID_MOD_LEFT_ALT, HID_KEY_1);
     hid_bridge_on_keyboard(&combo);
 
     /* No zero-report should be sent (callback only fires on actual change) */
@@ -322,7 +322,7 @@ void test_DW_2_5_mouse_forwarded_after_target_switch(void)
     hid_bridge_init(&port);
 
     /* Switch to target 3 */
-    hid_keyboard_report_t combo = make_kb(HID_MOD_RIGHT_ALT, HID_KEY_F4);
+    hid_keyboard_report_t combo = make_kb(HID_MOD_LEFT_ALT, HID_KEY_4);
     hid_bridge_on_keyboard(&combo);
 
     /* Reset call counts after switch to isolate mouse test */
@@ -373,7 +373,7 @@ int main(void)
     /* DW-2.3: combo consumption */
     RUN_TEST(test_DW_2_3_combo_not_forwarded);
     RUN_TEST(test_DW_2_3_non_combo_forwarded);
-    RUN_TEST(test_DW_2_3_left_alt_f1_not_consumed);
+    RUN_TEST(test_DW_2_3_non_switch_key_not_consumed);
 
     /* DW-2.4: zero-report on switch */
     RUN_TEST(test_DW_2_4_switch_sends_zero_keyboard_to_old_target);
