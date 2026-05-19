@@ -1,0 +1,48 @@
+/*
+ * hid_event.h -- HID report types matching USB boot protocol.
+ *
+ * These structs must compile with plain gcc (no ESP-IDF includes).
+ * Keyboard: 8 bytes per USB HID boot protocol.
+ * Mouse: 4 bytes per USB HID boot protocol.
+ */
+#ifndef HID_EVENT_H
+#define HID_EVENT_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* ---------- Modifier key bit masks (byte 0 of keyboard report) ---------- */
+#define HID_MOD_LEFT_CTRL   (1 << 0)
+#define HID_MOD_LEFT_SHIFT  (1 << 1)
+#define HID_MOD_LEFT_ALT    (1 << 2)
+#define HID_MOD_LEFT_GUI    (1 << 3)
+#define HID_MOD_RIGHT_CTRL  (1 << 4)
+#define HID_MOD_RIGHT_SHIFT (1 << 5)
+#define HID_MOD_RIGHT_ALT   (1 << 6)
+#define HID_MOD_RIGHT_GUI   (1 << 7)
+
+/* ---------- HID usage codes for function keys ---------- */
+#define HID_KEY_F1  0x3A
+#define HID_KEY_F2  0x3B
+#define HID_KEY_F3  0x3C
+#define HID_KEY_F4  0x3D
+
+/* ---------- Keyboard boot report (8 bytes) ---------- */
+typedef struct {
+    uint8_t modifiers;   /* Modifier bitmap (see HID_MOD_* above) */
+    uint8_t reserved;    /* Always 0x00 */
+    uint8_t keys[6];     /* Up to 6 simultaneous key codes (0x00 = none) */
+} __attribute__((packed)) hid_keyboard_report_t;
+
+/* ---------- Mouse boot report (4 bytes) ---------- */
+typedef struct {
+    uint8_t buttons;     /* Button bitmap: bit0=left, bit1=right, bit2=middle */
+    int8_t  x;           /* X displacement (relative) */
+    int8_t  y;           /* Y displacement (relative) */
+    int8_t  wheel;       /* Wheel displacement (relative) */
+} __attribute__((packed)) hid_mouse_report_t;
+
+/* Maximum number of switchable targets */
+#define OMNIHID_MAX_TARGETS 4
+
+#endif /* HID_EVENT_H */
