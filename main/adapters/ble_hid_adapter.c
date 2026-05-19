@@ -46,6 +46,8 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_err.h"
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "esp_bt.h"
 #include "esp_hidd.h"
 #include "esp_hid_common.h"
@@ -62,6 +64,7 @@
 #include "services/gap/ble_svc_gap.h"
 
 #include "core/hid_event.h"
+#include "core/target_switcher.h"
 
 extern void ble_store_config_init(void);
 
@@ -173,6 +176,7 @@ static esp_hidd_dev_t *s_hid_dev = NULL;
  */
 static uint16_t s_conn_handles[BLE_MAX_SLOTS];
 static ble_addr_t s_peer_addrs[BLE_MAX_SLOTS];
+static bool s_slot_active[BLE_MAX_SLOTS];
 
 /*
  * Characteristic value handles for targeted notifications.
@@ -247,16 +251,9 @@ static int find_slot_by_addr(const ble_addr_t *addr)
  * ------------------------------------------------------------------------- */
 static int find_empty_slot(void)
 {
-    /* First pass: find a slot with no peer address at all (truly free) */
     static const uint8_t zero_addr[6] = {0};
     for (int i = 0; i < BLE_MAX_SLOTS; i++) {
         if (memcmp(s_peer_addrs[i].val, zero_addr, 6) == 0) {
-            return i;
-        }
-    }
-    /* Second pass: find a disconnected slot (peer addr known, conn cleared) */
-    for (int i = 0; i < BLE_MAX_SLOTS; i++) {
-        if (s_conn_handles[i] == BLE_HS_CONN_HANDLE_NONE) {
             return i;
         }
     }
@@ -274,6 +271,53 @@ static int find_slot_by_conn(uint16_t conn_handle)
         }
     }
     return -1;
+}
+
+#define NVS_NAMESPACE "omnihid"
+#define NVS_KEY_SLOTS "slot_map"
+
+static int store_status_cb(struct ble_store_status_event *event, void *arg)
+{
+    (void)arg;
+    if (event->event_code == BLE_STORE_EVENT_OVERFLOW) {
+        /* Delete bonds for the oldest DISCONNECTED peer only.
+         * Never unpair a connected peer — that kills the connection. */
+        int num_peers;
+        ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+        ble_store_util_bonded_peers(peers, &num_peers,
+                                    MYNEWT_VAL(BLE_STORE_MAX_BONDS));
+        for (int i = 0; i < num_peers; i++) {
+            if (find_slot_by_addr(&peers[i]) < 0 ||
+                s_conn_handles[find_slot_by_addr(&peers[i])] == BLE_HS_CONN_HANDLE_NONE) {
+                ble_store_util_delete_peer(&peers[i]);
+                return 0;
+            }
+        }
+        return BLE_HS_ESTORE_CAP;
+    }
+    return 0;
+}
+
+static void save_slot_map(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, NVS_KEY_SLOTS, s_peer_addrs, sizeof(s_peer_addrs));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void load_slot_map(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(s_peer_addrs);
+        if (nvs_get_blob(h, NVS_KEY_SLOTS, s_peer_addrs, &len) != ESP_OK) {
+            memset(s_peer_addrs, 0, sizeof(s_peer_addrs));
+        }
+        nvs_close(h);
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -524,6 +568,7 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
 
         s_conn_handles[slot] = event->connect.conn_handle;
         memcpy(&s_peer_addrs[slot], &desc.peer_id_addr, sizeof(ble_addr_t));
+        save_slot_map();
 
         ESP_LOGI(TAG, "GAP CONNECT: conn=%u -> slot %d "
                  "(addr %02x:%02x:%02x:%02x:%02x:%02x type=%d)",
@@ -533,7 +578,11 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
                  desc.peer_id_addr.val[1], desc.peer_id_addr.val[0],
                  desc.peer_id_addr.type);
 
-        apply_conn_params(event->connect.conn_handle, true);
+        /* Active target gets low-latency; others get power-saving params
+         * to reduce radio contention */
+        bool is_active = (slot == target_switcher_get_active());
+        s_slot_active[slot] = is_active;
+        apply_conn_params(event->connect.conn_handle, is_active);
 
         /* Initiate security so macOS can read the encrypted HID service */
         rc = ble_gap_security_initiate(event->connect.conn_handle);
@@ -556,6 +605,9 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
             ESP_LOGE(TAG, "encryption failed -- disconnecting");
             ble_gap_terminate(event->enc_change.conn_handle,
                               BLE_ERR_REM_USER_CONN_TERM);
+        }
+        if (count_connected() < BLE_MAX_SLOTS) {
+            start_advertising();
         }
         break;
 
@@ -680,6 +732,18 @@ static void ble_on_target_switch(uint8_t old_target, uint8_t new_target, void *c
 {
     (void)ctx;
     ESP_LOGI(TAG, "target switch: %u -> %u", old_target, new_target);
+
+    if (old_target < BLE_MAX_SLOTS && s_slot_active[old_target] &&
+        s_conn_handles[old_target] != BLE_HS_CONN_HANDLE_NONE) {
+        s_slot_active[old_target] = false;
+        apply_conn_params(s_conn_handles[old_target], false);
+    }
+
+    if (new_target < BLE_MAX_SLOTS && !s_slot_active[new_target] &&
+        s_conn_handles[new_target] != BLE_HS_CONN_HANDLE_NONE) {
+        s_slot_active[new_target] = true;
+        apply_conn_params(s_conn_handles[new_target], true);
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -687,11 +751,10 @@ static void ble_on_target_switch(uint8_t old_target, uint8_t new_target, void *c
  * ------------------------------------------------------------------------- */
 hid_output_port_t ble_hid_adapter_create(void)
 {
-    /* Initialize per-slot state */
     for (int i = 0; i < BLE_MAX_SLOTS; i++) {
         s_conn_handles[i] = BLE_HS_CONN_HANDLE_NONE;
-        memset(&s_peer_addrs[i], 0, sizeof(ble_addr_t));
     }
+    load_slot_map();
 
     /* Step 1: Release Classic BT memory -- this is a BLE-only device */
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
@@ -755,7 +818,7 @@ hid_output_port_t ble_hid_adapter_create(void)
 
     /* Step 7: Init NimBLE bond storage */
     ble_store_config_init();
-    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    ble_hs_cfg.store_status_cb = store_status_cb;
 
     /* Step 8: Chain our GATTS register callback behind HIDD's.
      * esp_hidd_dev_init set ble_hs_cfg.gatts_register_cb to HIDD's internal

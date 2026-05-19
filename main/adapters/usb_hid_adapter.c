@@ -181,9 +181,12 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             mouse.y       = (int8_t)scaled_y;
             mouse.wheel   = emit_wheel;
 
-            if (mouse.buttons || mouse.x || mouse.y || mouse.wheel) {
+            static uint8_t prev_buttons = 0;
+            if (mouse.buttons || mouse.x || mouse.y || mouse.wheel ||
+                prev_buttons != mouse.buttons) {
                 hid_bridge_on_mouse(&mouse);
             }
+            prev_buttons = mouse.buttons;
         } else if (data_len > 0) {
             ESP_LOGI(TAG, "USB iface %u: len=%u data=[%02x %02x %02x]",
                      params.iface_num, (unsigned)data_len,
