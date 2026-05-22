@@ -342,6 +342,7 @@ static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report
 
     int rc = ble_gatts_notify_custom(s_conn_handle, s_kb_val_handle, om);
     if (rc != 0) {
+        os_mbuf_free_chain(om);
         ESP_LOGE(TAG, "send_keyboard notify failed: rc=%d", rc);
         return -1;
     }
@@ -370,6 +371,7 @@ static int ble_send_mouse(uint8_t target, const hid_mouse_report_t *report,
 
     int rc = ble_gatts_notify_custom(s_conn_handle, s_mouse_val_handle, om);
     if (rc != 0) {
+        os_mbuf_free_chain(om);
         ESP_LOGE(TAG, "send_mouse notify failed: rc=%d", rc);
         return -1;
     }

@@ -1,0 +1,14 @@
+/* Mock esp_log.h for host-side testing.
+ * Uses a dummy printf to accept variadic args without warnings. */
+#ifndef MOCK_ESP_LOG_H
+#define MOCK_ESP_LOG_H
+#include <stdio.h>
+/* Swallow all log calls. The (void)sizeof(printf(...)) trick evaluates
+ * the format string and args for type-checking at compile time but
+ * generates no code, and works with zero variadic args in C11. */
+#define ESP_LOGE(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#define ESP_LOGW(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#define ESP_LOGI(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#define ESP_LOGD(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#define ESP_LOGV(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#endif

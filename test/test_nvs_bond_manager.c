@@ -1,0 +1,470 @@
+/*
+ * test_nvs_bond_manager.c -- Unity tests for NVS bond manager.
+ *
+ * Tests cover: get_active_slot bounds checking, set_active_slot success/failure,
+ * restore_bonds/save_bonds delegation, set_slot_mac address derivation.
+ *
+ * Mock strategy: provide mock implementations of NVS and MAC functions with
+ * configurable return values and call tracking. The bond manager .c file
+ * is #included directly to test its static helpers.
+ */
+
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+/* ---- Mock NVS implementation ---- */
+
+/* Track NVS calls for assertions */
+static int mock_nvs_open_calls = 0;
+static int mock_nvs_close_calls = 0;
+static int mock_nvs_commit_calls = 0;
+static int mock_nvs_erase_all_calls = 0;
+static int mock_nvs_set_u8_calls = 0;
+static int mock_nvs_get_u8_calls = 0;
+
+/* Configurable return values */
+static int mock_nvs_open_return = 0;       /* ESP_OK */
+static int mock_nvs_set_u8_return = 0;
+static int mock_nvs_commit_return = 0;
+
+/* Simulated stored slot value for get_active_slot */
+static uint8_t mock_stored_slot = 0;
+static int mock_nvs_get_u8_return = 0;
+
+/* Last values passed to set_u8 */
+static char mock_set_u8_last_key[16] = {0};
+static uint8_t mock_set_u8_last_val = 0;
+
+/* Last namespace passed to nvs_open */
+static char mock_nvs_open_last_ns[32] = {0};
+static int mock_nvs_open_last_mode = 0;
+
+/* Track entry_find for copy_nvs_namespace */
+static int mock_entry_find_return = 0x105; /* ESP_ERR_NVS_NOT_FOUND by default */
+
+/* Handle counter */
+static uint32_t mock_handle_counter = 1;
+
+/* esp_err.h definitions (must match what nvs_bond_manager.c expects) */
+typedef int esp_err_t;
+#define ESP_OK                 0
+#define ESP_FAIL               (-1)
+#define ESP_ERR_NVS_NOT_FOUND  0x1102
+
+/* esp_log.h mock */
+#define ESP_LOGE(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#define ESP_LOGW(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#define ESP_LOGI(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#define ESP_LOGD(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+
+static inline const char *esp_err_to_name(esp_err_t err) { (void)err; return "MOCK"; }
+
+/* Guard real esp headers -- we define everything inline */
+#define MOCK_ESP_ERR_H
+#define MOCK_ESP_LOG_H
+
+/* NVS types */
+typedef uint32_t nvs_handle_t;
+typedef void *nvs_iterator_t;
+
+typedef enum {
+    NVS_TYPE_U8   = 0x01,
+    NVS_TYPE_I8   = 0x11,
+    NVS_TYPE_U16  = 0x02,
+    NVS_TYPE_I16  = 0x12,
+    NVS_TYPE_U32  = 0x04,
+    NVS_TYPE_I32  = 0x14,
+    NVS_TYPE_U64  = 0x08,
+    NVS_TYPE_I64  = 0x18,
+    NVS_TYPE_STR  = 0x21,
+    NVS_TYPE_BLOB = 0x42,
+    NVS_TYPE_ANY  = 0xFF,
+} nvs_type_t;
+
+typedef struct {
+    char key[16];
+    nvs_type_t type;
+} nvs_entry_info_t;
+
+#define NVS_READONLY  0
+#define NVS_READWRITE 1
+
+/* NVS function implementations */
+esp_err_t nvs_open(const char *ns, int open_mode, nvs_handle_t *out_handle)
+{
+    mock_nvs_open_calls++;
+    strncpy(mock_nvs_open_last_ns, ns, sizeof(mock_nvs_open_last_ns) - 1);
+    mock_nvs_open_last_mode = open_mode;
+    if (mock_nvs_open_return != ESP_OK) return mock_nvs_open_return;
+    *out_handle = mock_handle_counter++;
+    return ESP_OK;
+}
+
+void nvs_close(nvs_handle_t h) { (void)h; mock_nvs_close_calls++; }
+
+esp_err_t nvs_commit(nvs_handle_t h) { (void)h; mock_nvs_commit_calls++; return mock_nvs_commit_return; }
+
+esp_err_t nvs_erase_all(nvs_handle_t h) { (void)h; mock_nvs_erase_all_calls++; return ESP_OK; }
+
+esp_err_t nvs_get_u8(nvs_handle_t h, const char *key, uint8_t *out)
+{
+    (void)h; (void)key;
+    mock_nvs_get_u8_calls++;
+    if (mock_nvs_get_u8_return != ESP_OK) return mock_nvs_get_u8_return;
+    *out = mock_stored_slot;
+    return ESP_OK;
+}
+
+esp_err_t nvs_set_u8(nvs_handle_t h, const char *key, uint8_t val)
+{
+    (void)h;
+    mock_nvs_set_u8_calls++;
+    strncpy(mock_set_u8_last_key, key, sizeof(mock_set_u8_last_key) - 1);
+    mock_set_u8_last_val = val;
+    return mock_nvs_set_u8_return;
+}
+
+/* Unused NVS functions -- stubs for compilation */
+esp_err_t nvs_get_i8(nvs_handle_t h, const char *key, int8_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
+esp_err_t nvs_set_i8(nvs_handle_t h, const char *key, int8_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
+esp_err_t nvs_get_u16(nvs_handle_t h, const char *key, uint16_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
+esp_err_t nvs_set_u16(nvs_handle_t h, const char *key, uint16_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
+esp_err_t nvs_get_i16(nvs_handle_t h, const char *key, int16_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
+esp_err_t nvs_set_i16(nvs_handle_t h, const char *key, int16_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
+esp_err_t nvs_get_u32(nvs_handle_t h, const char *key, uint32_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
+esp_err_t nvs_set_u32(nvs_handle_t h, const char *key, uint32_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
+esp_err_t nvs_get_i32(nvs_handle_t h, const char *key, int32_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
+esp_err_t nvs_set_i32(nvs_handle_t h, const char *key, int32_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
+esp_err_t nvs_get_u64(nvs_handle_t h, const char *key, uint64_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
+esp_err_t nvs_set_u64(nvs_handle_t h, const char *key, uint64_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
+esp_err_t nvs_get_i64(nvs_handle_t h, const char *key, int64_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
+esp_err_t nvs_set_i64(nvs_handle_t h, const char *key, int64_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
+esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) { (void)h; (void)key; (void)out; (void)len; return ESP_FAIL; }
+esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *val) { (void)h; (void)key; (void)val; return ESP_OK; }
+esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len) { (void)h; (void)key; (void)out; (void)len; return ESP_FAIL; }
+esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *val, size_t len) { (void)h; (void)key; (void)val; (void)len; return ESP_OK; }
+
+esp_err_t nvs_entry_find(const char *partition, const char *ns, nvs_type_t type,
+                          nvs_iterator_t *it) {
+    (void)partition; (void)ns; (void)type; (void)it;
+    return mock_entry_find_return;
+}
+esp_err_t nvs_entry_info(nvs_iterator_t it, nvs_entry_info_t *info) { (void)it; (void)info; return ESP_OK; }
+esp_err_t nvs_entry_next(nvs_iterator_t *it) { (void)it; return ESP_FAIL; }
+void nvs_release_iterator(nvs_iterator_t it) { (void)it; }
+
+/* ---- Mock esp_mac.h ---- */
+#define ESP_MAC_BASE 0
+
+static uint8_t mock_base_mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xF0};
+static int mock_read_mac_return = 0;
+static int mock_read_mac_calls = 0;
+static uint8_t mock_set_mac_last[6] = {0};
+static int mock_set_mac_calls = 0;
+static int mock_set_mac_return = 0;
+
+esp_err_t esp_read_mac(uint8_t *mac, int type)
+{
+    (void)type;
+    mock_read_mac_calls++;
+    if (mock_read_mac_return != ESP_OK) return mock_read_mac_return;
+    memcpy(mac, mock_base_mac, 6);
+    return ESP_OK;
+}
+
+esp_err_t esp_base_mac_addr_set(const uint8_t *mac)
+{
+    mock_set_mac_calls++;
+    memcpy(mock_set_mac_last, mac, 6);
+    return mock_set_mac_return;
+}
+
+/* Guard the real headers so the #includes in the .c file are no-ops */
+#define MOCK_NVS_H
+#define MOCK_ESP_MAC_H
+
+/* Guard hid_event.h -- it's included from nvs_bond_manager.c but we need it from main/ */
+
+/* ---- Include the source under test ---- */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include "adapters/nvs_bond_manager.c"
+#pragma GCC diagnostic pop
+
+/* ---- Unity ---- */
+#include "unity.h"
+
+/* ---- Unity hooks ---- */
+
+void setUp(void)
+{
+    mock_nvs_open_calls    = 0;
+    mock_nvs_close_calls   = 0;
+    mock_nvs_commit_calls  = 0;
+    mock_nvs_erase_all_calls = 0;
+    mock_nvs_set_u8_calls  = 0;
+    mock_nvs_get_u8_calls  = 0;
+    mock_nvs_open_return   = ESP_OK;
+    mock_nvs_set_u8_return = ESP_OK;
+    mock_nvs_commit_return = ESP_OK;
+    mock_nvs_get_u8_return = ESP_OK;
+    mock_stored_slot       = 0;
+    mock_entry_find_return = ESP_ERR_NVS_NOT_FOUND;
+    mock_handle_counter    = 1;
+    mock_read_mac_return   = ESP_OK;
+    mock_read_mac_calls    = 0;
+    mock_set_mac_calls     = 0;
+    mock_set_mac_return    = ESP_OK;
+    memset(mock_nvs_open_last_ns, 0, sizeof(mock_nvs_open_last_ns));
+    memset(mock_set_u8_last_key, 0, sizeof(mock_set_u8_last_key));
+    memcpy(mock_base_mac, (uint8_t[]){0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xF0}, 6);
+}
+
+void tearDown(void) { }
+
+/* ==================================================================
+ * GET_ACTIVE_SLOT TESTS
+ * ================================================================== */
+
+/* Normal read: slot stored in NVS is returned */
+void test_get_active_slot_returns_stored_value(void)
+{
+    mock_stored_slot = 2;
+    uint8_t slot = nvs_bond_manager_get_active_slot();
+    TEST_ASSERT_EQUAL(2, slot);
+}
+
+/* Slot 0 is valid */
+void test_get_active_slot_returns_zero(void)
+{
+    mock_stored_slot = 0;
+    uint8_t slot = nvs_bond_manager_get_active_slot();
+    TEST_ASSERT_EQUAL(0, slot);
+}
+
+/* Slot 3 is valid (MAX_TARGETS - 1) */
+void test_get_active_slot_returns_max_valid(void)
+{
+    mock_stored_slot = 3;
+    uint8_t slot = nvs_bond_manager_get_active_slot();
+    TEST_ASSERT_EQUAL(3, slot);
+}
+
+/* Bounds check: slot >= MAX_TARGETS returns 0 */
+void test_get_active_slot_bounds_check_4(void)
+{
+    mock_stored_slot = 4; /* OMNIHID_MAX_TARGETS = 4 */
+    uint8_t slot = nvs_bond_manager_get_active_slot();
+    TEST_ASSERT_EQUAL(0, slot);
+}
+
+void test_get_active_slot_bounds_check_255(void)
+{
+    mock_stored_slot = 255;
+    uint8_t slot = nvs_bond_manager_get_active_slot();
+    TEST_ASSERT_EQUAL(0, slot);
+}
+
+/* NVS open fails: should return 0 (default) */
+void test_get_active_slot_nvs_open_fails(void)
+{
+    mock_nvs_open_return = ESP_FAIL;
+    uint8_t slot = nvs_bond_manager_get_active_slot();
+    TEST_ASSERT_EQUAL(0, slot);
+}
+
+/* NVS get_u8 fails: slot stays at 0 (initialized value) */
+void test_get_active_slot_nvs_get_fails(void)
+{
+    mock_nvs_get_u8_return = ESP_FAIL;
+    uint8_t slot = nvs_bond_manager_get_active_slot();
+    TEST_ASSERT_EQUAL(0, slot);
+}
+
+/* ==================================================================
+ * SET_ACTIVE_SLOT TESTS
+ * ================================================================== */
+
+void test_set_active_slot_success(void)
+{
+    esp_err_t err = nvs_bond_manager_set_active_slot(2);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    TEST_ASSERT_EQUAL(1, mock_nvs_set_u8_calls);
+    TEST_ASSERT_EQUAL(2, mock_set_u8_last_val);
+    TEST_ASSERT_EQUAL_STRING("active_slot", mock_set_u8_last_key);
+    TEST_ASSERT_EQUAL(1, mock_nvs_commit_calls);
+}
+
+void test_set_active_slot_nvs_open_fails(void)
+{
+    mock_nvs_open_return = ESP_FAIL;
+    esp_err_t err = nvs_bond_manager_set_active_slot(1);
+    TEST_ASSERT_EQUAL(ESP_FAIL, err);
+    TEST_ASSERT_EQUAL(0, mock_nvs_set_u8_calls);
+}
+
+void test_set_active_slot_nvs_set_fails(void)
+{
+    mock_nvs_set_u8_return = ESP_FAIL;
+    esp_err_t err = nvs_bond_manager_set_active_slot(1);
+    /* When set fails, commit should not return ESP_OK */
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, err);
+}
+
+void test_set_active_slot_nvs_commit_fails(void)
+{
+    mock_nvs_commit_return = ESP_FAIL;
+    esp_err_t err = nvs_bond_manager_set_active_slot(1);
+    TEST_ASSERT_EQUAL(ESP_FAIL, err);
+}
+
+/* ==================================================================
+ * RESTORE_BONDS / SAVE_BONDS TESTS
+ * ================================================================== */
+
+/* restore_bonds opens the slot namespace and nimble_bond */
+void test_restore_bonds_delegates_to_copy(void)
+{
+    esp_err_t err = nvs_bond_manager_restore_bonds(2);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    /* copy_nvs_namespace opens dst then src */
+    TEST_ASSERT_GREATER_THAN(0, mock_nvs_open_calls);
+}
+
+/* save_bonds opens nimble_bond and the slot namespace */
+void test_save_bonds_delegates_to_copy(void)
+{
+    esp_err_t err = nvs_bond_manager_save_bonds(1);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    TEST_ASSERT_GREATER_THAN(0, mock_nvs_open_calls);
+}
+
+/* restore_bonds when dst open fails */
+void test_restore_bonds_open_fails(void)
+{
+    mock_nvs_open_return = ESP_FAIL;
+    esp_err_t err = nvs_bond_manager_restore_bonds(0);
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, err);
+}
+
+/* save_bonds when dst open fails */
+void test_save_bonds_open_fails(void)
+{
+    mock_nvs_open_return = ESP_FAIL;
+    esp_err_t err = nvs_bond_manager_save_bonds(0);
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, err);
+}
+
+/* restore_bonds: when source namespace doesn't exist, dst is just cleared */
+void test_restore_bonds_empty_source_clears_dst(void)
+{
+    /* The first nvs_open (for dst) returns OK, then entry_find returns NOT_FOUND
+     * which means the src has no entries. This is the normal "empty source" path. */
+    mock_entry_find_return = ESP_ERR_NVS_NOT_FOUND;
+
+    esp_err_t err = nvs_bond_manager_restore_bonds(0);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    /* Should have erased the destination */
+    TEST_ASSERT_GREATER_THAN(0, mock_nvs_erase_all_calls);
+}
+
+/* ==================================================================
+ * SET_SLOT_MAC TESTS
+ * ================================================================== */
+
+/* Normal: modifies low nibble of last MAC byte */
+void test_set_slot_mac_modifies_low_nibble(void)
+{
+    mock_base_mac[5] = 0xF0; /* high nibble = 0xF, low nibble = 0 */
+
+    esp_err_t err = nvs_bond_manager_set_slot_mac(2);
+
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    TEST_ASSERT_EQUAL(1, mock_set_mac_calls);
+    /* slot 2: low nibble should be 2, high nibble preserved */
+    TEST_ASSERT_EQUAL_HEX8(0xF2, mock_set_mac_last[5]);
+    /* Other bytes unchanged */
+    TEST_ASSERT_EQUAL_HEX8(0xAA, mock_set_mac_last[0]);
+    TEST_ASSERT_EQUAL_HEX8(0xBB, mock_set_mac_last[1]);
+}
+
+void test_set_slot_mac_slot_0(void)
+{
+    mock_base_mac[5] = 0xAB;
+    nvs_bond_manager_set_slot_mac(0);
+    TEST_ASSERT_EQUAL_HEX8(0xA0, mock_set_mac_last[5]);
+}
+
+void test_set_slot_mac_slot_3(void)
+{
+    mock_base_mac[5] = 0xA0;
+    nvs_bond_manager_set_slot_mac(3);
+    TEST_ASSERT_EQUAL_HEX8(0xA3, mock_set_mac_last[5]);
+}
+
+/* esp_read_mac fails */
+void test_set_slot_mac_read_mac_fails(void)
+{
+    mock_read_mac_return = ESP_FAIL;
+    esp_err_t err = nvs_bond_manager_set_slot_mac(0);
+    TEST_ASSERT_EQUAL(ESP_FAIL, err);
+    TEST_ASSERT_EQUAL(0, mock_set_mac_calls);
+}
+
+/* ==================================================================
+ * SLOT_NS_NAME TESTS
+ * ================================================================== */
+
+void test_slot_ns_name_format(void)
+{
+    /* slot_ns_name is a static function included from the .c file */
+    const char *name = slot_ns_name(0);
+    TEST_ASSERT_EQUAL_STRING("ble_bond_0", name);
+
+    name = slot_ns_name(3);
+    TEST_ASSERT_EQUAL_STRING("ble_bond_3", name);
+}
+
+/* ==================================================================
+ * Test runner
+ * ================================================================== */
+
+int main(void)
+{
+    UNITY_BEGIN();
+
+    /* get_active_slot */
+    RUN_TEST(test_get_active_slot_returns_stored_value);
+    RUN_TEST(test_get_active_slot_returns_zero);
+    RUN_TEST(test_get_active_slot_returns_max_valid);
+    RUN_TEST(test_get_active_slot_bounds_check_4);
+    RUN_TEST(test_get_active_slot_bounds_check_255);
+    RUN_TEST(test_get_active_slot_nvs_open_fails);
+    RUN_TEST(test_get_active_slot_nvs_get_fails);
+
+    /* set_active_slot */
+    RUN_TEST(test_set_active_slot_success);
+    RUN_TEST(test_set_active_slot_nvs_open_fails);
+    RUN_TEST(test_set_active_slot_nvs_set_fails);
+    RUN_TEST(test_set_active_slot_nvs_commit_fails);
+
+    /* restore/save bonds */
+    RUN_TEST(test_restore_bonds_delegates_to_copy);
+    RUN_TEST(test_save_bonds_delegates_to_copy);
+    RUN_TEST(test_restore_bonds_open_fails);
+    RUN_TEST(test_save_bonds_open_fails);
+    RUN_TEST(test_restore_bonds_empty_source_clears_dst);
+
+    /* set_slot_mac */
+    RUN_TEST(test_set_slot_mac_modifies_low_nibble);
+    RUN_TEST(test_set_slot_mac_slot_0);
+    RUN_TEST(test_set_slot_mac_slot_3);
+    RUN_TEST(test_set_slot_mac_read_mac_fails);
+
+    /* slot_ns_name */
+    RUN_TEST(test_slot_ns_name_format);
+
+    return UNITY_END();
+}

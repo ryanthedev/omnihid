@@ -158,7 +158,7 @@ void test_DW_1_2_input_port_struct_callable(void)
 void test_DW_1_3_ralt_f1_switches_to_target_0(void)
 {
     switch_record_t rec = {0};
-    target_switcher_init(record_switch, &rec);
+    target_switcher_init(0, record_switch, &rec);
 
     /* First switch to target 1 so we can verify switching to 0 */
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_2);
@@ -174,7 +174,7 @@ void test_DW_1_3_ralt_f1_switches_to_target_0(void)
 
 void test_DW_1_3_ralt_f2_switches_to_target_1(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_2);
     bool consumed = target_switcher_check_and_consume(&r);
     TEST_ASSERT_TRUE(consumed);
@@ -183,7 +183,7 @@ void test_DW_1_3_ralt_f2_switches_to_target_1(void)
 
 void test_DW_1_3_ralt_f3_switches_to_target_2(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_3);
     bool consumed = target_switcher_check_and_consume(&r);
     TEST_ASSERT_TRUE(consumed);
@@ -192,7 +192,7 @@ void test_DW_1_3_ralt_f3_switches_to_target_2(void)
 
 void test_DW_1_3_ralt_f4_switches_to_target_3(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_4);
     bool consumed = target_switcher_check_and_consume(&r);
     TEST_ASSERT_TRUE(consumed);
@@ -201,7 +201,7 @@ void test_DW_1_3_ralt_f4_switches_to_target_3(void)
 
 void test_DW_1_3_combo_consumed_returns_true(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_1);
     TEST_ASSERT_TRUE(target_switcher_check_and_consume(&r));
 }
@@ -210,7 +210,7 @@ void test_DW_1_3_combo_consumed_returns_true(void)
 
 void test_DW_1_4_no_ralt_forwards(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     /* Regular 'A' key (0x04), no modifiers */
     hid_keyboard_report_t r = make_report_1(0x00, 0x04);
     TEST_ASSERT_FALSE(target_switcher_check_and_consume(&r));
@@ -218,7 +218,7 @@ void test_DW_1_4_no_ralt_forwards(void)
 
 void test_DW_1_4_ralt_without_fkey_forwards(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     /* Right Alt + 'A' key -- not a combo, should forward */
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, 0x04);
     TEST_ASSERT_FALSE(target_switcher_check_and_consume(&r));
@@ -226,7 +226,7 @@ void test_DW_1_4_ralt_without_fkey_forwards(void)
 
 void test_DW_1_4_ralt_with_non_fkey_forwards(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     /* Right Alt + F5 (0x3E) -- outside F1-F4 range */
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, 0x3E);
     TEST_ASSERT_FALSE(target_switcher_check_and_consume(&r));
@@ -234,7 +234,7 @@ void test_DW_1_4_ralt_with_non_fkey_forwards(void)
 
 void test_DW_1_4_left_alt_f1_forwards(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     /* LAlt + key outside 1-4 range -- not a combo */
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, 0x05);
     TEST_ASSERT_FALSE(target_switcher_check_and_consume(&r));
@@ -244,7 +244,7 @@ void test_DW_1_4_left_alt_f1_forwards(void)
 
 void test_DW_1_5_multiple_keys_with_combo(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     /* RAlt + F2 + some other key -- F2 should still trigger switch */
     hid_keyboard_report_t r = make_report(HID_MOD_LEFT_ALT,
                                            0x04, HID_KEY_2, 0, 0, 0, 0);
@@ -254,7 +254,7 @@ void test_DW_1_5_multiple_keys_with_combo(void)
 
 void test_DW_1_5_ralt_release_after_combo(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     /* Do a combo: RAlt+F2 */
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_2);
     target_switcher_check_and_consume(&r);
@@ -269,14 +269,14 @@ void test_DW_1_5_ralt_release_after_combo(void)
 
 void test_DW_1_5_initial_target_is_zero(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     TEST_ASSERT_EQUAL(0, target_switcher_get_active());
 }
 
 void test_DW_1_5_switch_to_same_target(void)
 {
     switch_record_t rec = {0};
-    target_switcher_init(record_switch, &rec);
+    target_switcher_init(0, record_switch, &rec);
 
     /* Switch to target 0 (already active) -- should consume but NOT callback */
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_1);
@@ -288,7 +288,7 @@ void test_DW_1_5_switch_to_same_target(void)
 
 void test_DW_1_5_empty_report_forwards(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     hid_keyboard_report_t r = {0};
     TEST_ASSERT_FALSE(target_switcher_check_and_consume(&r));
 }
@@ -296,7 +296,7 @@ void test_DW_1_5_empty_report_forwards(void)
 void test_DW_1_5_callback_receives_correct_targets(void)
 {
     switch_record_t rec = {0};
-    target_switcher_init(record_switch, &rec);
+    target_switcher_init(0, record_switch, &rec);
 
     /* Switch from 0 to 2 */
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_3);
@@ -315,7 +315,7 @@ void test_DW_1_5_callback_receives_correct_targets(void)
 
 void test_DW_1_5_ralt_plus_other_modifiers_with_fkey(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     /* RAlt + LShift + F2 -- RAlt is set, so combo should trigger */
     hid_keyboard_report_t r = make_report_1(
         HID_MOD_LEFT_ALT | HID_MOD_LEFT_SHIFT, HID_KEY_2);
@@ -325,7 +325,7 @@ void test_DW_1_5_ralt_plus_other_modifiers_with_fkey(void)
 
 void test_DW_1_5_fkey_in_later_slot(void)
 {
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     /* RAlt held, F3 in key slot 5 (last slot) */
     hid_keyboard_report_t r = make_report(HID_MOD_LEFT_ALT,
                                            0, 0, 0, 0, 0, HID_KEY_3);
@@ -336,7 +336,7 @@ void test_DW_1_5_fkey_in_later_slot(void)
 void test_DW_1_5_null_callback_no_crash(void)
 {
     /* Init with NULL callback -- should not crash on switch */
-    target_switcher_init(NULL, NULL);
+    target_switcher_init(0, NULL, NULL);
     hid_keyboard_report_t r = make_report_1(HID_MOD_LEFT_ALT, HID_KEY_2);
     bool consumed = target_switcher_check_and_consume(&r);
     TEST_ASSERT_TRUE(consumed);

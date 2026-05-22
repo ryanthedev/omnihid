@@ -1,0 +1,62 @@
+/* Mock host/ble_gap.h for host-side testing */
+#ifndef MOCK_BLE_GAP_H
+#define MOCK_BLE_GAP_H
+#include <stdint.h>
+#include "ble_hs.h"
+
+struct ble_gap_conn_desc {
+    struct { uint8_t val[6]; } peer_id_addr;
+};
+
+struct ble_gap_event_listener { int dummy; };
+
+struct ble_gap_adv_params {
+    int conn_mode;
+    int disc_mode;
+    int itvl_min;
+    int itvl_max;
+};
+
+struct ble_gap_event {
+    int type;
+    union {
+        struct { int status; uint16_t conn_handle; } connect;
+        struct { int status; uint16_t conn_handle; } enc_change;
+        struct { uint16_t conn_handle; } repeat_pairing;
+        struct { struct { uint16_t conn_handle; struct { uint8_t val[6]; } peer_id_addr; } conn; int reason; } disconnect;
+    };
+};
+
+#define BLE_GAP_CONN_MODE_UND      1
+#define BLE_GAP_DISC_MODE_GEN      1
+#define BLE_GAP_ADV_ITVL_MS(x)    (x)
+#define BLE_GAP_EVENT_CONNECT      0
+#define BLE_GAP_EVENT_DISCONNECT   1
+#define BLE_GAP_EVENT_ENC_CHANGE   2
+#define BLE_GAP_EVENT_REPEAT_PAIRING 3
+#define BLE_GAP_REPEAT_PAIRING_RETRY 0
+#define BLE_ERR_REM_USER_CONN_TERM 0x13
+#define BLE_ERR_CONN_LIMIT         0x09
+#define BLE_HS_FOREVER             0
+#define BLE_OWN_ADDR_PUBLIC        0
+
+static inline int ble_gap_adv_set_fields(void *fields) { (void)fields; return 0; }
+static inline int ble_gap_adv_start(int own_addr, void *direct_addr, int dur,
+                                     struct ble_gap_adv_params *params,
+                                     void *cb, void *arg) {
+    (void)own_addr; (void)direct_addr; (void)dur; (void)params; (void)cb; (void)arg; return 0;
+}
+static inline int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *desc) {
+    (void)handle; if (desc) { __builtin_memset(desc, 0, sizeof(*desc)); } return 0;
+}
+static inline int ble_gap_terminate(uint16_t handle, int reason) {
+    (void)handle; (void)reason; return 0;
+}
+static inline int ble_gap_security_initiate(uint16_t handle) { (void)handle; return 0; }
+typedef int (*ble_gap_event_fn)(struct ble_gap_event *event, void *arg);
+static inline int ble_gap_event_listener_register(struct ble_gap_event_listener *l,
+                                                    ble_gap_event_fn cb, void *arg) {
+    (void)l; (void)cb; (void)arg; return 0;
+}
+
+#endif

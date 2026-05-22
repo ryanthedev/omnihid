@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 project(omnihid_test C)
 
-# Strict warnings -- treat warnings as errors for core code
+# Base warnings -- treat warnings as errors
 set(CMAKE_C_STANDARD 11)
-add_compile_options(-Wall -Wextra -Werror -pedantic)
+add_compile_options(-Wall -Wextra -Werror)
 
 # Unity test framework (copied from ESP-IDF)
 add_library(unity STATIC unity/unity.c)
@@ -11,6 +11,7 @@ target_include_directories(unity PUBLIC unity)
 
 # Project source directories
 set(MAIN_DIR "${CMAKE_SOURCE_DIR}/../main")
+set(MOCKS_DIR "${CMAKE_SOURCE_DIR}/mocks")
 
 # Core source files (shared across test executables)
 set(CORE_SOURCES
@@ -21,26 +22,44 @@ set(CORE_SOURCES
 # Common include path so #include "core/hid_event.h" works
 set(CORE_INCLUDES "${MAIN_DIR}")
 
-# test_target_switcher: Phase 1 tests
+# test_target_switcher: Phase 1 tests (pure C, pedantic-safe)
 add_executable(test_target_switcher
     test_target_switcher.c
     "${MAIN_DIR}/core/target_switcher.c"
 )
 target_include_directories(test_target_switcher PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_target_switcher PRIVATE -pedantic)
 target_link_libraries(test_target_switcher PRIVATE unity)
 
-# test_hid_bridge: Phase 2 tests
+# test_hid_bridge: Phase 2 tests (pure C, pedantic-safe)
 add_executable(test_hid_bridge
     test_hid_bridge.c
     ${CORE_SOURCES}
 )
 target_include_directories(test_hid_bridge PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_hid_bridge PRIVATE -pedantic)
 target_link_libraries(test_hid_bridge PRIVATE unity)
+
+# test_ble_hid_adapter: BLE adapter send paths and mbuf leak fix tests.
+# Uses mock headers (mocks/) to shadow ESP-IDF includes. The adapter .c file
+# is #included directly by the test to access static functions. No -pedantic
+# because the adapter source uses ESP-IDF patterns incompatible with -pedantic.
+add_executable(test_ble_hid_adapter test_ble_hid_adapter.c)
+target_include_directories(test_ble_hid_adapter PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES})
+target_link_libraries(test_ble_hid_adapter PRIVATE unity)
+
+# test_nvs_bond_manager: NVS bond manager bounds checking and error paths.
+# Same mock pattern as BLE adapter test.
+add_executable(test_nvs_bond_manager test_nvs_bond_manager.c)
+target_include_directories(test_nvs_bond_manager PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES})
+target_link_libraries(test_nvs_bond_manager PRIVATE unity)
 
 # Convenience target: run all tests
 add_custom_target(run_tests
     COMMAND test_target_switcher
     COMMAND test_hid_bridge
-    DEPENDS test_target_switcher test_hid_bridge
+    COMMAND test_ble_hid_adapter
+    COMMAND test_nvs_bond_manager
+    DEPENDS test_target_switcher test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager
     COMMENT "Running all omnihid tests"
 )
