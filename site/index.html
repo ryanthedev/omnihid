@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OmniHID — Bluetooth HID Multiplexer</title>
+    <meta name="description" content="Share one keyboard and mouse across four computers with sub-10ms switching. ESP32-S3 based Bluetooth HID multiplexer with zero reconnect delay.">
+    <style>
+        :root {
+            --bg: #13110f;
+            --surface: #1c1a16;
+            --border: #2a2722;
+            --text: #e8e4de;
+            --text-dim: #9b9488;
+            --accent: #d4a043;
+            --accent-dim: #9b7632;
+            --t1: #e05038;
+            --t2: #3fb85e;
+            --t3: #3d96e0;
+            --t4: #dfc032;
+            --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+            --mono: 'SF Mono', 'Cascadia Code', 'JetBrains Mono', ui-monospace, monospace;
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: var(--sans);
+            font-size: 1rem;
+            line-height: 1.6;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+        }
+
+        .wrap {
+            max-width: 740px;
+            margin: 0 auto;
+            padding: 0 2rem;
+        }
+
+        /* ---- Hero ---- */
+
+        .hero {
+            padding: 7rem 0 4rem;
+        }
+
+        .hero h1 {
+            font-size: 4.5rem;
+            font-weight: 200;
+            letter-spacing: -0.035em;
+            line-height: 1;
+            margin-bottom: 2rem;
+            color: var(--text);
+        }
+
+        .hero-lead {
+            font-size: 1.375rem;
+            font-weight: 400;
+            line-height: 1.35;
+            color: var(--text);
+            max-width: 500px;
+            margin-bottom: 1.5rem;
+        }
+
+        .hero-sub {
+            font-size: 1rem;
+            color: var(--text-dim);
+            max-width: 540px;
+            line-height: 1.7;
+        }
+
+        .hero-sub strong {
+            color: var(--accent);
+            font-weight: 500;
+        }
+
+        /* ---- Sections ---- */
+
+        section {
+            padding: 4rem 0;
+            border-top: 1px solid var(--border);
+        }
+
+        .section-label {
+            font-size: 0.6875rem;
+            font-weight: 600;
+            letter-spacing: 0.14em;
+            text-transform: uppercase;
+            color: var(--text-dim);
+            margin-bottom: 1.75rem;
+        }
+
+        h2 {
+            font-size: 1.625rem;
+            font-weight: 300;
+            line-height: 1.25;
+            margin-bottom: 1rem;
+        }
+
+        .section-intro {
+            color: var(--text-dim);
+            max-width: 540px;
+            margin-bottom: 2.5rem;
+        }
+
+        /* ---- Flow diagram ---- */
+
+        .flow-row {
+            display: flex;
+            align-items: center;
+            gap: 1.5rem;
+            margin-bottom: 2.5rem;
+            flex-wrap: wrap;
+        }
+
+        .flow-box {
+            padding: 0.875rem 1.25rem;
+            background: var(--surface);
+            border-left: 2px solid var(--accent-dim);
+        }
+
+        .flow-box-label {
+            font-size: 0.6875rem;
+            text-transform: uppercase;
+            letter-spacing: 0.1em;
+            color: var(--text-dim);
+            margin-bottom: 0.25rem;
+        }
+
+        .flow-box-value {
+            font-family: var(--mono);
+            font-size: 0.85rem;
+            color: var(--text);
+        }
+
+        .flow-arrow {
+            color: var(--accent-dim);
+            font-size: 1.25rem;
+            flex-shrink: 0;
+        }
+
+        .flow-targets {
+            display: flex;
+            gap: 0.375rem;
+            align-items: center;
+        }
+
+        .flow-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+        }
+
+        /* ---- Spec grid ---- */
+
+        .spec-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 2.5rem 3rem;
+        }
+
+        .spec-group h3 {
+            font-size: 0.8125rem;
+            font-weight: 600;
+            letter-spacing: 0.02em;
+            margin-bottom: 0.875rem;
+            color: var(--text);
+        }
+
+        .spec-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            padding: 0.375rem 0;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .spec-row:last-child { border-bottom: none; }
+
+        .spec-key {
+            font-size: 0.8125rem;
+            color: var(--text-dim);
+        }
+
+        .spec-val {
+            font-family: var(--mono);
+            font-size: 0.8125rem;
+            color: var(--text);
+            text-align: right;
+        }
+
+        /* ---- Module list ---- */
+
+        .mod-list {
+            margin-top: 0.5rem;
+        }
+
+        .mod {
+            display: grid;
+            grid-template-columns: 170px 1fr;
+            gap: 1.5rem;
+            padding: 1rem 0;
+            border-bottom: 1px solid var(--border);
+            align-items: baseline;
+        }
+
+        .mod:first-child { padding-top: 0; }
+        .mod:last-child { border-bottom: none; }
+
+        .mod-name {
+            font-family: var(--mono);
+            font-size: 0.8125rem;
+            color: var(--accent);
+        }
+
+        .mod-desc {
+            font-size: 0.875rem;
+            color: var(--text-dim);
+            line-height: 1.5;
+        }
+
+        /* ---- Targets ---- */
+
+        .target-grid {
+            display: flex;
+            gap: 0.75rem;
+            margin: 2rem 0;
+        }
+
+        .target-card {
+            flex: 1;
+            background: var(--surface);
+            padding: 1.125rem 1rem;
+            text-align: center;
+        }
+
+        .target-dot-lg {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            margin: 0 auto 0.625rem;
+        }
+
+        .target-combo {
+            font-family: var(--mono);
+            font-size: 0.75rem;
+            color: var(--text);
+            margin-bottom: 0.125rem;
+        }
+
+        .target-name {
+            font-size: 0.6875rem;
+            color: var(--text-dim);
+        }
+
+        /* ---- Params table ---- */
+
+        .params {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 1.5rem 0;
+            font-size: 0.8125rem;
+        }
+
+        .params th {
+            text-align: left;
+            font-weight: 500;
+            color: var(--text);
+            padding: 0.625rem 1.25rem 0.625rem 0;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .params td {
+            padding: 0.5rem 1.25rem 0.5rem 0;
+            color: var(--text-dim);
+            font-family: var(--mono);
+            font-size: 0.8125rem;
+        }
+
+        .params td:first-child {
+            font-family: var(--sans);
+            color: var(--text);
+        }
+
+        /* ---- Switch steps ---- */
+
+        .switch-steps {
+            margin: 2rem 0 0;
+            padding-left: 0;
+            list-style: none;
+            counter-reset: step;
+        }
+
+        .switch-steps li {
+            counter-increment: step;
+            font-size: 0.875rem;
+            color: var(--text-dim);
+            padding: 0.375rem 0 0.375rem 2rem;
+            position: relative;
+        }
+
+        .switch-steps li::before {
+            content: counter(step);
+            position: absolute;
+            left: 0;
+            font-family: var(--mono);
+            font-size: 0.75rem;
+            color: var(--accent-dim);
+            width: 1.25rem;
+            text-align: right;
+        }
+
+        /* ---- Footer ---- */
+
+        footer {
+            padding: 3rem 0;
+            border-top: 1px solid var(--border);
+            color: var(--text-dim);
+            font-size: 0.8125rem;
+        }
+
+        /* ---- Responsive ---- */
+
+        @media (max-width: 640px) {
+            .hero { padding: 4rem 0 3rem; }
+            .hero h1 { font-size: 2.75rem; }
+            .hero-lead { font-size: 1.125rem; }
+            .spec-grid { grid-template-columns: 1fr; gap: 2rem; }
+            .target-grid { flex-wrap: wrap; }
+            .target-card { flex-basis: calc(50% - 0.375rem); }
+            .mod { grid-template-columns: 1fr; gap: 0.25rem; }
+            .wrap { padding: 0 1.25rem; }
+            .flow-row { gap: 1rem; }
+        }
+
+        @media (max-width: 400px) {
+            .hero h1 { font-size: 2.25rem; }
+            .target-card { flex-basis: 100%; }
+        }
+    </style>
+</head>
+<body>
+
+<div class="wrap">
+
+    <header class="hero">
+        <h1>OmniHID</h1>
+        <p class="hero-lead">One keyboard. One mouse. Four machines.</p>
+        <p class="hero-sub">
+            A Bluetooth HID multiplexer on the ESP32-S3.
+            Four computers stay paired over BLE. Switching
+            doesn&rsquo;t reconnect&mdash;it just points your
+            input at a different connection.
+            <strong>Sub-10ms</strong>. <strong>No delay</strong>.
+        </p>
+    </header>
+
+    <!-- How it works -->
+    <section>
+        <div class="section-label">How it works</div>
+        <h2>Wire in your keyboard. Pair four computers. Hit a key combo.</h2>
+
+        <p class="section-intro">
+            Your keyboard and mouse connect to the ESP32-S3 over USB
+            or Bluetooth. The board forwards every HID report to
+            whichever target you&rsquo;ve picked.
+            Right&nbsp;Alt&nbsp;+&nbsp;F1&ndash;F4 changes it.
+        </p>
+
+        <div class="flow-row">
+            <div class="flow-box">
+                <div class="flow-box-label">Input</div>
+                <div class="flow-box-value">USB / BT</div>
+            </div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box" style="border-color: var(--accent);">
+                <div class="flow-box-label">Bridge</div>
+                <div class="flow-box-value">ESP32-S3</div>
+            </div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box">
+                <div class="flow-box-label">Targets</div>
+                <div class="flow-targets">
+                    <div class="flow-dot" style="background: var(--t1);"></div>
+                    <div class="flow-dot" style="background: var(--t2);"></div>
+                    <div class="flow-dot" style="background: var(--t3);"></div>
+                    <div class="flow-dot" style="background: var(--t4);"></div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Hardware -->
+    <section>
+        <div class="section-label">Hardware</div>
+        <h2>Built on an $8 dev board</h2>
+
+        <p class="section-intro">
+            The ESP32-S3 runs dual-role BLE: peripheral to four target
+            computers, central to wireless input devices. USB host
+            through the OTG port. Six concurrent connections, one chip.
+        </p>
+
+        <div class="spec-grid">
+            <div class="spec-group">
+                <h3>Processor</h3>
+                <div class="spec-row">
+                    <span class="spec-key">Chip</span>
+                    <span class="spec-val">ESP32-S3</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">Core</span>
+                    <span class="spec-val">Xtensa LX7 &times; 2</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">Clock</span>
+                    <span class="spec-val">240 MHz</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">SRAM</span>
+                    <span class="spec-val">512 KB</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">Flash</span>
+                    <span class="spec-val">4 MB</span>
+                </div>
+            </div>
+
+            <div class="spec-group">
+                <h3>Connectivity</h3>
+                <div class="spec-row">
+                    <span class="spec-key">Bluetooth</span>
+                    <span class="spec-val">BLE 5.0</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">BT Stack</span>
+                    <span class="spec-val">NimBLE</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">USB</span>
+                    <span class="spec-val">OTG 1.1 Host</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">Max connections</span>
+                    <span class="spec-val">6</span>
+                </div>
+            </div>
+
+            <div class="spec-group">
+                <h3>Board</h3>
+                <div class="spec-row">
+                    <span class="spec-key">Model</span>
+                    <span class="spec-val">DevKitC-1</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">USB ports</span>
+                    <span class="spec-val">2&times; USB-C</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">Cost</span>
+                    <span class="spec-val">~$8</span>
+                </div>
+            </div>
+
+            <div class="spec-group">
+                <h3>Peripherals</h3>
+                <div class="spec-row">
+                    <span class="spec-key">Status LED</span>
+                    <span class="spec-val">WS2812 RGB</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">Button</span>
+                    <span class="spec-val">GPIO 0</span>
+                </div>
+                <div class="spec-row">
+                    <span class="spec-key">Display</span>
+                    <span class="spec-val">SSD1306 (opt.)</span>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Software -->
+    <section>
+        <div class="section-label">Software</div>
+        <h2>Modular firmware on ESP-IDF v5.2+</h2>
+
+        <p class="section-intro">
+            Input drivers, bridge, output targets. Three layers,
+            cleanly separated. The bridge watches for switch combos
+            and passes everything else through to the active connection.
+        </p>
+
+        <div class="mod-list">
+            <div class="mod">
+                <span class="mod-name">usb_hid_host</span>
+                <span class="mod-desc">USB Host HID class driver. Reads keyboard and mouse boot protocol reports from the OTG port.</span>
+            </div>
+            <div class="mod">
+                <span class="mod-name">ble_hid_client</span>
+                <span class="mod-desc">BLE Central role. Discovers, connects, and subscribes to HID report notifications from wireless input devices.</span>
+            </div>
+            <div class="mod">
+                <span class="mod-name">hid_bridge</span>
+                <span class="mod-desc">The router. Takes events from any input source, checks for switch combos, forwards HID reports to the active BLE target.</span>
+            </div>
+            <div class="mod">
+                <span class="mod-name">ble_hid_device</span>
+                <span class="mod-desc">BLE Peripheral role. Implements HOGP with a composite keyboard + mouse report map across four simultaneous connections.</span>
+            </div>
+            <div class="mod">
+                <span class="mod-name">target_switcher</span>
+                <span class="mod-desc">Detects Right Alt + F1&ndash;F4. Tracks slot assignments in NVS, adjusts connection parameters on switch.</span>
+            </div>
+            <div class="mod">
+                <span class="mod-name">led_indicator</span>
+                <span class="mod-desc">Drives the onboard WS2812 via RMT. Solid color per target, blink during pairing, slow pulse when no input device is connected.</span>
+            </div>
+        </div>
+    </section>
+
+    <!-- Switching -->
+    <section>
+        <div class="section-label">Switching</div>
+        <h2>What happens when you press the combo</h2>
+
+        <p class="section-intro">
+            All four computers stay connected. Always.
+            Switching doesn&rsquo;t reconnect; it redirects. The active
+            target drops to a 7.5ms connection interval.
+            Inactive ones idle at 100ms.
+        </p>
+
+        <div class="target-grid">
+            <div class="target-card">
+                <div class="target-dot-lg" style="background: var(--t1);"></div>
+                <div class="target-combo">RAlt+F1</div>
+                <div class="target-name">Target 1</div>
+            </div>
+            <div class="target-card">
+                <div class="target-dot-lg" style="background: var(--t2);"></div>
+                <div class="target-combo">RAlt+F2</div>
+                <div class="target-name">Target 2</div>
+            </div>
+            <div class="target-card">
+                <div class="target-dot-lg" style="background: var(--t3);"></div>
+                <div class="target-combo">RAlt+F3</div>
+                <div class="target-name">Target 3</div>
+            </div>
+            <div class="target-card">
+                <div class="target-dot-lg" style="background: var(--t4);"></div>
+                <div class="target-combo">RAlt+F4</div>
+                <div class="target-name">Target 4</div>
+            </div>
+        </div>
+
+        <ol class="switch-steps">
+            <li>Release all keys and buttons on the old target</li>
+            <li>Update the active target index</li>
+            <li>Set LED to the new target&rsquo;s color</li>
+            <li>Ramp old target to 100ms interval, new target to 7.5ms</li>
+            <li>Begin forwarding HID reports to the new target</li>
+        </ol>
+
+        <table class="params">
+            <thead>
+                <tr>
+                    <th>State</th>
+                    <th>Interval</th>
+                    <th>Latency</th>
+                    <th>Timeout</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>Active</td>
+                    <td>7.5 ms</td>
+                    <td>0</td>
+                    <td>5 s</td>
+                </tr>
+                <tr>
+                    <td>Inactive</td>
+                    <td>100 ms</td>
+                    <td>4</td>
+                    <td>10 s</td>
+                </tr>
+                <tr>
+                    <td>Pairing</td>
+                    <td>15 ms</td>
+                    <td>0</td>
+                    <td>5 s</td>
+                </tr>
+            </tbody>
+        </table>
+    </section>
+
+    <footer>
+        <p>OmniHID &mdash; ESP32-S3 Bluetooth HID Multiplexer</p>
+    </footer>
+
+</div>
+
+</body>
+</html>
