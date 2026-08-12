@@ -16,6 +16,12 @@
 
 #define NVS_NAMESPACE    "omnihid"
 #define NVS_KEY_SLOT     "active_slot"
+/* Key is versioned because the level's units changed (whole multipliers ->
+ * thirds). The two scales overlap in the 3..12 range, so a stored value cannot
+ * be told apart between them -- reading an old one would silently interpret 5x
+ * as 1.67x. A new key means the old value is ignored and the default applies
+ * once; the stale "mouse_sens" entry is harmless dead weight in NVS. */
+#define NVS_KEY_MOUSE_SENS "mouse_sens3"
 #define NIMBLE_BOND_NS   "nimble_bond"
 #define NVS_PARTITION    "nvs"
 
@@ -174,6 +180,99 @@ esp_err_t nvs_bond_manager_set_active_slot(uint8_t slot)
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     return err;
+}
+
+uint8_t nvs_bond_manager_get_mouse_sens(void)
+{
+    nvs_handle_t h;
+    uint8_t level = 0;   /* 0 = unset; mouse_settings maps it to the default */
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, NVS_KEY_MOUSE_SENS, &level);
+        nvs_close(h);
+    }
+    return level;
+}
+
+esp_err_t nvs_bond_manager_set_mouse_sens(uint8_t level)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+
+    err = nvs_set_u8(h, NVS_KEY_MOUSE_SENS, level);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+static esp_err_t erase_namespace(const char *ns)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ns, NVS_READWRITE, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;   /* nothing stored is already the desired state */
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "open '%s' for erase failed: %s", ns, esp_err_to_name(err));
+        return err;
+    }
+    err = nvs_erase_all(h);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+bool nvs_bond_manager_take_once(const char *key)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        /* Cannot read the latch, so cannot prove this is the first run. Refuse
+         * rather than risk repeating a destructive one-shot. */
+        ESP_LOGE(TAG, "once-latch '%s': NVS unavailable, refusing to run", key);
+        return false;
+    }
+
+    uint8_t done = 0;
+    nvs_get_u8(h, key, &done);
+    if (done) {
+        nvs_close(h);
+        return false;
+    }
+
+    /* Latch BEFORE the caller acts. If the action reboots or browns out
+     * halfway, the retry must not repeat it -- a half-cleared bond store is
+     * recoverable, a loop that re-clears every boot is what broke this last
+     * time. */
+    esp_err_t err = nvs_set_u8(h, key, 1);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "once-latch '%s': could not persist latch (%s), refusing",
+                 key, esp_err_to_name(err));
+        return false;
+    }
+
+    ESP_LOGW(TAG, "once-latch '%s': firing, will not run again", key);
+    return true;
+}
+
+esp_err_t nvs_bond_manager_clear_bonds(uint8_t slot)
+{
+    ESP_LOGW(TAG, "clearing bonds for slot %u — this target must be re-paired", slot);
+
+    esp_err_t err = erase_namespace(slot_ns_name(slot));
+
+    /* nimble_bond holds the live keys of whichever slot is currently booted.
+     * Erasing it while a different slot is active would throw away THAT
+     * target's working pairing, so only touch it when the slot being cleared
+     * is the one in use. Clearing an inactive slot is just the stored copy. */
+    esp_err_t err2 = ESP_OK;
+    if (slot == nvs_bond_manager_get_active_slot()) {
+        err2 = erase_namespace(NIMBLE_BOND_NS);
+    }
+
+    return (err != ESP_OK) ? err : err2;
 }
 
 esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot)

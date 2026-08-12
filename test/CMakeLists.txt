@@ -17,6 +17,8 @@ set(MOCKS_DIR "${CMAKE_SOURCE_DIR}/mocks")
 set(CORE_SOURCES
     "${MAIN_DIR}/core/target_switcher.c"
     "${MAIN_DIR}/core/hid_bridge.c"
+    "${MAIN_DIR}/core/mouse_settings.c"
+    "${MAIN_DIR}/core/settings_mode.c"
 )
 
 # Common include path so #include "core/hid_event.h" works
@@ -40,6 +42,16 @@ target_include_directories(test_hid_bridge PRIVATE ${CORE_INCLUDES})
 target_compile_options(test_hid_bridge PRIVATE -pedantic)
 target_link_libraries(test_hid_bridge PRIVATE unity)
 
+# test_settings: sensitivity dial + settings-mode keyboard layer (pure C).
+add_executable(test_settings
+    test_settings.c
+    "${MAIN_DIR}/core/mouse_settings.c"
+    "${MAIN_DIR}/core/settings_mode.c"
+)
+target_include_directories(test_settings PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_settings PRIVATE -pedantic)
+target_link_libraries(test_settings PRIVATE unity)
+
 # test_ble_hid_adapter: BLE adapter send paths and mbuf leak fix tests.
 # Uses mock headers (mocks/) to shadow ESP-IDF includes. The adapter .c file
 # is #included directly by the test to access static functions. No -pedantic
@@ -57,9 +69,10 @@ target_link_libraries(test_nvs_bond_manager PRIVATE unity)
 # Convenience target: run all tests
 add_custom_target(run_tests
     COMMAND test_target_switcher
+    COMMAND test_settings
     COMMAND test_hid_bridge
     COMMAND test_ble_hid_adapter
     COMMAND test_nvs_bond_manager
-    DEPENDS test_target_switcher test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager
+    DEPENDS test_target_switcher test_settings test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager
     COMMENT "Running all omnihid tests"
 )

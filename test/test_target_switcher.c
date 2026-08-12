@@ -64,9 +64,21 @@ void test_DW_1_1_keyboard_report_is_8_bytes(void)
     TEST_ASSERT_EQUAL(8, sizeof(hid_keyboard_report_t));
 }
 
-void test_DW_1_1_mouse_report_is_4_bytes(void)
+/* hid_mouse_report_t is deliberately NOT the 4-byte wire report. The USB mouse
+ * reports faster than BLE can transmit, so the output adapter combines several
+ * input reports into one packet, and a combined delta overflows a signed byte.
+ * The internal type therefore carries full-resolution axes; ble_mouse_wire_t is
+ * what must stay 4 bytes (asserted in test_ble_hid_adapter). */
+void test_DW_1_1_mouse_axes_exceed_wire_range(void)
 {
-    TEST_ASSERT_EQUAL(4, sizeof(hid_mouse_report_t));
+    hid_mouse_report_t r;
+    memset(&r, 0, sizeof(r));
+
+    r.x = 1000;
+    r.y = -1000;
+
+    TEST_ASSERT_EQUAL_INT16(1000, r.x);
+    TEST_ASSERT_EQUAL_INT16(-1000, r.y);
 }
 
 void test_DW_1_1_modifier_bit_layout(void)
@@ -351,7 +363,7 @@ int main(void)
 
     /* DW-1.1: Report struct sizes */
     RUN_TEST(test_DW_1_1_keyboard_report_is_8_bytes);
-    RUN_TEST(test_DW_1_1_mouse_report_is_4_bytes);
+    RUN_TEST(test_DW_1_1_mouse_axes_exceed_wire_range);
     RUN_TEST(test_DW_1_1_modifier_bit_layout);
 
     /* DW-1.2: Port struct functionality */

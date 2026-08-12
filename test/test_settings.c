@@ -1,0 +1,397 @@
+/*
+ * test_settings.c -- Unity tests for mouse_settings and settings_mode.
+ *
+ * Covers the sensitivity dial (range, end stops, persistence callback) and the
+ * modal keyboard layer (enter/exit, press-edge detection, key capture).
+ */
+#include "core/mouse_settings.h"
+#include "core/settings_mode.h"
+#include "unity.h"
+
+#include <string.h>
+
+/* ---- Save callback tracking ---- */
+static int     saved_calls = 0;
+static uint8_t saved_level = 0;
+
+static void mock_save(uint8_t level, void *ctx)
+{
+    (void)ctx;
+    saved_calls++;
+    saved_level = level;
+}
+
+/* ---- Mode change callback tracking ---- */
+static int  mode_change_calls = 0;
+static bool mode_last_active  = false;
+
+static void mock_mode_change(bool active, void *ctx)
+{
+    (void)ctx;
+    mode_change_calls++;
+    mode_last_active = active;
+}
+
+void setUp(void)
+{
+    saved_calls = 0;
+    saved_level = 0;
+    mode_change_calls = 0;
+    mode_last_active  = false;
+    mouse_settings_init(MOUSE_SENS_DEFAULT, mock_save, NULL);
+    settings_mode_init(mock_mode_change, NULL);
+}
+
+void tearDown(void) { }
+
+/* ---- Helpers ---- */
+
+static hid_keyboard_report_t kb(uint8_t mods, uint8_t k0)
+{
+    hid_keyboard_report_t r;
+    memset(&r, 0, sizeof(r));
+    r.modifiers = mods;
+    r.keys[0]   = k0;
+    return r;
+}
+
+/* Press then release a key, so the next press is a fresh edge. */
+static void tap(uint8_t mods, uint8_t key)
+{
+    hid_keyboard_report_t down = kb(mods, key);
+    hid_keyboard_report_t up   = kb(0, 0);
+    settings_mode_check_and_consume(&down);
+    settings_mode_check_and_consume(&up);
+}
+
+/* ==================================================================
+ * MOUSE_SETTINGS
+ * ================================================================== */
+
+void test_init_uses_stored_level(void)
+{
+    mouse_settings_init(8, mock_save, NULL);
+    TEST_ASSERT_EQUAL_UINT8(8, mouse_settings_get_level());
+    TEST_ASSERT_EQUAL(0, saved_calls);   /* init must not write flash */
+}
+
+void test_init_falls_back_to_default_when_unset(void)
+{
+    mouse_settings_init(0, mock_save, NULL);   /* 0 = nothing stored */
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT, mouse_settings_get_level());
+}
+
+void test_init_falls_back_to_default_when_corrupt(void)
+{
+    mouse_settings_init(200, mock_save, NULL);
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT, mouse_settings_get_level());
+}
+
+void test_step_up_and_down(void)
+{
+    mouse_settings_step(+1);
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT + 1, mouse_settings_get_level());
+    mouse_settings_step(-1);
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT, mouse_settings_get_level());
+    TEST_ASSERT_EQUAL(2, saved_calls);
+}
+
+void test_step_holds_at_end_stops(void)
+{
+    for (int i = 0; i < 50; i++) {
+        mouse_settings_step(+1);
+    }
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_MAX, mouse_settings_get_level());
+
+    for (int i = 0; i < 50; i++) {
+        mouse_settings_step(-1);
+    }
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_MIN, mouse_settings_get_level());
+}
+
+void test_no_save_when_value_unchanged(void)
+{
+    mouse_settings_set_level(MOUSE_SENS_MAX);
+    int calls_after_first = saved_calls;
+
+    mouse_settings_set_level(MOUSE_SENS_MAX);
+    mouse_settings_step(+1);   /* already at the end stop */
+
+    TEST_ASSERT_EQUAL(calls_after_first, saved_calls);
+}
+
+void test_reset_returns_to_default(void)
+{
+    mouse_settings_set_level(MOUSE_SENS_MAX);
+    mouse_settings_reset();
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT, mouse_settings_get_level());
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT, saved_level);
+}
+
+void test_curve_slow_movement_uses_floor(void)
+{
+    mouse_settings_set_level(6 * MOUSE_SENS_SCALE);
+    /* Same multiplier for a 1-unit and 2-unit twitch: fine positioning is
+     * linear, so slow drags stay predictable. */
+    TEST_ASSERT_EQUAL(mouse_settings_factor_scaled(1),
+                      mouse_settings_factor_scaled(2));
+}
+
+void test_curve_ramps_then_caps_at_level(void)
+{
+    mouse_settings_set_level(6 * MOUSE_SENS_SCALE);
+
+    int slow = mouse_settings_factor_scaled(2);
+    int mid  = mouse_settings_factor_scaled(4);
+    int fast = mouse_settings_factor_scaled(50);
+
+    TEST_ASSERT_TRUE(mid > slow);
+    TEST_ASSERT_EQUAL(6 * MOUSE_SENS_SCALE, fast);   /* cap IS the level */
+    TEST_ASSERT_TRUE(fast >= mid);
+}
+
+void test_curve_at_minimum_level_is_passthrough(void)
+{
+    mouse_settings_set_level(MOUSE_SENS_MIN);
+    /* MOUSE_SENS_SCALE in scaled units is 1x. */
+    TEST_ASSERT_EQUAL(MOUSE_SENS_SCALE, mouse_settings_factor_scaled(1));
+    TEST_ASSERT_EQUAL(MOUSE_SENS_SCALE, mouse_settings_factor_scaled(100));
+}
+
+void test_curve_never_exceeds_level(void)
+{
+    for (uint8_t lvl = MOUSE_SENS_MIN; lvl <= MOUSE_SENS_MAX; lvl++) {
+        mouse_settings_set_level(lvl);
+        for (int speed = 0; speed < 200; speed++) {
+            int f = mouse_settings_factor_scaled(speed);
+            TEST_ASSERT_TRUE(f >= MOUSE_SENS_SCALE);   /* never below 1x */
+            TEST_ASSERT_TRUE(f <= (int)lvl);
+        }
+    }
+}
+
+/* ==================================================================
+ * STEP SIZE AND FRACTIONAL MOTION
+ * ================================================================== */
+
+void test_one_step_is_a_third_of_a_multiplier(void)
+{
+    mouse_settings_set_level(6 * MOUSE_SENS_SCALE);
+    int before = mouse_settings_factor_scaled(50);   /* at the cap */
+
+    mouse_settings_step(+1);
+    int after = mouse_settings_factor_scaled(50);
+
+    /* One step moves the cap by one scaled unit -- a third of a multiplier,
+     * not a whole one. This is the whole point of the fixed-point level. */
+    TEST_ASSERT_EQUAL(before + 1, after);
+}
+
+void test_three_steps_make_one_whole_multiplier(void)
+{
+    mouse_settings_set_level(6 * MOUSE_SENS_SCALE);
+    for (int i = 0; i < MOUSE_SENS_SCALE; i++) {
+        mouse_settings_step(+1);
+    }
+    TEST_ASSERT_EQUAL_UINT8(7 * MOUSE_SENS_SCALE, mouse_settings_get_level());
+}
+
+void test_accelerate_passes_through_at_minimum_level(void)
+{
+    mouse_accel_state_t st = {0, 0};
+    int16_t x, y;
+
+    mouse_settings_set_level(MOUSE_SENS_MIN);
+    mouse_settings_accelerate(3, -4, &st, &x, &y);
+
+    TEST_ASSERT_EQUAL_INT16(3, x);
+    TEST_ASSERT_EQUAL_INT16(-4, y);
+}
+
+void test_accelerate_carries_fractional_motion(void)
+{
+    mouse_accel_state_t st = {0, 0};
+    int16_t x, y;
+    int total = 0;
+
+    /* Level 16 puts the slow-movement floor at 8/3 = 2.67x. Truncating every
+     * report would deliver a flat 2x and the fractional part of the dial would
+     * be invisible; the carry has to make it show up over successive reports. */
+    mouse_settings_set_level(16);
+    for (int i = 0; i < 3; i++) {
+        mouse_settings_accelerate(1, 0, &st, &x, &y);
+        total += x;
+    }
+
+    TEST_ASSERT_EQUAL(8, total);   /* 3 x 2.67 = 8, not 3 x 2 = 6 */
+}
+
+void test_accelerate_carry_never_reverses_direction(void)
+{
+    mouse_accel_state_t st = {0, 0};
+    int16_t x, y;
+
+    mouse_settings_set_level(16);
+    for (int i = 0; i < 20; i++) {
+        mouse_settings_accelerate(-1, 0, &st, &x, &y);
+        TEST_ASSERT_TRUE(x <= 0);   /* leftward input, never a rightward step */
+        TEST_ASSERT_TRUE(st.x <= 0);
+    }
+}
+
+void test_accelerate_residual_stays_sub_unit(void)
+{
+    mouse_accel_state_t st = {0, 0};
+    int16_t x, y;
+
+    /* The carry is a remainder, not an accumulator -- it must never grow into
+     * a debt that dumps a jump into some later report. */
+    for (uint8_t lvl = MOUSE_SENS_MIN; lvl <= MOUSE_SENS_MAX; lvl++) {
+        mouse_settings_set_level(lvl);
+        for (int raw = -127; raw <= 127; raw++) {
+            mouse_settings_accelerate(raw, raw, &st, &x, &y);
+            TEST_ASSERT_TRUE(st.x > -MOUSE_SENS_SCALE && st.x < MOUSE_SENS_SCALE);
+            TEST_ASSERT_TRUE(st.y > -MOUSE_SENS_SCALE && st.y < MOUSE_SENS_SCALE);
+        }
+    }
+}
+
+/* ==================================================================
+ * SETTINGS_MODE
+ * ================================================================== */
+
+void test_mode_starts_inactive_and_forwards(void)
+{
+    hid_keyboard_report_t r = kb(0, HID_KEY_MINUS);
+    TEST_ASSERT_FALSE(settings_mode_check_and_consume(&r));
+    TEST_ASSERT_FALSE(settings_mode_is_active());
+}
+
+void test_alt_s_enters_mode_and_is_consumed(void)
+{
+    hid_keyboard_report_t r = kb(HID_MOD_LEFT_ALT, HID_KEY_S);
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+    TEST_ASSERT_TRUE(settings_mode_is_active());
+    TEST_ASSERT_EQUAL(1, mode_change_calls);
+    TEST_ASSERT_TRUE(mode_last_active);
+}
+
+void test_minus_and_equal_adjust_only_while_active(void)
+{
+    tap(0, HID_KEY_MINUS);                       /* outside the mode */
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT, mouse_settings_get_level());
+
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);            /* enter */
+    tap(0, HID_KEY_MINUS);
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT - 1, mouse_settings_get_level());
+
+    tap(0, HID_KEY_EQUAL);
+    tap(0, HID_KEY_EQUAL);
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT + 1, mouse_settings_get_level());
+}
+
+/* A keyboard that repeats its report while a key is held must not run the
+ * setting to its end stop. */
+void test_held_key_steps_only_once(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+
+    hid_keyboard_report_t down = kb(0, HID_KEY_MINUS);
+    for (int i = 0; i < 10; i++) {
+        settings_mode_check_and_consume(&down);
+    }
+
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT - 1, mouse_settings_get_level());
+}
+
+void test_zero_resets_while_active(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    tap(0, HID_KEY_EQUAL);
+    tap(0, HID_KEY_EQUAL);
+    TEST_ASSERT_NOT_EQUAL(MOUSE_SENS_DEFAULT, mouse_settings_get_level());
+
+    tap(0, HID_KEY_0);
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT, mouse_settings_get_level());
+}
+
+void test_esc_exits_mode(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    TEST_ASSERT_TRUE(settings_mode_is_active());
+
+    tap(0, HID_KEY_ESC);
+    TEST_ASSERT_FALSE(settings_mode_is_active());
+    TEST_ASSERT_FALSE(mode_last_active);
+
+    /* Back to forwarding */
+    hid_keyboard_report_t r = kb(0, HID_KEY_MINUS);
+    TEST_ASSERT_FALSE(settings_mode_check_and_consume(&r));
+}
+
+void test_alt_s_toggles_mode_off(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    TEST_ASSERT_TRUE(settings_mode_is_active());
+
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    TEST_ASSERT_FALSE(settings_mode_is_active());
+}
+
+/* While adjusting, stray keys must not leak to the computer. */
+void test_unrelated_keys_are_swallowed_while_active(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+
+    hid_keyboard_report_t r = kb(0, 0x04);   /* 'a' */
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+    TEST_ASSERT_EQUAL_UINT8(MOUSE_SENS_DEFAULT, mouse_settings_get_level());
+}
+
+void test_typing_unaffected_when_inactive(void)
+{
+    hid_keyboard_report_t a   = kb(0, 0x04);
+    hid_keyboard_report_t s   = kb(0, HID_KEY_S);       /* S without Alt */
+    hid_keyboard_report_t esc = kb(0, HID_KEY_ESC);
+
+    TEST_ASSERT_FALSE(settings_mode_check_and_consume(&a));
+    TEST_ASSERT_FALSE(settings_mode_check_and_consume(&s));
+    TEST_ASSERT_FALSE(settings_mode_check_and_consume(&esc));
+    TEST_ASSERT_FALSE(settings_mode_is_active());
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+
+    RUN_TEST(test_init_uses_stored_level);
+    RUN_TEST(test_init_falls_back_to_default_when_unset);
+    RUN_TEST(test_init_falls_back_to_default_when_corrupt);
+    RUN_TEST(test_step_up_and_down);
+    RUN_TEST(test_step_holds_at_end_stops);
+    RUN_TEST(test_no_save_when_value_unchanged);
+    RUN_TEST(test_reset_returns_to_default);
+    RUN_TEST(test_curve_slow_movement_uses_floor);
+    RUN_TEST(test_curve_ramps_then_caps_at_level);
+    RUN_TEST(test_curve_at_minimum_level_is_passthrough);
+    RUN_TEST(test_curve_never_exceeds_level);
+
+    RUN_TEST(test_one_step_is_a_third_of_a_multiplier);
+    RUN_TEST(test_three_steps_make_one_whole_multiplier);
+    RUN_TEST(test_accelerate_passes_through_at_minimum_level);
+    RUN_TEST(test_accelerate_carries_fractional_motion);
+    RUN_TEST(test_accelerate_carry_never_reverses_direction);
+    RUN_TEST(test_accelerate_residual_stays_sub_unit);
+
+    RUN_TEST(test_mode_starts_inactive_and_forwards);
+    RUN_TEST(test_alt_s_enters_mode_and_is_consumed);
+    RUN_TEST(test_minus_and_equal_adjust_only_while_active);
+    RUN_TEST(test_held_key_steps_only_once);
+    RUN_TEST(test_zero_resets_while_active);
+    RUN_TEST(test_esc_exits_mode);
+    RUN_TEST(test_alt_s_toggles_mode_off);
+    RUN_TEST(test_unrelated_keys_are_swallowed_while_active);
+    RUN_TEST(test_typing_unaffected_when_inactive);
+
+    return UNITY_END();
+}

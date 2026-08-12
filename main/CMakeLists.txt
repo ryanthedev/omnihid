@@ -2,6 +2,8 @@ idf_component_register(
     SRCS "main.c"
           "core/target_switcher.c"
           "core/hid_bridge.c"
+          "core/mouse_settings.c"
+          "core/settings_mode.c"
           "adapters/ble_hid_adapter.c"
           "adapters/nvs_bond_manager.c"
           "adapters/usb_hid_adapter.c"

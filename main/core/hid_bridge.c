@@ -9,6 +9,7 @@
  */
 #include "core/hid_bridge.h"
 #include "core/target_switcher.h"
+#include "core/settings_mode.h"
 #include <string.h>
 
 /* Module state -- set by hid_bridge_init */
@@ -49,6 +50,12 @@ void hid_bridge_init(const hid_output_port_t *output, uint8_t initial_target)
 
 void hid_bridge_on_keyboard(const hid_keyboard_report_t *report)
 {
+    /* Settings mode goes first: while it is active it owns the keyboard, so a
+     * target-switch chord typed during adjustment should not also switch. */
+    if (settings_mode_check_and_consume(report)) {
+        return;
+    }
+
     /* Pass report through the target switcher */
     bool consumed = target_switcher_check_and_consume(report);
     if (consumed) {

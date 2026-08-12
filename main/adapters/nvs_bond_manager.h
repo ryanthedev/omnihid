@@ -23,6 +23,7 @@
 #ifndef NVS_BOND_MANAGER_H
 #define NVS_BOND_MANAGER_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -51,10 +52,49 @@ esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot);
 esp_err_t nvs_bond_manager_save_bonds(uint8_t slot);
 
 /*
+ * Forget one target's pairing: erases both "ble_bond_<slot>" and the live
+ * "nimble_bond" store, leaving the other slots untouched.
+ *
+ * Needed because a bond is agreed between two parties and can only be undone
+ * by both. If the host forgets the device but the board keeps the key, the
+ * board asks to encrypt with a key the host no longer has; the host cannot
+ * answer and drops the link, forever. Clearing this side makes the board pair
+ * fresh instead of trying to resume.
+ *
+ * Must be called AFTER nvs_bond_manager_restore_bonds() for the same slot,
+ * which would otherwise repopulate nimble_bond from the copy being erased.
+ */
+esp_err_t nvs_bond_manager_clear_bonds(uint8_t slot);
+
+/*
+ * One-shot latch. Returns true the first time it is called for a given key and
+ * records that fact in NVS; every call after that returns false, including
+ * across reboots and reflashes.
+ *
+ * Exists so a recovery action can be shipped in firmware without it running on
+ * every boot. That distinction is not cosmetic: a bond-clearing step that
+ * repeats will erase the very pairing it was added to make possible, because
+ * the user pairs while the firmware carrying it is still installed. Latching
+ * makes "run once" a property of the device rather than of how quickly someone
+ * reflashes afterwards.
+ *
+ * Key must be <= 15 characters (NVS limit). Version the key when reusing.
+ */
+bool nvs_bond_manager_take_once(const char *key);
+
+/*
  * Set the BLE base MAC address for a slot.
  * Modifies the low nibble of the last byte of the factory MAC.
  * Must be called BEFORE esp_bt_controller_init().
  */
 esp_err_t nvs_bond_manager_set_slot_mac(uint8_t slot);
+
+/*
+ * Mouse sensitivity level, adjusted in settings mode (LAlt+S).
+ * get returns 0 when nothing has been stored yet -- mouse_settings_init treats
+ * any out-of-range value, including 0, as "use the default".
+ */
+uint8_t   nvs_bond_manager_get_mouse_sens(void);
+esp_err_t nvs_bond_manager_set_mouse_sens(uint8_t level);
 
 #endif /* NVS_BOND_MANAGER_H */

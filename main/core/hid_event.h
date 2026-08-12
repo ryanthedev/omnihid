@@ -27,6 +27,13 @@
 #define HID_KEY_3   0x20
 #define HID_KEY_4   0x21
 
+/* ---------- HID usage codes for settings mode ---------- */
+#define HID_KEY_0      0x27
+#define HID_KEY_S      0x16
+#define HID_KEY_MINUS  0x2D
+#define HID_KEY_EQUAL  0x2E
+#define HID_KEY_ESC    0x29
+
 /* ---------- Keyboard boot report (8 bytes) ---------- */
 typedef struct {
     uint8_t modifiers;   /* Modifier bitmap (see HID_MOD_* above) */
@@ -34,13 +41,23 @@ typedef struct {
     uint8_t keys[6];     /* Up to 6 simultaneous key codes (0x00 = none) */
 } __attribute__((packed)) hid_keyboard_report_t;
 
-/* ---------- Mouse boot report (4 bytes) ---------- */
+/* ---------- Mouse movement event (internal, NOT a wire format) ----------
+ *
+ * X/Y are wider than the 8-bit USB/BLE boot-protocol fields on purpose. The
+ * USB mouse reports at ~118Hz but a BLE link only transmits once per
+ * connection interval (~15ms), so an output adapter has to combine several
+ * input reports into one transmission -- and a combined delta routinely
+ * exceeds what a signed byte holds. Clamping to the wire range is the output
+ * adapter's job, at the moment it builds the packet; carrying anything that
+ * does not fit is too (see ble_hid_adapter). Keeping this struct wider means
+ * motion is never destroyed before it reaches the layer that owns that
+ * decision. */
 typedef struct {
     uint8_t buttons;     /* Button bitmap: bit0=left, bit1=right, bit2=middle */
-    int8_t  x;           /* X displacement (relative) */
-    int8_t  y;           /* Y displacement (relative) */
+    int16_t x;           /* X displacement (relative), full resolution */
+    int16_t y;           /* Y displacement (relative), full resolution */
     int8_t  wheel;       /* Wheel displacement (relative) */
-} __attribute__((packed)) hid_mouse_report_t;
+} hid_mouse_report_t;
 
 /* Maximum number of switchable targets */
 #define OMNIHID_MAX_TARGETS 4

@@ -6,6 +6,7 @@
 
 struct ble_gap_conn_desc {
     struct { uint8_t val[6]; } peer_id_addr;
+    uint16_t conn_itvl;   /* connection interval, 1.25ms units */
 };
 
 struct ble_gap_event_listener { int dummy; };
@@ -24,6 +25,7 @@ struct ble_gap_event {
         struct { int status; uint16_t conn_handle; } enc_change;
         struct { uint16_t conn_handle; } repeat_pairing;
         struct { struct { uint16_t conn_handle; struct { uint8_t val[6]; } peer_id_addr; } conn; int reason; } disconnect;
+        struct { int status; uint16_t conn_handle; } conn_update;
     };
 };
 
@@ -34,6 +36,7 @@ struct ble_gap_event {
 #define BLE_GAP_EVENT_DISCONNECT   1
 #define BLE_GAP_EVENT_ENC_CHANGE   2
 #define BLE_GAP_EVENT_REPEAT_PAIRING 3
+#define BLE_GAP_EVENT_CONN_UPDATE  4
 #define BLE_GAP_REPEAT_PAIRING_RETRY 0
 #define BLE_ERR_REM_USER_CONN_TERM 0x13
 #define BLE_ERR_CONN_LIMIT         0x09

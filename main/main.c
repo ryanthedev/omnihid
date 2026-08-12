@@ -23,11 +23,46 @@
 #include "adapters/nvs_bond_manager.h"
 #include "adapters/usb_hid_adapter.h"
 #include "core/hid_bridge.h"
+#include "core/mouse_settings.h"
+#include "core/settings_mode.h"
 
 #define TAG "omnihid"
 
+/* The level counts thirds of a multiplier, which is not a useful thing to read
+ * in a log. Split it into whole and tenths so it prints as "5.0x" -- a third
+ * lands on .0/.3/.6, so one decimal is all the precision there is. */
+#define SENS_WHOLE(level)   ((unsigned)((level) / MOUSE_SENS_SCALE))
+#define SENS_TENTHS(level)  ((unsigned)(((level) % MOUSE_SENS_SCALE) * 10 \
+                                        / MOUSE_SENS_SCALE))
+
+/* Persist a sensitivity change made in settings mode. Called only when the
+ * level actually changed, so this does not write flash on every keystroke. */
+static void on_sens_changed(uint8_t level, void *ctx)
+{
+    (void)ctx;
+    esp_err_t err = nvs_bond_manager_set_mouse_sens(level);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "could not persist sensitivity: %s", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "mouse sensitivity %u.%ux", SENS_WHOLE(level), SENS_TENTHS(level));
+}
+
+static void on_settings_mode_changed(bool active, void *ctx)
+{
+    (void)ctx;
+    uint8_t level = mouse_settings_get_level();
+    ESP_LOGI(TAG, "settings mode %s (%u.%ux)",
+             active ? "ENTERED — [-]/[=] adjust, [0] reset, [Esc] exit" : "exited",
+             SENS_WHOLE(level), SENS_TENTHS(level));
+}
+
 void app_main(void)
 {
+    /* NimBLE logs two INFO lines per notify -- at mouse report rate that is a
+     * steady UART write on the report path, and it buries anything else in the
+     * log. Warnings and errors still come through. */
+    esp_log_level_set("NimBLE", ESP_LOG_WARN);
+
     /* Step 1: Init NVS */
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -44,6 +79,19 @@ void app_main(void)
     /* Step 3: Restore BLE bonds for this slot into NimBLE's live namespace */
     nvs_bond_manager_restore_bonds(active_slot);
 
+    /* One-shot recovery for target 1 (slot 0), 2026-08-12. That MacBook was
+     * told to forget the device while the board kept its key, so the board
+     * offered a key the laptop no longer had and the link died every time.
+     * Only the board can undo its half.
+     *
+     * Latched, unlike the first attempt at this: that one ran on every boot
+     * and erased the pairing it had just enabled. Clearing an inactive slot
+     * touches only its stored copy, so whichever target is booted keeps
+     * working and this can run from any slot. */
+    if (nvs_bond_manager_take_once("clr_slot0_v1")) {
+        nvs_bond_manager_clear_bonds(0);
+    }
+
     /* Step 4: Set per-slot MAC address (before any BT init) */
     nvs_bond_manager_set_slot_mac(active_slot);
 
@@ -53,6 +101,13 @@ void app_main(void)
 
     /* Step 6: Init bridge with BLE output and active slot */
     hid_bridge_init(&ble_port, active_slot);
+
+    /* Step 6a: Restore mouse sensitivity and arm settings mode (LAlt+S) */
+    mouse_settings_init(nvs_bond_manager_get_mouse_sens(), on_sens_changed, NULL);
+    settings_mode_init(on_settings_mode_changed, NULL);
+    ESP_LOGI(TAG, "mouse sensitivity %u.%ux (LAlt+S to adjust)",
+             SENS_WHOLE(mouse_settings_get_level()),
+             SENS_TENTHS(mouse_settings_get_level()));
 
     /* Step 7: Init USB Host HID adapter */
     usb_hid_adapter_init();

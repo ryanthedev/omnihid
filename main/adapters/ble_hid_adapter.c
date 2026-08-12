@@ -31,8 +31,10 @@
 #include "esp_hidd.h"
 #include "esp_hid_common.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #include "host/ble_hs.h"
 #include "host/ble_gatt.h"
@@ -232,6 +234,170 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
 }
 
 /* -------------------------------------------------------------------------
+ * Mouse output: rate-matching the USB mouse to the BLE link.
+ *
+ * The mouse reports at ~118Hz (one every ~8.5ms) but a BLE connection only
+ * transmits once per connection interval -- typically 15ms, so roughly 66
+ * opportunities a second. Notifying per input report queued packets faster
+ * than the radio drained them, the msys pool ran dry, and ble_hs_mbuf_from_flat
+ * started returning NULL: a hardware capture logged 2697 'mbuf alloc failed'
+ * in 120 seconds, each one a discarded piece of the user's hand movement.
+ * Motion arriving with holes punched in it is what the cursor jumping was.
+ *
+ * So movement is ACCUMULATED here and flushed at most once per connection
+ * interval, combining however many input reports landed in between. Nothing is
+ * dropped; it is merged. Two consequences follow:
+ *
+ *   - The wire format is 8-bit (see s_hid_report_map), so a flush can only
+ *     carry +-127 per axis. Whatever exceeds that stays in the accumulator and
+ *     goes out on the next interval, which is why fast flicks land over a few
+ *     transmissions rather than being truncated.
+ *   - Button changes must not wait for the rate gate -- a click delayed by an
+ *     interval is a click that feels broken -- so they flush immediately.
+ *
+ * A periodic timer drains whatever is left when the hand stops, because the
+ * mouse goes silent then and no further input report would arrive to push it.
+ * ------------------------------------------------------------------------- */
+#define MOUSE_WIRE_MAX      127   /* descriptor logical max (0x25 0x7F) */
+#define MOUSE_PEND_MAX      (MOUSE_WIRE_MAX * 4)  /* cap on banked motion */
+#define MOUSE_FLUSH_MS      8     /* drain timer period */
+#define MOUSE_ITVL_MS_DFLT  15    /* assumed interval until the link reports one */
+
+/* 4-byte BLE mouse report -- must match the descriptor byte-for-byte. */
+typedef struct {
+    uint8_t buttons;
+    int8_t  x;
+    int8_t  y;
+    int8_t  wheel;
+} __attribute__((packed)) ble_mouse_wire_t;
+
+static int32_t  s_pend_x       = 0;   /* motion accepted but not yet transmitted */
+static int32_t  s_pend_y       = 0;
+static int32_t  s_pend_wheel   = 0;
+static uint8_t  s_pend_buttons = 0;
+static uint8_t  s_sent_buttons = 0;   /* button state the peer last saw */
+static uint32_t s_last_tx_ms   = 0;
+static uint16_t s_conn_itvl_ms = MOUSE_ITVL_MS_DFLT;
+static esp_timer_handle_t s_mouse_flush_timer = NULL;
+
+/* The accumulator is touched from two tasks -- the USB HID callback feeding it
+ * and the drain timer emptying it -- so every access is serialised. */
+static SemaphoreHandle_t s_mouse_lock = NULL;
+
+static inline int32_t clamp_i32(int32_t v, int32_t lim)
+{
+    if (v >  lim) return  lim;
+    if (v < -lim) return -lim;
+    return v;
+}
+
+static void mouse_pending_reset(void)
+{
+    s_pend_x = s_pend_y = s_pend_wheel = 0;
+}
+
+/* Transmit one combined report if the link is ready for another one.
+ * force: bypass the rate gate (button change -- must not be delayed).
+ * Caller must hold s_mouse_lock. */
+static void mouse_flush_locked(bool force)
+{
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_mouse_val_handle == 0) {
+        return;
+    }
+
+    bool buttons_changed = (s_pend_buttons != s_sent_buttons);
+    if (s_pend_x == 0 && s_pend_y == 0 && s_pend_wheel == 0 && !buttons_changed) {
+        return;
+    }
+
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    bool never_sent = (s_last_tx_ms == 0);
+    if (!force && !buttons_changed && !never_sent &&
+        (now - s_last_tx_ms) < s_conn_itvl_ms) {
+        return;   /* radio has no slot yet -- keep accumulating */
+    }
+
+    ble_mouse_wire_t wire = {
+        .buttons = s_pend_buttons,
+        .x       = (int8_t)clamp_i32(s_pend_x, MOUSE_WIRE_MAX),
+        .y       = (int8_t)clamp_i32(s_pend_y, MOUSE_WIRE_MAX),
+        .wheel   = (int8_t)clamp_i32(s_pend_wheel, MOUSE_WIRE_MAX),
+    };
+
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(&wire, sizeof(wire));
+    if (om == NULL) {
+        /* Pool still dry -- hold the motion and try again next tick rather
+         * than discarding it. */
+        ESP_LOGW(TAG, "send_mouse: mbuf alloc failed, deferring");
+        return;
+    }
+
+    int rc = ble_gatts_notify_custom(s_conn_handle, s_mouse_val_handle, om);
+    if (rc != 0) {
+        os_mbuf_free_chain(om);
+        ESP_LOGW(TAG, "send_mouse notify failed: rc=%d, deferring", rc);
+        return;
+    }
+
+    /* Committed: subtract exactly what went out, keep the remainder. */
+    s_pend_x     -= wire.x;
+    s_pend_y     -= wire.y;
+    s_pend_wheel -= wire.wheel;
+    s_sent_buttons = wire.buttons;
+    /* 0 means "never sent", so nudge it -- otherwise a transmission in the
+     * first millisecond after boot would leave the rate gate wide open. */
+    s_last_tx_ms   = (now == 0) ? 1 : now;
+}
+
+/* Timer callback: drain the tail of a movement once input reports stop. */
+static void mouse_flush_timer_cb(void *arg)
+{
+    (void)arg;
+    if (s_mouse_lock == NULL || xSemaphoreTake(s_mouse_lock, 0) != pdTRUE) {
+        return;   /* producer holds it -- it will flush anyway */
+    }
+    mouse_flush_locked(false);
+    xSemaphoreGive(s_mouse_lock);
+}
+
+/* -------------------------------------------------------------------------
+ * ble_send_mouse -- accept a movement event from the bridge.
+ *
+ * Never transmits more than one packet itself; it merges into the accumulator
+ * and lets mouse_flush() decide whether the link is ready.
+ * ------------------------------------------------------------------------- */
+static int ble_send_mouse(uint8_t target, const hid_mouse_report_t *report,
+                          void *ctx)
+{
+    (void)target;
+    (void)ctx;
+
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_mouse_val_handle == 0) {
+        return 0;
+    }
+
+    if (s_mouse_lock == NULL) {
+        return 0;
+    }
+    xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
+
+    /* A zero report with zero buttons is the bridge releasing the old target
+     * on a switch -- it must land as an actual packet, not merge into nothing. */
+    bool is_release = (report->x == 0 && report->y == 0 && report->wheel == 0 &&
+                       report->buttons == 0 && s_sent_buttons != 0);
+
+    s_pend_x       = clamp_i32(s_pend_x + report->x, MOUSE_PEND_MAX);
+    s_pend_y       = clamp_i32(s_pend_y + report->y, MOUSE_PEND_MAX);
+    s_pend_wheel   = clamp_i32(s_pend_wheel + report->wheel, MOUSE_WIRE_MAX);
+    s_pend_buttons = report->buttons;
+
+    mouse_flush_locked(is_release);
+
+    xSemaphoreGive(s_mouse_lock);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
  * our_gap_event -- single-connection GAP event handling.
  * ------------------------------------------------------------------------- */
 static int our_gap_event(struct ble_gap_event *event, void *arg)
@@ -263,6 +429,16 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
 
         s_conn_handle = event->connect.conn_handle;
 
+        /* The peer picks the connection interval, and it is the rate the mouse
+         * output must match. desc.conn_itvl is in 1.25ms units. */
+        s_conn_itvl_ms = (uint16_t)((desc.conn_itvl * 125) / 100);
+        if (s_conn_itvl_ms == 0) {
+            s_conn_itvl_ms = MOUSE_ITVL_MS_DFLT;
+        }
+        mouse_pending_reset();
+        s_sent_buttons = 0;
+        ESP_LOGI(TAG, "conn interval %ums -> mouse flush rate", s_conn_itvl_ms);
+
         ESP_LOGI(TAG, "GAP CONNECT: conn=%u peer=%02x:%02x:%02x:%02x:%02x:%02x",
                  s_conn_handle,
                  desc.peer_id_addr.val[5], desc.peer_id_addr.val[4],
@@ -275,6 +451,17 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
         }
         break;
 
+    case BLE_GAP_EVENT_CONN_UPDATE:
+        /* The peer can renegotiate mid-session; the flush rate follows it. */
+        if (ble_gap_conn_find(event->conn_update.conn_handle, &desc) == 0) {
+            uint16_t itvl_ms = (uint16_t)((desc.conn_itvl * 125) / 100);
+            if (itvl_ms > 0) {
+                s_conn_itvl_ms = itvl_ms;
+            }
+            ESP_LOGI(TAG, "GAP CONN_UPDATE: interval now %ums", s_conn_itvl_ms);
+        }
+        break;
+
     case BLE_GAP_EVENT_ENC_CHANGE:
         ESP_LOGI(TAG, "GAP ENC_CHANGE: conn=%u status=%d",
                  event->enc_change.conn_handle, event->enc_change.status);
@@ -282,7 +469,24 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
             ESP_LOGE(TAG, "encryption failed — disconnecting");
             ble_gap_terminate(event->enc_change.conn_handle,
                               BLE_ERR_REM_USER_CONN_TERM);
+            break;
         }
+        /* Encryption is up, so NimBLE has this peer's keys in its own
+         * 'nimble_bond' namespace. That namespace is scratch: every boot
+         * erases it and repopulates it from 'ble_bond_<slot>'. Copying out
+         * only on an orderly LAlt+n switch was not enough -- a pairing formed
+         * here did not survive a power cycle, a crash or a reflash, and the
+         * failure is silent and permanent: the peer keeps the key it agreed
+         * to while the board reverts to an older one, so it advertises, the
+         * peer sees it, and neither can complete a connection ever again.
+         * Persist on every successful encryption instead.
+         *
+         * This costs a handful of NVS writes per connection rather than per
+         * pairing. That is deliberate: NimBLE gives no clean "this was a new
+         * bond" signal here, and a redundant copy is cheap next to losing a
+         * pairing. It runs on the NimBLE host task, which ble_store_config
+         * already uses for its own NVS writes. */
+        nvs_bond_manager_save_bonds(s_active_slot);
         break;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING:
@@ -298,6 +502,9 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
                  event->disconnect.reason);
         if (event->disconnect.conn.conn_handle == s_conn_handle) {
             s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            /* Banked motion belongs to a link that no longer exists. */
+            mouse_pending_reset();
+            s_sent_buttons = 0;
         }
         start_advertising();
         break;
@@ -349,34 +556,6 @@ static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report
     return 0;
 }
 
-/* -------------------------------------------------------------------------
- * ble_send_mouse -- send mouse report to the single connected peer.
- * ------------------------------------------------------------------------- */
-static int ble_send_mouse(uint8_t target, const hid_mouse_report_t *report,
-                          void *ctx)
-{
-    (void)target;
-    (void)ctx;
-
-    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_mouse_val_handle == 0) {
-        return 0;
-    }
-
-    struct os_mbuf *om = ble_hs_mbuf_from_flat((const void *)report,
-                                                sizeof(hid_mouse_report_t));
-    if (om == NULL) {
-        ESP_LOGE(TAG, "send_mouse: mbuf alloc failed");
-        return -1;
-    }
-
-    int rc = ble_gatts_notify_custom(s_conn_handle, s_mouse_val_handle, om);
-    if (rc != 0) {
-        os_mbuf_free_chain(om);
-        ESP_LOGE(TAG, "send_mouse notify failed: rc=%d", rc);
-        return -1;
-    }
-    return 0;
-}
 
 /* -------------------------------------------------------------------------
  * ble_on_target_switch -- save bonds and reboot into new slot identity.
@@ -487,6 +666,20 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
 
     /* Step 10: Start NimBLE host task */
     ESP_ERROR_CHECK(esp_nimble_enable(nimble_host_task));
+
+    /* Step 11: Start the mouse drain timer. Input reports stop arriving the
+     * moment the hand stops, so without a tick the last accumulated movement
+     * would sit unsent until the next time the mouse moves. */
+    s_mouse_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(s_mouse_lock != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+
+    const esp_timer_create_args_t flush_args = {
+        .callback = mouse_flush_timer_cb,
+        .name     = "mouse_flush",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&flush_args, &s_mouse_flush_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(s_mouse_flush_timer,
+                                             MOUSE_FLUSH_MS * 1000));
 
     ESP_LOGI(TAG, "BLE HID adapter initialized (single-connection, slot %u)",
              s_active_slot);

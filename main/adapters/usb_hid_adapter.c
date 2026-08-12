@@ -29,17 +29,20 @@
 #include "adapters/usb_hid_adapter.h"
 
 #include <string.h>
+#include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_timer.h"
 #include "usb/usb_host.h"
 #include "usb/hid_host.h"
 #include "usb/hid_usage_keyboard.h"
 
 #include "core/hid_bridge.h"
 #include "core/hid_event.h"
+#include "core/mouse_settings.h"
 
 #define TAG "usb_hid_adapter"
 
@@ -59,6 +62,150 @@ typedef struct {
 } usb_event_t;
 
 static QueueHandle_t s_event_queue = NULL;
+
+/* -------------------------------------------------------------------------
+ * Mouse sensor-glitch filter (jerk-based spike suppression).
+ *
+ * This mouse's optical sensor intermittently loses tracking and sprays a
+ * ~300ms burst of garbage movement -- Y pinned near saturation (+/-127) while
+ * X thrashes sign -- which makes the cursor fly across the screen ("the laser
+ * goes crazy"). Hardware capture of one burst:
+ *     x=7  y=-6    <- smooth slow drift (real hand motion)
+ *     x=8  y=+60   <- onset: Y teleports, sign reversed
+ *     x=22 y=+125  <- saturated
+ *     ...~20 incoherent reports over ~300ms, then back to x=5 y=-2
+ *
+ * Key insight: real motion RAMPS (small frame-to-frame change in delta), a
+ * glitch TELEPORTS. So we gate on *jerk* -- the change from the last GOOD
+ * (forwarded) delta -- not on raw magnitude, which a legitimate fast flick
+ * also produces. A report is a glitch spike when it is both a large jerk from
+ * the last good delta AND large in absolute terms. During a burst the jerk
+ * reference stays frozen at the last good delta, so every garbage report in
+ * the burst is caught; the first normal report (small jerk) ends it cleanly.
+ *
+ * On a spike the caller zeroes X/Y (freezing the cursor) but still forwards
+ * buttons and wheel, so clicks/scroll keep working through a glitch. A safety
+ * cap prevents freezing movement for longer than MOUSE_GLITCH_MAX reports in
+ * case a genuinely sustained fast motion ever trips the filter.
+ *
+ * A rolling ~2s history ring is kept purely to log the lead-up when a burst is
+ * first suppressed, so we can confirm the filter is catching real glitches.
+ * ------------------------------------------------------------------------- */
+/* Diagnostic trace of large mouse reports, off by default -- it adds a UART
+ * write to the report path. Set to 1 when investigating cursor behaviour; it
+ * is what identified the BLE report drops behind the "jumping" cursor. */
+#define MOUSE_TRACE           0
+#define MOUSE_TRACE_MIN       12  /* only trace reports at least this large */
+
+#define MOUSE_HIST_LEN        128
+#define MOUSE_HIST_WINDOW_MS  2000  /* "last 2 seconds" of context for the dump */
+#define MOUSE_GLITCH_JERK     40    /* per-axis change from last good delta ... */
+#define MOUSE_GLITCH_MAG      40    /* ...AND report this large => spike */
+#define MOUSE_GLITCH_MAX      50    /* safety: never freeze longer than this */
+#define MOUSE_GLITCH_IDLE_MS  200   /* a motion pause resets the jerk reference */
+#define MOUSE_GLITCH_LOG_CD   100   /* reports between burst dumps (rate limit) */
+
+typedef struct {
+    int8_t   x, y, w;
+    uint32_t t_ms;
+} mouse_sample_t;
+
+static mouse_sample_t s_mhist[MOUSE_HIST_LEN];
+static int      s_mhist_pos  = 0;   /* next write slot */
+static int      s_mhist_fill = 0;   /* valid samples so far (<= LEN) */
+static int      s_prev_fx    = 0;   /* last FORWARDED raw delta -- the jerk ... */
+static int      s_prev_fy    = 0;   /* ...reference; frozen while suppressing */
+static int      s_consec_sup = 0;   /* consecutive suppressed reports in a burst */
+static uint32_t s_last_ms    = 0;   /* timestamp of previous report */
+static int      s_log_cd     = 0;   /* dump rate-limit counter */
+
+static inline int iabs_i(int v) { return v < 0 ? -v : v; }
+
+/* Returns true if this report's X/Y is a sensor-glitch spike and its movement
+ * should be dropped (zeroed) before forwarding. Buttons/wheel are unaffected. */
+static bool mouse_glitch_filter(int8_t x, int8_t y, int8_t w)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+
+    /* A pause in motion means the next move starts from rest -- drop the stale
+     * jerk reference so a normal move after idle isn't mistaken for a spike. */
+    if (s_last_ms != 0 && (now - s_last_ms) > MOUSE_GLITCH_IDLE_MS) {
+        s_prev_fx = 0;
+        s_prev_fy = 0;
+        s_consec_sup = 0;
+    }
+    s_last_ms = now;
+
+    int mag = iabs_i(x);
+    { int my = iabs_i(y); if (my > mag) mag = my; }
+    int jerk = iabs_i((int)x - s_prev_fx);
+    { int jy = iabs_i((int)y - s_prev_fy); if (jy > jerk) jerk = jy; }
+
+    /* Push into the rolling history ring (used only for the diagnostic dump). */
+    s_mhist[s_mhist_pos].x    = x;
+    s_mhist[s_mhist_pos].y    = y;
+    s_mhist[s_mhist_pos].w    = w;
+    s_mhist[s_mhist_pos].t_ms = now;
+    s_mhist_pos = (s_mhist_pos + 1) % MOUSE_HIST_LEN;
+    if (s_mhist_fill < MOUSE_HIST_LEN) s_mhist_fill++;
+    if (s_log_cd > 0) s_log_cd--;
+
+    bool spike = (jerk >= MOUSE_GLITCH_JERK) && (mag >= MOUSE_GLITCH_MAG)
+                 && (s_consec_sup < MOUSE_GLITCH_MAX);
+
+    if (spike) {
+        /* Dump the last ~2s on the first spike of a burst (rate-limited) so we
+         * can confirm the filter is catching genuine glitches, not real motion. */
+        if (s_consec_sup == 0 && s_log_cd == 0) {
+            ESP_LOGW(TAG, "=== MOUSE GLITCH suppressed: mag=%d jerk=%d -- last %dms ===",
+                     mag, jerk, MOUSE_HIST_WINDOW_MS);
+            for (int k = 0; k < s_mhist_fill; k++) {
+                int idx = (s_mhist_pos - s_mhist_fill + k + MOUSE_HIST_LEN * 2) % MOUSE_HIST_LEN;
+                mouse_sample_t *s = &s_mhist[idx];
+                if (now - s->t_ms <= MOUSE_HIST_WINDOW_MS) {
+                    ESP_LOGW(TAG, "  t-%4ums x=%4d y=%4d w=%2d",
+                             (unsigned)(now - s->t_ms), s->x, s->y, s->w);
+                }
+            }
+            s_log_cd = MOUSE_GLITCH_LOG_CD;
+        }
+        s_consec_sup++;
+        return true;   /* caller zeroes X/Y */
+    }
+
+    /* Normal report: it becomes the new jerk reference. */
+    if (s_consec_sup > 0) {
+        ESP_LOGW(TAG, "MOUSE GLITCH ended after %d suppressed report(s)", s_consec_sup);
+    }
+    s_consec_sup = 0;
+    s_prev_fx = x;
+    s_prev_fy = y;
+    return false;
+}
+
+/* -------------------------------------------------------------------------
+ * Mouse acceleration (pointer sensitivity).
+ *
+ * Slow moves stay near 1:1 for precision; fast moves amplify, so a flick
+ * crosses the screen without giving up fine control. The curve is driven by
+ * a single speed scalar (dominant axis + half the other -- a cheap integer
+ * stand-in for vector magnitude) so diagonal motion accelerates like straight
+ * motion does. The curve, the speed scalar and the fractional arithmetic all
+ * live in core/mouse_settings, because the user retunes the curve at runtime
+ * through settings mode and none of it needs ESP-IDF; this adapter only owns
+ * the per-stream carry state and hands over each raw delta.
+ *
+ * Output is full-resolution: hid_mouse_report_t carries 16-bit axes, so
+ * nothing is clamped or banked here. Fitting the motion into the 8-bit BLE
+ * wire format -- and carrying whatever does not fit -- belongs to the output
+ * adapter, which is the layer that knows how often the link can actually
+ * transmit. Scaling and transmitting were tangled together before, and that
+ * cost real motion: the USB side clamped to 127 per report at ~118Hz while
+ * BLE could only send ~66 of those per second.
+ * ------------------------------------------------------------------------- */
+/* Sub-unit motion carried between reports. Only ever touched from the HID
+ * interface callback, which is a single task -- no lock needed. */
+static mouse_accel_state_t s_accel;
 
 /* -------------------------------------------------------------------------
  * hid_host_interface_callback -- fires from HID background task on each
@@ -139,28 +286,39 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             int8_t raw_y     = (int8_t)data[off + 2];
             int8_t raw_wheel = (data_len > (size_t)(off + 3)) ? (int8_t)data[off + 3] : 0;
 
-            /* Mouse acceleration: slow moves stay precise, fast moves amplify.
-             * speed = magnitude of raw movement vector
-             * factor = base + speed * gain, ramping from ~3x to ~15x */
-            int abs_x = raw_x < 0 ? -raw_x : raw_x;
-            int abs_y = raw_y < 0 ? -raw_y : raw_y;
-            int speed = (abs_x > abs_y) ? abs_x + (abs_y >> 1)
-                                        : abs_y + (abs_x >> 1);
+            /* Sensor-glitch filter: on a spike burst, zero the movement so the
+             * cursor freezes instead of flying. Buttons/wheel still forward. */
+            bool was_spike = mouse_glitch_filter(raw_x, raw_y, raw_wheel);
+            if (was_spike) {
+                raw_x = 0;
+                raw_y = 0;
+            }
 
-            int factor;
-            if (speed <= 1)      factor = 2;
-            else if (speed <= 3) factor = 1 + (speed - 1) * 2;
-            else if (speed <= 8) factor = 5 + (speed - 3);
-            else                 factor = 12 + (speed - 8);
-            if (factor > 20) factor = 20;
+            /* Sensitivity: scale the raw deltas. Full resolution -- the output
+             * adapter clamps to its wire format. */
+            int16_t accel_x, accel_y;
+            mouse_settings_accelerate(raw_x, raw_y, &s_accel,
+                                      &accel_x, &accel_y);
 
-            int16_t scaled_x = (int16_t)raw_x * factor;
-            int16_t scaled_y = (int16_t)raw_y * factor;
-
-            if (scaled_x > 127) scaled_x = 127;
-            if (scaled_x < -128) scaled_x = -128;
-            if (scaled_y > 127) scaled_y = 127;
-            if (scaled_y < -128) scaled_y = -128;
+#if MOUSE_TRACE
+            /* TEMPORARY diagnostic -- characterise the teleport glitches the
+             * jerk filter is not catching. Reports arrive at ~118Hz, which a
+             * full trace would push past what 115200 baud can carry, so only
+             * candidate spikes are logged; ordinary motion (raw <= ~7) is
+             * silent. Remove once the filter is tuned (MOUSE_TRACE at top). */
+            {
+                int in_x = (int)(int8_t)data[off + 1];
+                int in_y = (int)(int8_t)data[off + 2];
+                if (iabs_i(in_x) >= MOUSE_TRACE_MIN || iabs_i(in_y) >= MOUSE_TRACE_MIN) {
+                    ESP_LOGW(TAG, "MT %lu %d,%d s%d o%d,%d",
+                             (unsigned long)(esp_timer_get_time() / 1000),
+                             in_x, in_y, was_spike ? 1 : 0,
+                             (int)accel_x, (int)accel_y);
+                }
+            }
+#else
+            (void)was_spike;
+#endif
 
             static int16_t wheel_accum = 0;
 
@@ -177,8 +335,8 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
 
             hid_mouse_report_t mouse;
             mouse.buttons = data[off];
-            mouse.x       = (int8_t)scaled_x;
-            mouse.y       = (int8_t)scaled_y;
+            mouse.x       = accel_x;
+            mouse.y       = accel_y;
             mouse.wheel   = emit_wheel;
 
             static uint8_t prev_buttons = 0;

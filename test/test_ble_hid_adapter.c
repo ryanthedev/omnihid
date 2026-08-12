@@ -73,6 +73,41 @@ int os_mbuf_free_chain(struct os_mbuf *om)
     return 0;
 }
 
+#include "esp_timer.h"
+#include "freertos/semphr.h"
+
+/* Mock clock -- the mouse rate gate is time-driven, so tests drive it here. */
+static int64_t mock_now_us = 0;
+int64_t esp_timer_get_time(void) { return mock_now_us; }
+static void advance_ms(int ms) { mock_now_us += (int64_t)ms * 1000; }
+
+/* The drain timer is exercised by calling mouse_flush_timer_cb() directly. */
+esp_err_t esp_timer_create(const esp_timer_create_args_t *args,
+                           esp_timer_handle_t *out_handle)
+{
+    (void)args;
+    *out_handle = (esp_timer_handle_t)1;
+    return ESP_OK;
+}
+esp_err_t esp_timer_start_periodic(esp_timer_handle_t timer, uint64_t period_us)
+{
+    (void)timer; (void)period_us;
+    return ESP_OK;
+}
+
+/* Mutex mock -- tests are single-threaded; track depth to prove take/give pair. */
+static int mock_lock_depth = 0;
+static int mock_lock_max_depth = 0;
+SemaphoreHandle_t xSemaphoreCreateMutex(void) { return (SemaphoreHandle_t)1; }
+int xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
+{
+    (void)sem; (void)ticks;
+    mock_lock_depth++;
+    if (mock_lock_depth > mock_lock_max_depth) mock_lock_max_depth = mock_lock_depth;
+    return pdTRUE;
+}
+int xSemaphoreGive(SemaphoreHandle_t sem) { (void)sem; mock_lock_depth--; return pdTRUE; }
+
 /* ---- Include the source under test (static functions become visible) ---- */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -100,6 +135,17 @@ void setUp(void)
     s_conn_handle      = BLE_HS_CONN_HANDLE_NONE;
     s_kb_val_handle    = 0;
     s_mouse_val_handle = 0;
+
+    /* Mouse accumulator + rate gate */
+    s_pend_x = s_pend_y = s_pend_wheel = 0;
+    s_pend_buttons = 0;
+    s_sent_buttons = 0;
+    s_last_tx_ms   = 0;
+    s_conn_itvl_ms = MOUSE_ITVL_MS_DFLT;
+    s_mouse_lock   = (SemaphoreHandle_t)1;
+    mock_now_us    = 0;
+    mock_lock_depth = 0;
+    mock_lock_max_depth = 0;
 }
 
 void tearDown(void) { }
@@ -240,71 +286,181 @@ void test_send_mouse_no_val_handle_returns_0(void)
     TEST_ASSERT_EQUAL(0, mock_mbuf_from_flat_calls);
 }
 
-void test_send_mouse_mbuf_alloc_fails_returns_neg1(void)
+/* Helper: feed one movement event to the adapter. */
+static int send_move(int16_t x, int16_t y)
 {
-    set_connected();
-    mock_mbuf_from_flat_return = NULL;
-
     hid_mouse_report_t report;
     memset(&report, 0, sizeof(report));
-
-    int rc = ble_send_mouse(0, &report, NULL);
-
-    TEST_ASSERT_EQUAL(-1, rc);
-    TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
-    TEST_ASSERT_EQUAL(0, mock_notify_custom_calls);
-    TEST_ASSERT_EQUAL(0, mock_mbuf_free_chain_calls);
+    report.x = x;
+    report.y = y;
+    return ble_send_mouse(0, &report, NULL);
 }
 
-void test_send_mouse_notify_success_no_free(void)
+/* The descriptor declares 4 bytes (buttons + 3 signed axes). If this struct
+ * ever grows, the peer parses garbage. */
+void test_mouse_wire_report_is_4_bytes(void)
+{
+    TEST_ASSERT_EQUAL(4, sizeof(ble_mouse_wire_t));
+}
+
+void test_send_mouse_first_move_transmits(void)
 {
     set_connected();
     mock_mbuf_from_flat_return = &mock_mbuf_storage;
-    mock_notify_custom_return  = 0;
 
-    hid_mouse_report_t report;
-    memset(&report, 0, sizeof(report));
+    TEST_ASSERT_EQUAL(0, send_move(10, -5));
 
-    int rc = ble_send_mouse(0, &report, NULL);
-
-    TEST_ASSERT_EQUAL(0, rc);
-    TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
     TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
     TEST_ASSERT_EQUAL(0, mock_mbuf_free_chain_calls);
+    /* Fully transmitted -- nothing left banked */
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_x);
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_y);
 }
 
-void test_send_mouse_notify_fails_frees_mbuf(void)
+/* The whole point of the change: input arrives faster than the link can send,
+ * and the excess must be merged, not dropped. */
+void test_send_mouse_within_interval_accumulates_instead_of_sending(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_move(10, 0);                 /* transmits immediately */
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
+
+    advance_ms(4);  send_move(6, 0);  /* still inside the 15ms interval */
+    advance_ms(4);  send_move(4, 0);
+
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);   /* no extra packets */
+    TEST_ASSERT_EQUAL_INT32(10, s_pend_x);            /* 6+4 banked, not lost */
+}
+
+void test_send_mouse_next_interval_sends_combined_delta(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_move(10, 0);
+    advance_ms(4);  send_move(6, 0);
+    advance_ms(4);  send_move(4, 0);
+    advance_ms(8);  send_move(3, 0);   /* now past 15ms since last tx */
+
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_x);   /* 6+4+3 = 13 all went out */
+}
+
+void test_send_mouse_clamps_to_wire_range_and_keeps_remainder(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_move(300, 0);
+
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
+    /* 127 is all a signed byte can carry; the rest waits for the next slot */
+    TEST_ASSERT_EQUAL_INT32(300 - 127, s_pend_x);
+}
+
+void test_send_mouse_remainder_drains_on_timer_without_new_input(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_move(300, 0);
+    TEST_ASSERT_EQUAL_INT32(173, s_pend_x);
+
+    /* Hand has stopped: no further input reports, so the drain timer is the
+     * only thing that can deliver the rest. */
+    advance_ms(16);
+    mouse_flush_timer_cb(NULL);
+
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_INT32(46, s_pend_x);
+}
+
+void test_send_mouse_alloc_failure_defers_motion_instead_of_dropping(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = NULL;   /* pool exhausted */
+
+    TEST_ASSERT_EQUAL(0, send_move(20, 30));
+
+    TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
+    TEST_ASSERT_EQUAL(0, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL(0, mock_mbuf_free_chain_calls);
+    /* The movement is still owed to the user, not discarded */
+    TEST_ASSERT_EQUAL_INT32(20, s_pend_x);
+    TEST_ASSERT_EQUAL_INT32(30, s_pend_y);
+}
+
+void test_send_mouse_notify_failure_frees_mbuf_and_keeps_motion(void)
 {
     set_connected();
     mock_mbuf_from_flat_return = &mock_mbuf_storage;
     mock_notify_custom_return  = -1;
 
-    hid_mouse_report_t report;
-    memset(&report, 0, sizeof(report));
+    send_move(20, 0);
 
-    int rc = ble_send_mouse(0, &report, NULL);
-
-    TEST_ASSERT_EQUAL(-1, rc);
-    TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
     TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
-    TEST_ASSERT_EQUAL(1, mock_mbuf_free_chain_calls);
+    TEST_ASSERT_EQUAL(1, mock_mbuf_free_chain_calls);   /* no leak */
     TEST_ASSERT_EQUAL_PTR(&mock_mbuf_storage, mock_mbuf_free_chain_last);
+    TEST_ASSERT_EQUAL_INT32(20, s_pend_x);              /* retried later */
 }
 
-void test_send_mouse_notify_error_code_frees_mbuf(void)
+void test_send_mouse_button_change_bypasses_rate_gate(void)
 {
     set_connected();
     mock_mbuf_from_flat_return = &mock_mbuf_storage;
-    mock_notify_custom_return  = 42;
 
-    hid_mouse_report_t report;
-    memset(&report, 0, sizeof(report));
+    send_move(10, 0);                       /* consumes this interval's slot */
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
 
-    int rc = ble_send_mouse(0, &report, NULL);
+    hid_mouse_report_t click;
+    memset(&click, 0, sizeof(click));
+    click.buttons = 0x01;
+    advance_ms(2);                          /* well inside the interval */
+    ble_send_mouse(0, &click, NULL);
 
-    TEST_ASSERT_EQUAL(-1, rc);
-    TEST_ASSERT_EQUAL(1, mock_mbuf_free_chain_calls);
-    TEST_ASSERT_EQUAL_PTR(&mock_mbuf_storage, mock_mbuf_free_chain_last);
+    /* A click must not wait for the next connection interval */
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_UINT8(0x01, s_sent_buttons);
+}
+
+void test_send_mouse_banked_motion_is_bounded(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = NULL;   /* nothing can go out */
+
+    for (int i = 0; i < 200; i++) {
+        send_move(127, 127);
+    }
+
+    /* A backlog that grows without bound would coast for seconds once the
+     * link recovers. */
+    TEST_ASSERT_EQUAL_INT32(MOUSE_PEND_MAX, s_pend_x);
+    TEST_ASSERT_EQUAL_INT32(MOUSE_PEND_MAX, s_pend_y);
+}
+
+void test_send_mouse_not_connected_does_not_bank_motion(void)
+{
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_mouse_val_handle = 20;
+
+    TEST_ASSERT_EQUAL(0, send_move(50, 50));
+
+    TEST_ASSERT_EQUAL(0, mock_mbuf_from_flat_calls);
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_x);
+}
+
+void test_send_mouse_lock_is_released(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_move(10, 10);
+    mouse_flush_timer_cb(NULL);
+
+    TEST_ASSERT_EQUAL(0, mock_lock_depth);      /* every take has a give */
+    TEST_ASSERT_EQUAL(1, mock_lock_max_depth);  /* and never nests */
 }
 
 /* ==================================================================
@@ -362,10 +518,18 @@ int main(void)
     /* Mouse send paths */
     RUN_TEST(test_send_mouse_not_connected_returns_0);
     RUN_TEST(test_send_mouse_no_val_handle_returns_0);
-    RUN_TEST(test_send_mouse_mbuf_alloc_fails_returns_neg1);
-    RUN_TEST(test_send_mouse_notify_success_no_free);
-    RUN_TEST(test_send_mouse_notify_fails_frees_mbuf);
-    RUN_TEST(test_send_mouse_notify_error_code_frees_mbuf);
+    RUN_TEST(test_mouse_wire_report_is_4_bytes);
+    RUN_TEST(test_send_mouse_first_move_transmits);
+    RUN_TEST(test_send_mouse_within_interval_accumulates_instead_of_sending);
+    RUN_TEST(test_send_mouse_next_interval_sends_combined_delta);
+    RUN_TEST(test_send_mouse_clamps_to_wire_range_and_keeps_remainder);
+    RUN_TEST(test_send_mouse_remainder_drains_on_timer_without_new_input);
+    RUN_TEST(test_send_mouse_alloc_failure_defers_motion_instead_of_dropping);
+    RUN_TEST(test_send_mouse_notify_failure_frees_mbuf_and_keeps_motion);
+    RUN_TEST(test_send_mouse_button_change_bypasses_rate_gate);
+    RUN_TEST(test_send_mouse_banked_motion_is_bounded);
+    RUN_TEST(test_send_mouse_not_connected_does_not_bank_motion);
+    RUN_TEST(test_send_mouse_lock_is_released);
 
     /* Port wiring */
     RUN_TEST(test_create_returns_valid_port);

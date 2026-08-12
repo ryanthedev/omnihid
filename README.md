@@ -1,0 +1,85 @@
+# OmniHID
+
+Bluetooth HID multiplexer: one keyboard and mouse shared across up to four
+computers. See `PRODUCT.md` for product context and `DESIGN.md` for the
+architecture and protocol details.
+
+## Keyboard shortcuts
+
+These chords are handled by the device and never reach the computer.
+
+| Chord | Action |
+|---|---|
+| `LAlt` + `1` … `4` | Switch to target 1-4 (reboots into that slot's BLE identity) |
+| `LAlt` + `S` | Enter / leave settings mode |
+
+### Settings mode
+
+`LAlt+S` enters a modal layer for adjusting the device itself. **While it is
+active the keyboard does not type to the computer** — every keystroke is
+captured, so a stray key during adjustment cannot land in whatever is open.
+
+| Key | Action |
+|---|---|
+| `-` | Mouse sensitivity down one step |
+| `=` | Mouse sensitivity up one step |
+| `0` | Reset sensitivity to default (5x) |
+| `Esc` | Leave settings mode |
+
+Sensitivity is a single multiplier from 1x to 12x, saved to NVS the moment it
+changes and restored on boot. 1x is raw hardware movement with no acceleration;
+the setting is the maximum multiplier applied to fast movement, and the
+slow-movement multiplier is derived from it.
+
+**One step is a third of a multiplier**, so it takes three presses to move from
+5x to 6x and 33 to cross the whole range. Whole-multiplier steps were too coarse
+to settle on — at the low end one step doubled the sensitivity. Internally the
+level is stored as thirds (`MOUSE_SENS_MIN` 3 … `MOUSE_SENS_MAX` 36, default
+15); the fractional multiplier is applied with a carried remainder so slow
+movement is not lost to rounding.
+
+There is no on-device feedback for the current setting — when tethered over USB
+it is printed to the serial log as e.g. `mouse sensitivity 5.3x`, otherwise you
+go by feel. Changing the step size versioned the NVS key, so the first boot
+after this change starts from the 5x default regardless of what was stored.
+
+## Building and flashing
+
+**This machine's Homebrew Python installs are broken** (`pyexpat` fails to load
+because it links against a `libexpat` older than the symbols it needs, which
+breaks `ensurepip`, `venv` creation, and `platform.mac_ver()`). ESP-IDF's own
+installer cannot build its virtualenv as a result. The working environment uses
+a uv-managed standalone CPython instead, so `idf.py` needs `IDF_PYTHON_ENV_PATH`
+pointed at it:
+
+```sh
+export PATH=/usr/bin:$PATH
+export IDF_PYTHON_ENV_PATH=~/.espressif/python_env/idf5.3_py3.13_env
+source ~/esp/esp-idf/export.sh
+idf.py -p /dev/cu.wchusbserial5C381872461 flash
+```
+
+If that environment is ever lost, rebuild it without touching Homebrew:
+
+```sh
+uv venv --clear --python 3.13 ~/.espressif/python_env/idf5.3_py3.13_env
+uv pip install --python ~/.espressif/python_env/idf5.3_py3.13_env/bin/python \
+  -r ~/esp/esp-idf/tools/requirements/requirements.core.txt \
+  -c ~/.espressif/espidf.constraints.v5.3.txt
+```
+
+## Tests
+
+Host-side tests build with plain gcc — no ESP-IDF, no hardware:
+
+```sh
+cd test && cmake -S . -B build && cmake --build build
+for t in build/test_*; do "$t"; done
+```
+
+## Reading the serial log
+
+`idf.py monitor` works, but note that opening the port with default serial
+settings asserts DTR/RTS and resets the board into download mode. To watch the
+log without disturbing a running board, deassert both **before** opening the
+port, and never run `esptool` against the port at the same time.
