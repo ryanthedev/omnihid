@@ -6,6 +6,7 @@
  */
 #include "core/mouse_settings.h"
 #include "core/settings_mode.h"
+#include "core/diag.h"
 #include "unity.h"
 
 #include <string.h>
@@ -32,8 +33,21 @@ static void mock_mode_change(bool active, void *ctx)
     mode_last_active = active;
 }
 
+static int  diag_change_calls = 0;
+static bool diag_last_enabled = false;
+
+static void mock_diag_change(bool enabled, void *ctx)
+{
+    (void)ctx;
+    diag_change_calls++;
+    diag_last_enabled = enabled;
+}
+
 void setUp(void)
 {
+    diag_change_calls  = 0;
+    diag_last_enabled  = false;
+    diag_init(mock_diag_change, NULL);
     saved_calls = 0;
     saved_level = 0;
     mode_change_calls = 0;
@@ -360,6 +374,90 @@ void test_typing_unaffected_when_inactive(void)
     TEST_ASSERT_FALSE(settings_mode_is_active());
 }
 
+/* ==================================================================
+ * DIAGNOSTICS TOGGLE (settings mode, L)
+ *
+ * The switch exists so a rare, unpredictable fault can be captured without a
+ * rebuild and reflash. That only holds if it is genuinely reachable from the
+ * keyboard and genuinely off until asked for.
+ * ================================================================== */
+
+static void test_diag_starts_off(void)
+{
+    TEST_ASSERT_FALSE(diag_enabled());
+}
+
+static void test_l_toggles_diag_while_active(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);   /* enter */
+    tap(0, HID_KEY_L);
+    TEST_ASSERT_TRUE(diag_enabled());
+    tap(0, HID_KEY_L);
+    TEST_ASSERT_FALSE(diag_enabled());
+}
+
+static void test_l_does_nothing_when_mode_inactive(void)
+{
+    /* Otherwise every 'l' typed into the computer would flip it. */
+    tap(0, HID_KEY_L);
+    TEST_ASSERT_FALSE(diag_enabled());
+    TEST_ASSERT_EQUAL_INT(0, diag_change_calls);
+}
+
+static void test_l_is_consumed_not_forwarded(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    hid_keyboard_report_t r = kb(0, HID_KEY_L);
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+}
+
+static void test_held_l_toggles_only_once(void)
+{
+    /* A keyboard that repeats its report while held must not strobe it. */
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    hid_keyboard_report_t down = kb(0, HID_KEY_L);
+    settings_mode_check_and_consume(&down);
+    settings_mode_check_and_consume(&down);
+    settings_mode_check_and_consume(&down);
+    TEST_ASSERT_TRUE(diag_enabled());
+    TEST_ASSERT_EQUAL_INT(1, diag_change_calls);
+}
+
+static void test_diag_change_callback_reports_new_state(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    tap(0, HID_KEY_L);
+    TEST_ASSERT_EQUAL_INT(1, diag_change_calls);
+    TEST_ASSERT_TRUE(diag_last_enabled);
+}
+
+static void test_diag_set_to_same_state_is_not_a_change(void)
+{
+    diag_set(false);
+    TEST_ASSERT_EQUAL_INT(0, diag_change_calls);
+    diag_set(true);
+    diag_set(true);
+    TEST_ASSERT_EQUAL_INT(1, diag_change_calls);
+}
+
+static void test_diag_does_not_survive_reinit(void)
+{
+    /* Not persisted on purpose: a diagnostic mode that outlives a reboot is
+     * one that gets left on by accident. */
+    diag_set(true);
+    diag_init(mock_diag_change, NULL);
+    TEST_ASSERT_FALSE(diag_enabled());
+}
+
+static void test_toggling_diag_does_not_disturb_sensitivity(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    uint8_t before = mouse_settings_get_level();
+    tap(0, HID_KEY_L);
+    TEST_ASSERT_EQUAL_UINT8(before, mouse_settings_get_level());
+    TEST_ASSERT_EQUAL_INT(0, saved_calls);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -392,6 +490,16 @@ int main(void)
     RUN_TEST(test_alt_s_toggles_mode_off);
     RUN_TEST(test_unrelated_keys_are_swallowed_while_active);
     RUN_TEST(test_typing_unaffected_when_inactive);
+
+    RUN_TEST(test_diag_starts_off);
+    RUN_TEST(test_l_toggles_diag_while_active);
+    RUN_TEST(test_l_does_nothing_when_mode_inactive);
+    RUN_TEST(test_l_is_consumed_not_forwarded);
+    RUN_TEST(test_held_l_toggles_only_once);
+    RUN_TEST(test_diag_change_callback_reports_new_state);
+    RUN_TEST(test_diag_set_to_same_state_is_not_a_change);
+    RUN_TEST(test_diag_does_not_survive_reinit);
+    RUN_TEST(test_toggling_diag_does_not_disturb_sensitivity);
 
     return UNITY_END();
 }

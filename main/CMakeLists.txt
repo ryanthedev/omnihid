@@ -4,6 +4,8 @@ idf_component_register(
           "core/hid_bridge.c"
           "core/mouse_settings.c"
           "core/settings_mode.c"
+          "core/scroll_filter.c"
+          "core/diag.c"
           "adapters/ble_hid_adapter.c"
           "adapters/nvs_bond_manager.c"
           "adapters/usb_hid_adapter.c"

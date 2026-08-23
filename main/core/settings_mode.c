@@ -3,6 +3,7 @@
  */
 #include "core/settings_mode.h"
 #include "core/mouse_settings.h"
+#include "core/diag.h"
 #include <stddef.h>
 
 static bool                      s_active;
@@ -92,6 +93,9 @@ bool settings_mode_check_and_consume(const hid_keyboard_report_t *report)
             break;
         case HID_KEY_0:
             mouse_settings_reset();
+            break;
+        case HID_KEY_L:
+            diag_toggle();
             break;
         case HID_KEY_ESC:
             set_active(false);

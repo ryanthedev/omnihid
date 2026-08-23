@@ -7,6 +7,7 @@
  *     -  /  _     sensitivity down one step
  *     =  /  +     sensitivity up one step
  *     0           reset sensitivity to default
+ *     L           toggle verbose diagnostic logging (see core/diag.h)
  *     Esc         leave settings mode
  *     LAlt+S      leave settings mode (same chord toggles)
  *

@@ -19,6 +19,8 @@ set(CORE_SOURCES
     "${MAIN_DIR}/core/hid_bridge.c"
     "${MAIN_DIR}/core/mouse_settings.c"
     "${MAIN_DIR}/core/settings_mode.c"
+    "${MAIN_DIR}/core/scroll_filter.c"
+    "${MAIN_DIR}/core/diag.c"
 )
 
 # Common include path so #include "core/hid_event.h" works
@@ -47,16 +49,26 @@ add_executable(test_settings
     test_settings.c
     "${MAIN_DIR}/core/mouse_settings.c"
     "${MAIN_DIR}/core/settings_mode.c"
+    "${MAIN_DIR}/core/diag.c"
 )
 target_include_directories(test_settings PRIVATE ${CORE_INCLUDES})
 target_compile_options(test_settings PRIVATE -pedantic)
 target_link_libraries(test_settings PRIVATE unity)
 
+# test_scroll_filter: scroll wheel conditioning (pure C, pedantic-safe).
+add_executable(test_scroll_filter
+    test_scroll_filter.c
+    "${MAIN_DIR}/core/scroll_filter.c"
+)
+target_include_directories(test_scroll_filter PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_scroll_filter PRIVATE -pedantic)
+target_link_libraries(test_scroll_filter PRIVATE unity)
+
 # test_ble_hid_adapter: BLE adapter send paths and mbuf leak fix tests.
 # Uses mock headers (mocks/) to shadow ESP-IDF includes. The adapter .c file
 # is #included directly by the test to access static functions. No -pedantic
 # because the adapter source uses ESP-IDF patterns incompatible with -pedantic.
-add_executable(test_ble_hid_adapter test_ble_hid_adapter.c)
+add_executable(test_ble_hid_adapter test_ble_hid_adapter.c "${MAIN_DIR}/core/diag.c")
 target_include_directories(test_ble_hid_adapter PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES})
 target_link_libraries(test_ble_hid_adapter PRIVATE unity)
 
@@ -70,9 +82,10 @@ target_link_libraries(test_nvs_bond_manager PRIVATE unity)
 add_custom_target(run_tests
     COMMAND test_target_switcher
     COMMAND test_settings
+    COMMAND test_scroll_filter
     COMMAND test_hid_bridge
     COMMAND test_ble_hid_adapter
     COMMAND test_nvs_bond_manager
-    DEPENDS test_target_switcher test_settings test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager
+    DEPENDS test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager
     COMMENT "Running all omnihid tests"
 )

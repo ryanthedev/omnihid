@@ -40,13 +40,22 @@ static struct os_mbuf  mock_mbuf_storage;
 static struct os_mbuf *mock_mbuf_from_flat_return = NULL;
 static int             mock_mbuf_from_flat_calls  = 0;
 
+/* The bytes the peer would actually receive. Needed to assert on the wheel,
+ * whose whole fix is about what one packet is allowed to carry. */
+static uint8_t  mock_last_flat[8];
+static uint16_t mock_last_flat_len = 0;
+
 struct os_mbuf *ble_hs_mbuf_from_flat(const void *buf, uint16_t len)
 {
-    (void)buf;
-    (void)len;
+    mock_last_flat_len = len;
+    memcpy(mock_last_flat, buf,
+           len <= sizeof(mock_last_flat) ? len : sizeof(mock_last_flat));
     mock_mbuf_from_flat_calls++;
     return mock_mbuf_from_flat_return;
 }
+
+/* Byte 3 of the 4-byte report (buttons, x, y, wheel). */
+static int8_t sent_wheel(void) { return (int8_t)mock_last_flat[3]; }
 
 /* Mock state for ble_gatts_notify_custom */
 static int mock_notify_custom_return = 0;
@@ -296,6 +305,15 @@ static int send_move(int16_t x, int16_t y)
     return ble_send_mouse(0, &report, NULL);
 }
 
+/* Helper: feed one scroll notch to the adapter. */
+static int send_wheel(int8_t w)
+{
+    hid_mouse_report_t report;
+    memset(&report, 0, sizeof(report));
+    report.wheel = w;
+    return ble_send_mouse(0, &report, NULL);
+}
+
 /* The descriptor declares 4 bytes (buttons + 3 signed axes). If this struct
  * ever grows, the peer parses garbage. */
 void test_mouse_wire_report_is_4_bytes(void)
@@ -503,6 +521,104 @@ void test_send_keyboard_ignores_target_parameter(void)
  * Test runner
  * ================================================================== */
 
+/* ==================================================================
+ * WHEEL PACING
+ *
+ * Measured on hardware 2026-08-22: detents arrive every 4-8ms while the link
+ * has a slot every 15ms, so summing them put wheel=-2 and wheel=-3 on the
+ * wire. A scroll notch is discrete and hosts accelerate on magnitude, so
+ * merged notches read as a jump and feel lumpy. One notch per packet.
+ * ================================================================== */
+
+void test_wheel_sends_one_notch_per_packet(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_wheel(-1);                       /* first one transmits immediately */
+    TEST_ASSERT_EQUAL_INT8(-1, sent_wheel());
+}
+
+void test_wheel_within_interval_banks_instead_of_merging(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_wheel(-1);                       /* goes out, bank empty */
+    advance_ms(4);  send_wheel(-1);       /* inside the 15ms slot: banks */
+    advance_ms(4);  send_wheel(-1);       /* banks */
+    advance_ms(8);  send_wheel(-1);       /* 16ms since tx: this one flushes */
+
+    /* Three notches were banked when the slot opened. The old code summed
+     * them and put wheel=-3 on the wire -- exactly what the hardware capture
+     * caught. Only one may leave; the rest stay banked. */
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_INT8(-1, sent_wheel());
+    TEST_ASSERT_EQUAL_INT32(-2, s_pend_wheel);
+}
+
+void test_wheel_never_puts_more_than_one_notch_on_the_wire(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    /* The exact hardware cadence that produced merged wheel=-3. */
+    for (int i = 0; i < 40; i++) {
+        advance_ms(6);
+        send_wheel(-1);
+        TEST_ASSERT_TRUE(sent_wheel() >= -1 && sent_wheel() <= 1);
+    }
+}
+
+void test_wheel_remainder_drains_over_later_intervals(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_wheel(-1);
+    advance_ms(4); send_wheel(-1);
+    advance_ms(4); send_wheel(-1);
+    advance_ms(8); send_wheel(-1);     /* flushes one, banks two */
+    TEST_ASSERT_EQUAL_INT32(-2, s_pend_wheel);
+
+    /* Nothing new arrives; the drain timer pays the bank out one at a time. */
+    advance_ms(16); mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL_INT8(-1, sent_wheel());
+    TEST_ASSERT_EQUAL_INT32(-1, s_pend_wheel);
+
+    advance_ms(16); mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL_INT8(-1, sent_wheel());
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_wheel);   /* all three delivered */
+}
+
+void test_wheel_bank_is_bounded_so_a_stall_cannot_become_a_jump(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_wheel(-1);                 /* opens the rate gate */
+    for (int i = 0; i < 100; i++) {
+        send_wheel(-1);             /* no clock advance: link never gets a slot */
+    }
+    TEST_ASSERT_TRUE(s_pend_wheel >= -MOUSE_WHEEL_PEND_MAX);
+}
+
+void test_pointer_still_coalesces(void)
+{
+    /* Pacing is a wheel rule only -- merging X/Y is correct and must survive,
+     * it is what fixed the dropped-motion problem in the first place. */
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_move(10, 0);
+    advance_ms(4);  send_move(6, 0);
+    advance_ms(4);  send_move(4, 0);
+    advance_ms(8);  send_move(3, 0);
+
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_x);   /* 6+4+3 merged into one packet */
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -530,6 +646,13 @@ int main(void)
     RUN_TEST(test_send_mouse_banked_motion_is_bounded);
     RUN_TEST(test_send_mouse_not_connected_does_not_bank_motion);
     RUN_TEST(test_send_mouse_lock_is_released);
+
+    RUN_TEST(test_wheel_sends_one_notch_per_packet);
+    RUN_TEST(test_wheel_within_interval_banks_instead_of_merging);
+    RUN_TEST(test_wheel_never_puts_more_than_one_notch_on_the_wire);
+    RUN_TEST(test_wheel_remainder_drains_over_later_intervals);
+    RUN_TEST(test_wheel_bank_is_bounded_so_a_stall_cannot_become_a_jump);
+    RUN_TEST(test_pointer_still_coalesces);
 
     /* Port wiring */
     RUN_TEST(test_create_returns_valid_port);

@@ -47,6 +47,7 @@
 
 #include "core/hid_event.h"
 #include "core/target_switcher.h"
+#include "core/diag.h"
 
 extern void ble_store_config_init(void);
 
@@ -260,6 +261,30 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
  * ------------------------------------------------------------------------- */
 #define MOUSE_WIRE_MAX      127   /* descriptor logical max (0x25 0x7F) */
 #define MOUSE_PEND_MAX      (MOUSE_WIRE_MAX * 4)  /* cap on banked motion */
+
+/*
+ * The wheel is paced, not summed. Coalescing is right for the pointer -- two
+ * 5-pixel moves and one 10-pixel move put the cursor in the same place -- but
+ * a scroll tick is a discrete notch, and hosts apply scroll acceleration to
+ * the magnitude of a single event non-linearly. Measured on hardware
+ * (2026-08-22): detents arrive every 4-8ms while the link only has a slot
+ * every 15ms, so 2-3 ticks were merging into one packet routinely, landing as
+ * wheel=-2 and wheel=-3. That is what makes scrolling feel lumpy, and what
+ * lets a brief radio stall arrive as a jump.
+ *
+ * So at most one notch leaves per packet and the rest stays banked. This is
+ * lossless -- the remainder goes out on the next interval -- and there is room
+ * for it: ~41 ticks/sec generated against ~66 packets/sec at a 15ms interval.
+ */
+#define MOUSE_WHEEL_WIRE_MAX  1
+
+/*
+ * Cap on banked scroll. Deliberately small, and unlike the pointer it DROPS
+ * rather than carries once full: scroll delivered seconds late is not the same
+ * scroll, it is a jump. Sized to ride out a brief stall (~100ms at the
+ * measured tick rate) and nothing longer.
+ */
+#define MOUSE_WHEEL_PEND_MAX  6
 #define MOUSE_FLUSH_MS      8     /* drain timer period */
 #define MOUSE_ITVL_MS_DFLT  15    /* assumed interval until the link reports one */
 
@@ -321,8 +346,26 @@ static void mouse_flush_locked(bool force)
         .buttons = s_pend_buttons,
         .x       = (int8_t)clamp_i32(s_pend_x, MOUSE_WIRE_MAX),
         .y       = (int8_t)clamp_i32(s_pend_y, MOUSE_WIRE_MAX),
-        .wheel   = (int8_t)clamp_i32(s_pend_wheel, MOUSE_WIRE_MAX),
+        .wheel   = (int8_t)clamp_i32(s_pend_wheel, MOUSE_WHEEL_WIRE_MAX),
     };
+
+    /* Never-instrumented path (flagged as the prime suspect in the 2026-07-23
+     * notes and still unmeasured). A scroll tick is a discrete event, but
+     * coalescing SUMS them, so a radio stall makes several ticks leave as one
+     * packet carrying a magnitude. Hosts apply scroll acceleration to that
+     * magnitude non-linearly, so a merged wheel is not "the same scroll,
+     * later" -- it can land as a page jump. Log every merge, with how long the
+     * link went without a slot, before deciding whether to stop doing it. */
+    /* Tripwire: with pacing in place this must never fire. If it does, the
+     * clamp above was bypassed and lumpy scrolling is back. */
+    if ((wire.wheel > MOUSE_WHEEL_WIRE_MAX || wire.wheel < -MOUSE_WHEEL_WIRE_MAX)
+        && diag_enabled()) {
+        ESP_LOGW(TAG, "scroll: merged wheel=%d (pend=%ld, %lums since tx, "
+                      "itvl=%ums)",
+                 (int)wire.wheel, (long)s_pend_wheel,
+                 (unsigned long)(now - s_last_tx_ms),
+                 (unsigned)s_conn_itvl_ms);
+    }
 
     struct os_mbuf *om = ble_hs_mbuf_from_flat(&wire, sizeof(wire));
     if (om == NULL) {
@@ -388,7 +431,7 @@ static int ble_send_mouse(uint8_t target, const hid_mouse_report_t *report,
 
     s_pend_x       = clamp_i32(s_pend_x + report->x, MOUSE_PEND_MAX);
     s_pend_y       = clamp_i32(s_pend_y + report->y, MOUSE_PEND_MAX);
-    s_pend_wheel   = clamp_i32(s_pend_wheel + report->wheel, MOUSE_WIRE_MAX);
+    s_pend_wheel   = clamp_i32(s_pend_wheel + report->wheel, MOUSE_WHEEL_PEND_MAX);
     s_pend_buttons = report->buttons;
 
     mouse_flush_locked(is_release);

@@ -25,6 +25,7 @@
 #include "core/hid_bridge.h"
 #include "core/mouse_settings.h"
 #include "core/settings_mode.h"
+#include "core/diag.h"
 
 #define TAG "omnihid"
 
@@ -52,8 +53,17 @@ static void on_settings_mode_changed(bool active, void *ctx)
     (void)ctx;
     uint8_t level = mouse_settings_get_level();
     ESP_LOGI(TAG, "settings mode %s (%u.%ux)",
-             active ? "ENTERED — [-]/[=] adjust, [0] reset, [Esc] exit" : "exited",
+             active ? "ENTERED — [-]/[=] adjust, [0] reset, [L] log, [Esc] exit" : "exited",
              SENS_WHOLE(level), SENS_TENTHS(level));
+}
+
+/* Announce the diagnostic switch on the same wire it controls, so a capture
+ * always states which mode produced it -- a quiet log and a disabled log look
+ * identical otherwise. */
+static void on_diag_changed(bool enabled, void *ctx)
+{
+    (void)ctx;
+    ESP_LOGW(TAG, "=== DIAGNOSTICS %s ===", enabled ? "ON" : "OFF");
 }
 
 void app_main(void)
@@ -105,6 +115,7 @@ void app_main(void)
     /* Step 6a: Restore mouse sensitivity and arm settings mode (LAlt+S) */
     mouse_settings_init(nvs_bond_manager_get_mouse_sens(), on_sens_changed, NULL);
     settings_mode_init(on_settings_mode_changed, NULL);
+    diag_init(on_diag_changed, NULL);
     ESP_LOGI(TAG, "mouse sensitivity %u.%ux (LAlt+S to adjust)",
              SENS_WHOLE(mouse_settings_get_level()),
              SENS_TENTHS(mouse_settings_get_level()));

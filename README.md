@@ -24,6 +24,7 @@ captured, so a stray key during adjustment cannot land in whatever is open.
 | `-` | Mouse sensitivity down one step |
 | `=` | Mouse sensitivity up one step |
 | `0` | Reset sensitivity to default (5x) |
+| `L` | Toggle verbose diagnostic logging |
 | `Esc` | Leave settings mode |
 
 Sensitivity is a single multiplier from 1x to 12x, saved to NVS the moment it
@@ -42,6 +43,59 @@ There is no on-device feedback for the current setting — when tethered over US
 it is printed to the serial log as e.g. `mouse sensitivity 5.3x`, otherwise you
 go by feel. Changing the step size versioned the NVS key, so the first boot
 after this change starts from the 5x default regardless of what was stored.
+
+### Diagnostic logging
+
+`L` inside settings mode turns the verbose diagnostics on and off at runtime.
+They are **off on boot and deliberately not persisted** — a diagnostic mode that
+survives a reboot is one that gets left on by accident.
+
+They are off by default because they are too noisy to live with: the glitch dump
+alone is ~100 lines per burst, and at 115200 baud a chatty mouse path is capable
+of perturbing the timing it is trying to measure. Compiling them out behind a
+`#define` was worse — the interesting events are rare and unpredictable, so
+every experiment cost a rebuild and a reflash and the moment had usually passed.
+
+| Line | Means |
+|---|---|
+| `MOUSE GLITCH suppressed` + 2s ring | Optical-sensor burst caught by the jerk filter |
+| `scroll: rejected wheel=… iface=…` | A wheel byte too large to be a physical detent |
+| `scroll: merged wheel=…` | Regression tripwire: more than one scroll notch in one BLE packet. Should never appear |
+| `raw iface=N len=… […]` | Rate-limited dump of a report entering the mouse parser |
+
+The state is announced on the same wire it controls (`=== DIAGNOSTICS ON ===`)
+so a capture always says which mode produced it.
+
+**The raw dump prints reports from the non-keyboard interfaces.** This device
+exposes three of them, and if one turns out to carry keystrokes — NKRO keyboards
+are often exposed exactly that way — they would reach the serial log while
+diagnostics are on. That is a large part of why this is off by default and
+thrown by hand rather than left running.
+
+### Scrolling
+
+The scroll wheel is treated differently from the pointer, and the difference is
+deliberate. Pointer motion is **coalesced**: several USB reports are summed into
+one BLE packet, because two 5-pixel moves and one 10-pixel move put the cursor
+in the same place, and the link only transmits once per connection interval.
+
+A scroll notch is not like that. It is a discrete event, and hosts apply scroll
+acceleration to the magnitude of a single event non-linearly — so a packet
+carrying `wheel=-3` is not "three notches, slightly late", it is one large kick.
+Measured on hardware: detents arrive every 4-8ms while the link has a slot every
+15ms, so notches were merging routinely and arriving as `wheel=-2` / `wheel=-3`.
+That is what made scrolling feel lumpy and occasionally send a page to its end.
+
+So the wheel is **paced, not summed**: at most one notch leaves per packet and
+the rest stays banked. It is lossless — the remainder goes out on the next
+interval, and there is headroom (~41 notches/sec generated against ~66
+packets/sec at a 15ms interval). The bank is small and *drops* once full rather
+than carrying, because scroll delivered seconds late is not the same scroll.
+
+Upstream of that, `core/scroll_filter.c` divides raw detents down to emitted
+notches and bounds the carry. The carry cap is what makes a runaway impossible:
+a stream of legitimate detents never leaves more than one notch's worth banked,
+so no single corrupt report can buy seconds of scrolling to pay out afterwards.
 
 ## Building and flashing
 

@@ -43,6 +43,8 @@
 #include "core/hid_bridge.h"
 #include "core/hid_event.h"
 #include "core/mouse_settings.h"
+#include "core/scroll_filter.h"
+#include "core/diag.h"
 
 #define TAG "usb_hid_adapter"
 
@@ -156,7 +158,7 @@ static bool mouse_glitch_filter(int8_t x, int8_t y, int8_t w)
     if (spike) {
         /* Dump the last ~2s on the first spike of a burst (rate-limited) so we
          * can confirm the filter is catching genuine glitches, not real motion. */
-        if (s_consec_sup == 0 && s_log_cd == 0) {
+        if (s_consec_sup == 0 && s_log_cd == 0 && diag_enabled()) {
             ESP_LOGW(TAG, "=== MOUSE GLITCH suppressed: mag=%d jerk=%d -- last %dms ===",
                      mag, jerk, MOUSE_HIST_WINDOW_MS);
             for (int k = 0; k < s_mhist_fill; k++) {
@@ -174,7 +176,7 @@ static bool mouse_glitch_filter(int8_t x, int8_t y, int8_t w)
     }
 
     /* Normal report: it becomes the new jerk reference. */
-    if (s_consec_sup > 0) {
+    if (s_consec_sup > 0 && diag_enabled()) {
         ESP_LOGW(TAG, "MOUSE GLITCH ended after %d suppressed report(s)", s_consec_sup);
     }
     s_consec_sup = 0;
@@ -269,6 +271,38 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
 
             hid_bridge_on_keyboard(&report);
         } else if (data_len >= 4) {
+            /* Raw dump of whatever lands in the mouse branch. This device
+             * exposes four interfaces -- one boot keyboard and three the
+             * firmware only knows as "NONE" -- and this branch is a catch-all,
+             * so any of the three can be parsed as mouse motion. Seeing the
+             * bytes is how we find out which interface a key or a bad wheel
+             * actually came from.
+             *
+             * Rate-limited per interface: the trackball reports at ~165Hz and
+             * an unthrottled dump would both swamp 115200 baud and perturb the
+             * timing it exists to measure. One line per interface per
+             * DUMP_MIN_MS is enough to identify a key press without drowning
+             * in motion.
+             *
+             * Worth stating plainly: if one of the NONE interfaces turns out
+             * to carry keystrokes (an NKRO keyboard is often exposed exactly
+             * this way), this prints them to the serial log while diagnostics
+             * are on. That is why it is off by default and thrown by hand. */
+            if (diag_enabled()) {
+                #define DUMP_MIN_MS 500
+                static uint32_t s_last_dump[8];
+                uint32_t nowd = (uint32_t)(esp_timer_get_time() / 1000);
+                unsigned ifn = params.iface_num < 8 ? params.iface_num : 7;
+                if (nowd - s_last_dump[ifn] >= DUMP_MIN_MS) {
+                    s_last_dump[ifn] = nowd;
+                    ESP_LOGI(TAG, "raw iface=%u len=%u [%02x %02x %02x %02x %02x %02x]",
+                             (unsigned)params.iface_num, (unsigned)data_len,
+                             data[0], data[1], data[2], data[3],
+                             data_len > 4 ? data[4] : 0,
+                             data_len > 5 ? data[5] : 0);
+                }
+            }
+
             /* Cyboard sends 6-byte reports with a report ID prefix:
              *   byte 0: report ID (0x02 = mouse)
              *   byte 1: buttons
@@ -287,11 +321,20 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             int8_t raw_wheel = (data_len > (size_t)(off + 3)) ? (int8_t)data[off + 3] : 0;
 
             /* Sensor-glitch filter: on a spike burst, zero the movement so the
-             * cursor freezes instead of flying. Buttons/wheel still forward. */
+             * cursor freezes instead of flying. Buttons still forward -- a held
+             * button is state, and dropping it would strand the click.
+             *
+             * The wheel is dropped with the movement. It is a delta, not state,
+             * and this report has already been judged incoherent: there is no
+             * basis for trusting one byte of it and not the others. Forwarding
+             * it was deliberate once, on the assumption that scroll stayed
+             * clean through a burst -- but scroll is cumulative, so a wrong
+             * tick here is permanent in a way a wrong pixel is not. */
             bool was_spike = mouse_glitch_filter(raw_x, raw_y, raw_wheel);
             if (was_spike) {
-                raw_x = 0;
-                raw_y = 0;
+                raw_x     = 0;
+                raw_y     = 0;
+                raw_wheel = 0;
             }
 
             /* Sensitivity: scale the raw deltas. Full resolution -- the output
@@ -320,17 +363,38 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             (void)was_spike;
 #endif
 
-            static int16_t wheel_accum = 0;
+            /* Divide raw detents down to emitted ticks. The carry this keeps
+             * is bounded, so a corrupt report can no longer bank seconds of
+             * scrolling to pay out later (see core/scroll_filter.h). */
+            int8_t emit_wheel = scroll_filter_step(
+                raw_wheel, (uint32_t)(esp_timer_get_time() / 1000));
 
-            /* Accumulate wheel ticks; only emit when threshold reached */
-            wheel_accum += raw_wheel;
-            int8_t emit_wheel = 0;
-            if (wheel_accum >= 4) {
-                emit_wheel = 1;
-                wheel_accum -= 4;
-            } else if (wheel_accum <= -4) {
-                emit_wheel = -1;
-                wheel_accum += 4;
+            /* The measurement this path never had. A rejection here is a
+             * corrupt wheel byte that arrived WITHOUT tripping the X/Y spike
+             * filter -- the case the glitch dump cannot see. If the runaway
+             * scrolling stops and this line never prints, the bad bytes were
+             * riding in on glitch bursts instead, and the dump above will show
+             * them in its w= column. Either way it stops being a guess. */
+            {
+                static uint32_t s_last_rej = 0;
+                uint32_t rej = scroll_filter_rejected();
+                if (rej != s_last_rej && diag_enabled()) {
+                    /* iface and the raw bytes matter: this device exposes
+                     * three non-keyboard interfaces and the mouse branch is a
+                     * catch-all, so a bad wheel may not be the trackball at
+                     * all -- it may be another interface's report being read
+                     * as a mouse. The raw dump says which. */
+                    ESP_LOGW(TAG, "scroll: rejected wheel=%d iface=%u off=%d "
+                                  "len=%u raw=[%02x %02x %02x %02x %02x %02x] "
+                                  "total=%lu",
+                             (int)raw_wheel, (unsigned)params.iface_num, off,
+                             (unsigned)data_len,
+                             data[0], data[1], data[2], data[3],
+                             data_len > 4 ? data[4] : 0,
+                             data_len > 5 ? data[5] : 0,
+                             (unsigned long)rej);
+                }
+                s_last_rej = rej;
             }
 
             hid_mouse_report_t mouse;
@@ -345,7 +409,7 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
                 hid_bridge_on_mouse(&mouse);
             }
             prev_buttons = mouse.buttons;
-        } else if (data_len > 0) {
+        } else if (data_len > 0 && diag_enabled()) {
             ESP_LOGI(TAG, "USB iface %u: len=%u data=[%02x %02x %02x]",
                      params.iface_num, (unsigned)data_len,
                      data[0], data_len > 1 ? data[1] : 0,
@@ -360,6 +424,10 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
          * HID_HOST_DRIVER_EVENT_CONNECTED and the device re-opens. */
         ESP_LOGI(TAG, "USB HID device disconnected (protocol=%s)",
                  s_proto_names[params.proto]);
+
+        /* Whatever scroll carry is banked belongs to the device being
+         * unplugged; the next one may not even count detents the same way. */
+        scroll_filter_reset();
 
         /* Send a zero keyboard report before closing so the BLE host releases
          * any keys that were held when the USB device was unplugged.
