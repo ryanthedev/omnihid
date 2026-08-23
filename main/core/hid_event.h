@@ -31,6 +31,7 @@
 #define HID_KEY_0      0x27
 #define HID_KEY_S      0x16
 #define HID_KEY_L      0x0F
+#define HID_KEY_K      0x0E
 #define HID_KEY_MINUS  0x2D
 #define HID_KEY_EQUAL  0x2E
 #define HID_KEY_ESC    0x29

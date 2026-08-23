@@ -8,7 +8,8 @@
  *     =  /  +     sensitivity up one step
  *     0           reset sensitivity to default
  *     L           toggle verbose diagnostic logging (see core/diag.h)
- *     Esc         leave settings mode
+ *     K           key identify: report every keystroke until Esc
+ *     Esc         leave settings mode (or leave key identify, if in it)
  *     LAlt+S      leave settings mode (same chord toggles)
  *
  * Only three chords are consumed globally (enter, and the two exits), which is
@@ -35,6 +36,29 @@
 typedef void (*settings_mode_change_cb_t)(bool active, void *ctx);
 
 void settings_mode_init(settings_mode_change_cb_t on_change, void *ctx);
+
+/*
+ * Key identify (settings mode, K).
+ *
+ * There is no display on this device, so "which physical key is LAlt?" is
+ * otherwise unanswerable -- you press something and either the chord fires or
+ * nothing visible happens, which is indistinguishable from a dead link. This
+ * reports each keystroke out the serial log instead.
+ *
+ * It lives inside settings mode deliberately: that layer already swallows the
+ * keyboard, so nothing pressed while identifying can reach the computer. It is
+ * a keyboard tester, not a log of what you type -- outside this sub-mode no
+ * keystroke is ever reported.
+ *
+ * The callback fires on any change to the report (press AND release), so a key
+ * that only sets a modifier bit still shows up.
+ */
+typedef void (*settings_mode_key_cb_t)(const hid_keyboard_report_t *report,
+                                       void *ctx);
+
+void settings_mode_set_key_cb(settings_mode_key_cb_t cb, void *ctx);
+
+bool settings_mode_keyid_is_active(void);
 
 /*
  * Offer a keyboard report to settings mode.

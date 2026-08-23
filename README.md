@@ -25,7 +25,8 @@ captured, so a stray key during adjustment cannot land in whatever is open.
 | `=` | Mouse sensitivity up one step |
 | `0` | Reset sensitivity to default (5x) |
 | `L` | Toggle verbose diagnostic logging |
-| `Esc` | Leave settings mode |
+| `K` | Key identify — report each keystroke to the serial log |
+| `Esc` | Leave settings mode (or leave key identify, if in it) |
 
 Sensitivity is a single multiplier from 1x to 12x, saved to NVS the moment it
 changes and restored on boot. 1x is raw hardware movement with no acceleration;
@@ -43,6 +44,37 @@ There is no on-device feedback for the current setting — when tethered over US
 it is printed to the serial log as e.g. `mouse sensitivity 5.3x`, otherwise you
 go by feel. Changing the step size versioned the NVS key, so the first boot
 after this change starts from the 5x default regardless of what was stored.
+
+### Key identify (`tools/keyview.py`)
+
+There is no display on this device, so "which physical key is LAlt?" is
+otherwise unanswerable — you press something and either the chord fires or
+nothing visible happens, and nothing-happened is indistinguishable from a dead
+link. `K` inside settings mode reports each keystroke out the serial log
+instead, and `tools/keyview.py` renders it:
+
+```
+tools/keyview.py                 # finds the board itself
+tools/keyview.py --raw           # also echo the underlying KEYID lines
+```
+
+```
+14:22:31  LAlt
+14:22:31  LAlt + s   <- settings mode toggle
+14:22:32  (all released)
+```
+
+Modifiers are named in full (`LAlt` vs `RAlt`) because telling left from right
+is the entire question a raw `0x04` fails to answer. Releases are shown as well
+as presses, and a bare modifier with no keycode still reports — otherwise the
+one key you most want to identify is the one key invisible to the tool.
+
+It lives inside settings mode on purpose: that layer already swallows the
+keyboard, so nothing pressed while identifying can reach the computer. This is
+a keyboard tester, **not** a log of what you type — outside the sub-mode no
+keystroke is ever reported, and leaving settings mode disarms it.
+
+The port takes one reader, so stop any running capture before starting keyview.
 
 ### Diagnostic logging
 

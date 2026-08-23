@@ -14,6 +14,8 @@
  * persists the new slot index, and calls esp_restart(). On next boot, this
  * sequence runs with the new slot's identity (MAC, bonds, device name).
  */
+#include <stdio.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -53,13 +55,52 @@ static void on_settings_mode_changed(bool active, void *ctx)
     (void)ctx;
     uint8_t level = mouse_settings_get_level();
     ESP_LOGI(TAG, "settings mode %s (%u.%ux)",
-             active ? "ENTERED — [-]/[=] adjust, [0] reset, [L] log, [Esc] exit" : "exited",
+             active ? "ENTERED — [-]/[=] adjust, [0] reset, [L] log, [K] keys, [Esc] exit" : "exited",
              SENS_WHOLE(level), SENS_TENTHS(level));
 }
 
 /* Announce the diagnostic switch on the same wire it controls, so a capture
  * always states which mode produced it -- a quiet log and a disabled log look
  * identical otherwise. */
+/* Key identify (settings mode, K). Emits one line per keystroke change.
+ *
+ * The modifier names are spelled out because the whole point is telling LEFT
+ * from RIGHT -- "is Option my LAlt?" is exactly the question, and a raw 0x04
+ * does not answer it for anyone. The raw values are kept on the line too so
+ * tools/keyview.py can decode the keycodes without the firmware carrying a
+ * 100-entry usage table. */
+static void on_key_report(const hid_keyboard_report_t *report, void *ctx)
+{
+    (void)ctx;
+
+    static const char *const mod_names[8] = {
+        "LCtrl", "LShift", "LAlt", "LGui",
+        "RCtrl", "RShift", "RAlt", "RGui",
+    };
+
+    char mods[64];
+    size_t n = 0;
+    mods[0] = '\0';
+    for (int b = 0; b < 8; b++) {
+        if (report->modifiers & (1 << b)) {
+            int w = snprintf(mods + n, sizeof(mods) - n, "%s%s",
+                             n ? "+" : "", mod_names[b]);
+            if (w < 0 || (size_t)w >= sizeof(mods) - n) {
+                break;
+            }
+            n += (size_t)w;
+        }
+    }
+    if (n == 0) {
+        snprintf(mods, sizeof(mods), "-");
+    }
+
+    ESP_LOGI(TAG, "KEYID mods=0x%02x [%s] keys=%02x,%02x,%02x,%02x,%02x,%02x",
+             report->modifiers, mods,
+             report->keys[0], report->keys[1], report->keys[2],
+             report->keys[3], report->keys[4], report->keys[5]);
+}
+
 static void on_diag_changed(bool enabled, void *ctx)
 {
     (void)ctx;
@@ -116,6 +157,7 @@ void app_main(void)
     mouse_settings_init(nvs_bond_manager_get_mouse_sens(), on_sens_changed, NULL);
     settings_mode_init(on_settings_mode_changed, NULL);
     diag_init(on_diag_changed, NULL);
+    settings_mode_set_key_cb(on_key_report, NULL);
     ESP_LOGI(TAG, "mouse sensitivity %u.%ux (LAlt+S to adjust)",
              SENS_WHOLE(mouse_settings_get_level()),
              SENS_TENTHS(mouse_settings_get_level()));

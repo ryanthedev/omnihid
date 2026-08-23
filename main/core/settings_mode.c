@@ -12,15 +12,34 @@ static void                     *s_cb_ctx;
 
 /* Keys held in the previous report, for press-edge detection. */
 static uint8_t s_prev_keys[6];
+static uint8_t s_prev_mods;
+
+/* Key identify sub-mode (K): report keystrokes instead of acting on them. */
+static bool                   s_keyid;
+static settings_mode_key_cb_t s_key_cb;
+static void                  *s_key_ctx;
 
 void settings_mode_init(settings_mode_change_cb_t on_change, void *ctx)
 {
     s_active    = false;
     s_on_change = on_change;
     s_cb_ctx    = ctx;
+    s_keyid     = false;
+    s_prev_mods = 0;
     for (int i = 0; i < 6; i++) {
         s_prev_keys[i] = 0;
     }
+}
+
+void settings_mode_set_key_cb(settings_mode_key_cb_t cb, void *ctx)
+{
+    s_key_cb  = cb;
+    s_key_ctx = ctx;
+}
+
+bool settings_mode_keyid_is_active(void)
+{
+    return s_keyid;
 }
 
 bool settings_mode_is_active(void)
@@ -47,6 +66,9 @@ static void set_active(bool active)
         return;
     }
     s_active = active;
+    if (!s_active) {
+        s_keyid = false;   /* never leave the sub-mode armed behind us */
+    }
     if (s_on_change != NULL) {
         s_on_change(s_active, s_cb_ctx);
     }
@@ -57,6 +79,23 @@ static void remember(const hid_keyboard_report_t *report)
     for (int i = 0; i < 6; i++) {
         s_prev_keys[i] = report->keys[i];
     }
+    s_prev_mods = report->modifiers;
+}
+
+/* True when this report differs from the last one in any way. Key identify
+ * reports on change rather than on press edge, so releases show up too -- and
+ * so a key that only sets a modifier bit is visible at all. */
+static bool report_changed(const hid_keyboard_report_t *report)
+{
+    if (report->modifiers != s_prev_mods) {
+        return true;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (report->keys[i] != s_prev_keys[i]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool settings_mode_check_and_consume(const hid_keyboard_report_t *report)
@@ -74,6 +113,20 @@ bool settings_mode_check_and_consume(const hid_keyboard_report_t *report)
     if (!s_active) {
         remember(report);
         return false;
+    }
+
+    /* Key identify: report the keystroke rather than acting on it. Esc is
+     * reported first and then leaves, so the user gets to see Esc itself. */
+    if (s_keyid) {
+        if (report_changed(report) && s_key_cb != NULL) {
+            s_key_cb(report, s_key_ctx);
+        }
+        if (key_in(report->keys, HID_KEY_ESC) &&
+            !key_in(s_prev_keys, HID_KEY_ESC)) {
+            s_keyid = false;
+        }
+        remember(report);
+        return true;
     }
 
     /* Active: act on newly pressed keys only, and swallow everything else so
@@ -96,6 +149,9 @@ bool settings_mode_check_and_consume(const hid_keyboard_report_t *report)
             break;
         case HID_KEY_L:
             diag_toggle();
+            break;
+        case HID_KEY_K:
+            s_keyid = true;
             break;
         case HID_KEY_ESC:
             set_active(false);

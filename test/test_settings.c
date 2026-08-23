@@ -43,8 +43,20 @@ static void mock_diag_change(bool enabled, void *ctx)
     diag_last_enabled = enabled;
 }
 
+static int                   key_cb_calls = 0;
+static hid_keyboard_report_t key_cb_last;
+
+static void mock_key_cb(const hid_keyboard_report_t *r, void *ctx)
+{
+    (void)ctx;
+    key_cb_calls++;
+    key_cb_last = *r;
+}
+
 void setUp(void)
 {
+    key_cb_calls = 0;
+    memset(&key_cb_last, 0, sizeof(key_cb_last));
     diag_change_calls  = 0;
     diag_last_enabled  = false;
     diag_init(mock_diag_change, NULL);
@@ -54,6 +66,7 @@ void setUp(void)
     mode_last_active  = false;
     mouse_settings_init(MOUSE_SENS_DEFAULT, mock_save, NULL);
     settings_mode_init(mock_mode_change, NULL);
+    settings_mode_set_key_cb(mock_key_cb, NULL);
 }
 
 void tearDown(void) { }
@@ -458,6 +471,149 @@ static void test_toggling_diag_does_not_disturb_sensitivity(void)
     TEST_ASSERT_EQUAL_INT(0, saved_calls);
 }
 
+/* ==================================================================
+ * KEY IDENTIFY (settings mode, K)
+ *
+ * Exists because the device has no display: "which physical key is LAlt?"
+ * is otherwise unanswerable, and a chord that silently fails to fire looks
+ * identical to a dead link.
+ * ================================================================== */
+
+static void enter_keyid(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);   /* settings mode */
+    tap(0, HID_KEY_K);                  /* key identify */
+}
+
+static void test_keyid_starts_inactive(void)
+{
+    TEST_ASSERT_FALSE(settings_mode_keyid_is_active());
+}
+
+static void test_k_enters_keyid_only_from_settings_mode(void)
+{
+    tap(0, HID_KEY_K);
+    TEST_ASSERT_FALSE(settings_mode_keyid_is_active());
+    enter_keyid();
+    TEST_ASSERT_TRUE(settings_mode_keyid_is_active());
+}
+
+static void test_keyid_reports_a_plain_key(void)
+{
+    enter_keyid();
+    int before = key_cb_calls;
+    hid_keyboard_report_t r = kb(0, 0x04);      /* 'a' */
+    settings_mode_check_and_consume(&r);
+    TEST_ASSERT_EQUAL_INT(before + 1, key_cb_calls);
+    TEST_ASSERT_EQUAL_UINT8(0x04, key_cb_last.keys[0]);
+}
+
+static void test_keyid_reports_a_modifier_with_no_key(void)
+{
+    /* The actual question being asked: a bare LAlt press sets only a modifier
+     * bit and carries no keycode. If that is not reported, the tool cannot
+     * answer "which key is LAlt". */
+    enter_keyid();
+    int before = key_cb_calls;
+    hid_keyboard_report_t r = kb(HID_MOD_LEFT_ALT, 0);
+    settings_mode_check_and_consume(&r);
+    TEST_ASSERT_EQUAL_INT(before + 1, key_cb_calls);
+    TEST_ASSERT_EQUAL_UINT8(HID_MOD_LEFT_ALT, key_cb_last.modifiers);
+    TEST_ASSERT_EQUAL_UINT8(0, key_cb_last.keys[0]);
+}
+
+static void test_keyid_distinguishes_left_from_right_modifiers(void)
+{
+    enter_keyid();
+    hid_keyboard_report_t r = kb(HID_MOD_RIGHT_ALT, 0);
+    settings_mode_check_and_consume(&r);
+    TEST_ASSERT_EQUAL_UINT8(HID_MOD_RIGHT_ALT, key_cb_last.modifiers);
+}
+
+static void test_keyid_reports_releases_too(void)
+{
+    enter_keyid();
+    hid_keyboard_report_t down = kb(0, 0x04);
+    hid_keyboard_report_t up   = kb(0, 0);
+    settings_mode_check_and_consume(&down);
+    int after_down = key_cb_calls;
+    settings_mode_check_and_consume(&up);
+    TEST_ASSERT_EQUAL_INT(after_down + 1, key_cb_calls);
+}
+
+static void test_keyid_does_not_report_an_unchanged_report(void)
+{
+    /* A keyboard that repeats its report while held must not spam the view. */
+    enter_keyid();
+    hid_keyboard_report_t r = kb(0, 0x04);
+    settings_mode_check_and_consume(&r);
+    int after_first = key_cb_calls;
+    settings_mode_check_and_consume(&r);
+    settings_mode_check_and_consume(&r);
+    TEST_ASSERT_EQUAL_INT(after_first, key_cb_calls);
+}
+
+static void test_keyid_consumes_everything_so_nothing_reaches_the_computer(void)
+{
+    /* The safety property: identifying keys must never type them. */
+    enter_keyid();
+    hid_keyboard_report_t r = kb(0, 0x04);
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+}
+
+static void test_keyid_does_not_adjust_sensitivity(void)
+{
+    /* '-' is a setting key in settings mode; inside key identify it is just
+     * another key to report, or pressing it to see what it is would move the
+     * dial as a side effect. */
+    enter_keyid();
+    uint8_t before = mouse_settings_get_level();
+    tap(0, HID_KEY_MINUS);
+    TEST_ASSERT_EQUAL_UINT8(before, mouse_settings_get_level());
+}
+
+static void test_esc_leaves_keyid_but_stays_in_settings_mode(void)
+{
+    enter_keyid();
+    tap(0, HID_KEY_ESC);
+    TEST_ASSERT_FALSE(settings_mode_keyid_is_active());
+    TEST_ASSERT_TRUE(settings_mode_is_active());
+}
+
+static void test_esc_is_reported_before_it_exits(void)
+{
+    /* Otherwise Esc is the one key the tool can never show you. */
+    enter_keyid();
+    int before = key_cb_calls;
+    hid_keyboard_report_t r = kb(0, HID_KEY_ESC);
+    settings_mode_check_and_consume(&r);
+    TEST_ASSERT_EQUAL_INT(before + 1, key_cb_calls);
+    TEST_ASSERT_EQUAL_UINT8(HID_KEY_ESC, key_cb_last.keys[0]);
+}
+
+static void test_leaving_settings_mode_disarms_keyid(void)
+{
+    /* Never leave the sub-mode armed behind us: re-entering settings mode
+     * later would silently swallow keystrokes into the reporter. */
+    enter_keyid();
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);        /* exit settings mode */
+    TEST_ASSERT_FALSE(settings_mode_keyid_is_active());
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);        /* back in */
+    TEST_ASSERT_FALSE(settings_mode_keyid_is_active());
+}
+
+static void test_no_key_reports_when_not_identifying(void)
+{
+    /* The privacy property: outside the sub-mode, keystrokes are never
+     * reported -- this is a keyboard tester, not a log of what you type. */
+    hid_keyboard_report_t a = kb(0, 0x04);
+    settings_mode_check_and_consume(&a);
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);        /* plain settings mode */
+    hid_keyboard_report_t b = kb(0, 0x05);
+    settings_mode_check_and_consume(&b);
+    TEST_ASSERT_EQUAL_INT(0, key_cb_calls);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -500,6 +656,20 @@ int main(void)
     RUN_TEST(test_diag_set_to_same_state_is_not_a_change);
     RUN_TEST(test_diag_does_not_survive_reinit);
     RUN_TEST(test_toggling_diag_does_not_disturb_sensitivity);
+
+    RUN_TEST(test_keyid_starts_inactive);
+    RUN_TEST(test_k_enters_keyid_only_from_settings_mode);
+    RUN_TEST(test_keyid_reports_a_plain_key);
+    RUN_TEST(test_keyid_reports_a_modifier_with_no_key);
+    RUN_TEST(test_keyid_distinguishes_left_from_right_modifiers);
+    RUN_TEST(test_keyid_reports_releases_too);
+    RUN_TEST(test_keyid_does_not_report_an_unchanged_report);
+    RUN_TEST(test_keyid_consumes_everything_so_nothing_reaches_the_computer);
+    RUN_TEST(test_keyid_does_not_adjust_sensitivity);
+    RUN_TEST(test_esc_leaves_keyid_but_stays_in_settings_mode);
+    RUN_TEST(test_esc_is_reported_before_it_exits);
+    RUN_TEST(test_leaving_settings_mode_disarms_keyid);
+    RUN_TEST(test_no_key_reports_when_not_identifying);
 
     return UNITY_END();
 }
