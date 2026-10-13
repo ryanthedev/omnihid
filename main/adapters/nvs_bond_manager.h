@@ -97,4 +97,8 @@ esp_err_t nvs_bond_manager_set_slot_mac(uint8_t slot);
 uint8_t   nvs_bond_manager_get_mouse_sens(void);
 esp_err_t nvs_bond_manager_set_mouse_sens(uint8_t level);
 
+/* Scroll scaling level. 0 means unset; scroll_filter maps it to its default. */
+uint8_t   nvs_bond_manager_get_scroll_level(void);
+esp_err_t nvs_bond_manager_set_scroll_level(uint8_t level);
+
 #endif /* NVS_BOND_MANAGER_H */

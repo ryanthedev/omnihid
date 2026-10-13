@@ -53,8 +53,23 @@ static void mock_key_cb(const hid_keyboard_report_t *r, void *ctx)
     key_cb_last = *r;
 }
 
+static int  forget_arm_calls     = 0;
+static int  forget_confirm_calls = 0;
+
+static void mock_forget_cb(bool confirmed, void *ctx)
+{
+    (void)ctx;
+    if (confirmed) {
+        forget_confirm_calls++;
+    } else {
+        forget_arm_calls++;
+    }
+}
+
 void setUp(void)
 {
+    forget_arm_calls     = 0;
+    forget_confirm_calls = 0;
     key_cb_calls = 0;
     memset(&key_cb_last, 0, sizeof(key_cb_last));
     diag_change_calls  = 0;
@@ -67,6 +82,7 @@ void setUp(void)
     mouse_settings_init(MOUSE_SENS_DEFAULT, mock_save, NULL);
     settings_mode_init(mock_mode_change, NULL);
     settings_mode_set_key_cb(mock_key_cb, NULL);
+    settings_mode_set_forget_cb(mock_forget_cb, NULL);
 }
 
 void tearDown(void) { }
@@ -614,6 +630,70 @@ static void test_no_key_reports_when_not_identifying(void)
     TEST_ASSERT_EQUAL_INT(0, key_cb_calls);
 }
 
+/* ==================================================================
+ * FORGET THIS TARGET (Backspace twice)
+ * ================================================================== */
+
+static void test_one_backspace_only_arms(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    tap(0, HID_KEY_BACKSPACE);
+    TEST_ASSERT_TRUE(settings_mode_forget_is_armed());
+    TEST_ASSERT_EQUAL_INT(1, forget_arm_calls);
+    TEST_ASSERT_EQUAL_INT(0, forget_confirm_calls);
+}
+
+static void test_second_backspace_confirms(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    tap(0, HID_KEY_BACKSPACE);
+    tap(0, HID_KEY_BACKSPACE);
+    TEST_ASSERT_EQUAL_INT(1, forget_confirm_calls);
+    TEST_ASSERT_FALSE(settings_mode_forget_is_armed());
+}
+
+static void test_other_key_cancels_pending_forget(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    tap(0, HID_KEY_BACKSPACE);
+    tap(0, HID_KEY_MINUS);
+    TEST_ASSERT_FALSE(settings_mode_forget_is_armed());
+    tap(0, HID_KEY_BACKSPACE);                 /* re-arms, does not confirm */
+    TEST_ASSERT_EQUAL_INT(0, forget_confirm_calls);
+    TEST_ASSERT_EQUAL_INT(2, forget_arm_calls);
+}
+
+static void test_leaving_settings_mode_cancels_pending_forget(void)
+{
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    tap(0, HID_KEY_BACKSPACE);
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);          /* leave */
+    TEST_ASSERT_FALSE(settings_mode_forget_is_armed());
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);          /* come back */
+    tap(0, HID_KEY_BACKSPACE);
+    TEST_ASSERT_EQUAL_INT(0, forget_confirm_calls);
+}
+
+static void test_held_backspace_does_not_confirm(void)
+{
+    /* A keyboard repeating its report while the key is held must not count
+     * as the second press. */
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    hid_keyboard_report_t down = kb(0, HID_KEY_BACKSPACE);
+    for (int i = 0; i < 5; i++) {
+        settings_mode_check_and_consume(&down);
+    }
+    TEST_ASSERT_EQUAL_INT(1, forget_arm_calls);
+    TEST_ASSERT_EQUAL_INT(0, forget_confirm_calls);
+}
+
+static void test_backspace_outside_settings_mode_is_forwarded(void)
+{
+    hid_keyboard_report_t down = kb(0, HID_KEY_BACKSPACE);
+    TEST_ASSERT_FALSE(settings_mode_check_and_consume(&down));
+    TEST_ASSERT_EQUAL_INT(0, forget_arm_calls);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -670,6 +750,13 @@ int main(void)
     RUN_TEST(test_esc_is_reported_before_it_exits);
     RUN_TEST(test_leaving_settings_mode_disarms_keyid);
     RUN_TEST(test_no_key_reports_when_not_identifying);
+
+    RUN_TEST(test_one_backspace_only_arms);
+    RUN_TEST(test_second_backspace_confirms);
+    RUN_TEST(test_other_key_cancels_pending_forget);
+    RUN_TEST(test_leaving_settings_mode_cancels_pending_forget);
+    RUN_TEST(test_held_backspace_does_not_confirm);
+    RUN_TEST(test_backspace_outside_settings_mode_is_forwarded);
 
     return UNITY_END();
 }

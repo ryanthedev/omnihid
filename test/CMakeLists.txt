@@ -50,6 +50,7 @@ add_executable(test_settings
     "${MAIN_DIR}/core/mouse_settings.c"
     "${MAIN_DIR}/core/settings_mode.c"
     "${MAIN_DIR}/core/diag.c"
+    "${MAIN_DIR}/core/scroll_filter.c"
 )
 target_include_directories(test_settings PRIVATE ${CORE_INCLUDES})
 target_compile_options(test_settings PRIVATE -pedantic)

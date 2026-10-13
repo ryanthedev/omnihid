@@ -32,9 +32,13 @@
 #define HID_KEY_S      0x16
 #define HID_KEY_L      0x0F
 #define HID_KEY_K      0x0E
+#define HID_KEY_9      0x26
+#define HID_KEY_LBRACKET 0x2F
+#define HID_KEY_RBRACKET 0x30
 #define HID_KEY_MINUS  0x2D
 #define HID_KEY_EQUAL  0x2E
 #define HID_KEY_ESC    0x29
+#define HID_KEY_BACKSPACE 0x2A
 
 /* ---------- Keyboard boot report (8 bytes) ---------- */
 typedef struct {
@@ -58,7 +62,11 @@ typedef struct {
     uint8_t buttons;     /* Button bitmap: bit0=left, bit1=right, bit2=middle */
     int16_t x;           /* X displacement (relative), full resolution */
     int16_t y;           /* Y displacement (relative), full resolution */
-    int8_t  wheel;       /* Wheel displacement (relative) */
+    /* Wider than the 8-bit wire field for the same reason X/Y are: the
+     * trackball's scroll axis is scaled, so one input report can produce more
+     * than a byte's worth of output. Clamping belongs to the output adapter,
+     * at the moment it builds the packet. */
+    int16_t wheel;       /* Scroll displacement (relative), full resolution */
 } hid_mouse_report_t;
 
 /* Maximum number of switchable targets */

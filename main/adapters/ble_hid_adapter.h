@@ -37,4 +37,13 @@
  */
 hid_output_port_t ble_hid_adapter_create(uint8_t active_slot);
 
+/*
+ * Forget every pairing of the booted target and reboot into it clean.
+ *
+ * Stops advertising, drops the link, erases the slot's bond backup and the
+ * live NimBLE store, then reboots. The next computer to connect pairs from
+ * scratch. Other targets are untouched. Does not return.
+ */
+void ble_hid_adapter_forget_current_target(void);
+
 #endif /* BLE_HID_ADAPTER_H */

@@ -7,8 +7,11 @@
  *     -  /  _     sensitivity down one step
  *     =  /  +     sensitivity up one step
  *     0           reset sensitivity to default
+ *     [  /  ]     scroll speed down / up one step
+ *     9           reset scroll speed to default
  *     L           toggle verbose diagnostic logging (see core/diag.h)
  *     K           key identify: report every keystroke until Esc
+ *     Bksp Bksp   forget this target's pairings (device reboots, see below)
  *     Esc         leave settings mode (or leave key identify, if in it)
  *     LAlt+S      leave settings mode (same chord toggles)
  *
@@ -59,6 +62,24 @@ typedef void (*settings_mode_key_cb_t)(const hid_keyboard_report_t *report,
 void settings_mode_set_key_cb(settings_mode_key_cb_t cb, void *ctx);
 
 bool settings_mode_keyid_is_active(void);
+
+/*
+ * Forget this target (settings mode, Backspace twice).
+ *
+ * A target can get into a state where the computer connects but never
+ * encrypts, and only wiping the board's half of the pairing gets it out. This
+ * does that for whichever target is booted, without a reflash.
+ *
+ * It takes two presses because it is destructive: the first arms it and fires
+ * the callback with confirmed=false (so the adapter can say so -- there is no
+ * display), the second fires it with confirmed=true. Any other key, or leaving
+ * settings mode, disarms it.
+ */
+typedef void (*settings_mode_forget_cb_t)(bool confirmed, void *ctx);
+
+void settings_mode_set_forget_cb(settings_mode_forget_cb_t cb, void *ctx);
+
+bool settings_mode_forget_is_armed(void);
 
 /*
  * Offer a keyboard report to settings mode.

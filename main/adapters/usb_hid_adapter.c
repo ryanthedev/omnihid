@@ -366,7 +366,7 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             /* Divide raw detents down to emitted ticks. The carry this keeps
              * is bounded, so a corrupt report can no longer bank seconds of
              * scrolling to pay out later (see core/scroll_filter.h). */
-            int8_t emit_wheel = scroll_filter_step(
+            int16_t emit_wheel = scroll_filter_step(
                 raw_wheel, (uint32_t)(esp_timer_get_time() / 1000));
 
             /* The measurement this path never had. A rejection here is a

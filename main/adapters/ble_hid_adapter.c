@@ -44,6 +44,7 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "services/gap/ble_svc_gap.h"
+#include "services/dis/ble_svc_dis.h"
 
 #include "core/hid_event.h"
 #include "core/target_switcher.h"
@@ -88,6 +89,11 @@ static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 /* Active slot index — set during create, used for on_target_switch */
 static uint8_t s_active_slot = 0;
 
+/* Set while a forget tears the link down: the disconnect it causes must not
+ * re-advertise, and an encryption that races in must not save the old keys
+ * back over the wipe. */
+static volatile bool s_forgetting = false;
+
 /* Characteristic value handles for targeted notifications */
 static uint16_t s_kb_val_handle          = 0;
 static uint16_t s_mouse_val_handle       = 0;
@@ -101,6 +107,8 @@ static struct ble_hs_adv_fields s_adv_fields;
 
 /* GAP event listener */
 static struct ble_gap_event_listener s_gap_listener;
+
+static int conn_gap_event(struct ble_gap_event *event, void *arg);
 
 /* Per-slot device name buffer */
 static char s_device_name[16];
@@ -126,7 +134,7 @@ static void start_advertising(void)
     adv_params.itvl_max  = BLE_GAP_ADV_ITVL_MS(50);
 
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
-                           &adv_params, NULL, NULL);
+                           &adv_params, conn_gap_event, NULL);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGE(TAG, "ble_gap_adv_start failed: %d", rc);
         return;
@@ -276,7 +284,21 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
  * lossless -- the remainder goes out on the next interval -- and there is room
  * for it: ~41 ticks/sec generated against ~66 packets/sec at a 15ms interval.
  */
-#define MOUSE_WHEEL_WIRE_MAX  1
+/*
+ * Most scroll one packet may carry. NOT 1: the input is a trackball, not a
+ * detented wheel, so it produces more scroll units per second than the link
+ * has packets (~165 units/sec of ball rotation against ~66 packets/sec at a
+ * 15ms interval). Capping at one unit throttled scrolling to a quarter of the
+ * ball's motion and it went weak enough to feel broken.
+ *
+ * It is capped all the same, and far below the descriptor's 127, because the
+ * bug that started this was an UNBOUNDED merge: hosts apply scroll
+ * acceleration to a single event's magnitude non-linearly, so a large value
+ * does not arrive as "a lot of scroll", it arrives as a page jump. This bound
+ * is high enough to carry a fast ball and low enough that no single packet can
+ * throw the page to its end.
+ */
+#define MOUSE_WHEEL_WIRE_MAX  12
 
 /*
  * Cap on banked scroll. Deliberately small, and unlike the pointer it DROPS
@@ -284,7 +306,7 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
  * scroll, it is a jump. Sized to ride out a brief stall (~100ms at the
  * measured tick rate) and nothing longer.
  */
-#define MOUSE_WHEEL_PEND_MAX  6
+#define MOUSE_WHEEL_PEND_MAX  (MOUSE_WHEEL_WIRE_MAX * 3)
 #define MOUSE_FLUSH_MS      8     /* drain timer period */
 #define MOUSE_ITVL_MS_DFLT  15    /* assumed interval until the link reports one */
 
@@ -441,6 +463,103 @@ static int ble_send_mouse(uint8_t target, const hid_mouse_report_t *report,
 }
 
 /* -------------------------------------------------------------------------
+ * publish_pnp_id -- give the Device Information service a well-formed PnP ID.
+ *
+ * HOGP hosts identify a keyboard by its PnP ID (vendor source, VID, PID,
+ * version). NimBLE leaves the characteristic out of the GATT table unless
+ * BLE_SVC_DIS_PNP_ID_READ_PERM is set (see the top-level CMakeLists.txt), and
+ * even then serves the value with strlen() -- so a 7-byte binary field is
+ * truncated at its first zero byte, or read past its end if it has none.
+ * esp_hid's own copy has both problems (version 0x0100, no terminator).
+ *
+ * So the value is built here, with a terminator, and must contain no zero
+ * byte: anything that would put one in it is refused rather than published
+ * truncated.
+ * ------------------------------------------------------------------------- */
+static char s_pnp_id[8];
+
+static bool publish_pnp_id(uint16_t vid, uint16_t pid, uint16_t version)
+{
+    const uint8_t v[7] = {
+        0x02,                             /* vendor ID source: USB-IF */
+        vid & 0xFF, vid >> 8,
+        pid & 0xFF, pid >> 8,
+        version & 0xFF, version >> 8,
+    };
+    for (int i = 0; i < 7; i++) {
+        if (v[i] == 0) {
+            ESP_LOGE(TAG, "PnP ID byte %d is zero -- would be served truncated, not publishing", i);
+            return false;
+        }
+        s_pnp_id[i] = (char)v[i];
+    }
+    s_pnp_id[7] = 0;
+    ble_svc_dis_pnp_id_set(s_pnp_id);
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * conn_gap_event -- the per-connection callback, for events listeners never see.
+ *
+ * our_gap_event is a GAP *listener*, and NimBLE delivers some events only to
+ * the callback passed to ble_gap_adv_start. REPEAT_PAIRING is one: with no
+ * callback registered, NimBLE took the default answer (not RETRY) and silently
+ * dropped the pairing request of any peer that had forgotten us while we kept
+ * its keys. The peer waited 30s for a reply and gave up -- measured on a
+ * MacBook, which then could never pair with this target again.
+ *
+ * Everything else returns 0, which is exactly what NimBLE does with no
+ * callback (accept conn-update requests as the peer proposed them), and is
+ * handled by the listener.
+ * ------------------------------------------------------------------------- */
+static int conn_gap_event(struct ble_gap_event *event, void *arg)
+{
+    struct ble_gap_conn_desc desc;
+    int rc;
+    (void)arg;
+
+    switch (event->type) {
+    case BLE_GAP_EVENT_REPEAT_PAIRING:
+        /* The peer wants to pair again while we still hold its old keys --
+         * it forgot us, we did not. Each step is logged because a stall here
+         * is otherwise invisible: the peer waits 30s and gives up. */
+        ESP_LOGW(TAG, "GAP REPEAT_PAIRING: conn=%u cur(key=%u auth=%u sc=%u) "
+                 "new(key=%u auth=%u sc=%u bond=%u)",
+                 event->repeat_pairing.conn_handle,
+                 event->repeat_pairing.cur_key_size,
+                 event->repeat_pairing.cur_authenticated,
+                 event->repeat_pairing.cur_sc,
+                 event->repeat_pairing.new_key_size,
+                 event->repeat_pairing.new_authenticated,
+                 event->repeat_pairing.new_sc,
+                 event->repeat_pairing.new_bonding);
+        /* RETRY only once the old bond is really gone: NimBLE re-reads the
+         * store and asks again, so a RETRY with the bond still present loops
+         * the host task forever. IGNORE costs one failed pairing instead. */
+        rc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
+        if (rc == 0) {
+            rc = ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        if (rc != 0) {
+            ESP_LOGE(TAG, "GAP REPEAT_PAIRING: could not delete old bond rc=%d, ignoring", rc);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        ESP_LOGW(TAG, "GAP REPEAT_PAIRING: old bond deleted, retrying");
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+
+    case BLE_GAP_EVENT_PASSKEY_ACTION:
+        /* NO_IO should never get here; if it does, pairing is waiting on an
+         * answer this board has no way to give. */
+        ESP_LOGW(TAG, "GAP PASSKEY_ACTION: conn=%u action=%d (unhandled)",
+                 event->passkey.conn_handle, event->passkey.params.action);
+        return 0;
+
+    default:
+        return 0;
+    }
+}
+
+/* -------------------------------------------------------------------------
  * our_gap_event -- single-connection GAP event handling.
  * ------------------------------------------------------------------------- */
 static int our_gap_event(struct ble_gap_event *event, void *arg)
@@ -488,10 +607,10 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
                  desc.peer_id_addr.val[3], desc.peer_id_addr.val[2],
                  desc.peer_id_addr.val[1], desc.peer_id_addr.val[0]);
 
+        /* Logged on success too: a pairing that stalls after this leaves no
+         * other trace of whether the board asked for security at all. */
         rc = ble_gap_security_initiate(s_conn_handle);
-        if (rc != 0) {
-            ESP_LOGW(TAG, "security_initiate failed rc=%d", rc);
-        }
+        ESP_LOGI(TAG, "GAP security_initiate rc=%d", rc);
         break;
 
     case BLE_GAP_EVENT_CONN_UPDATE:
@@ -529,15 +648,11 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
          * bond" signal here, and a redundant copy is cheap next to losing a
          * pairing. It runs on the NimBLE host task, which ble_store_config
          * already uses for its own NVS writes. */
+        if (s_forgetting) {
+            break;   /* the wipe owns the bond store now */
+        }
         nvs_bond_manager_save_bonds(s_active_slot);
         break;
-
-    case BLE_GAP_EVENT_REPEAT_PAIRING:
-        rc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
-        if (rc == 0) {
-            ble_store_util_delete_peer(&desc.peer_id_addr);
-        }
-        return BLE_GAP_REPEAT_PAIRING_RETRY;
 
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "GAP DISCONNECT: conn=%u reason=%d",
@@ -549,10 +664,31 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
             mouse_pending_reset();
             s_sent_buttons = 0;
         }
-        start_advertising();
+        if (!s_forgetting) {
+            start_advertising();
+        }
+        break;
+
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        break;   /* one per report sent -- logging it floods the UART */
+
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        /* The handle is the evidence a host's HID driver attached: it
+         * subscribes to the keyboard and mouse report handles, while the
+         * Service Changed subscription every host makes says nothing. */
+        ESP_LOGI(TAG, "GAP SUBSCRIBE: attr=%u notify %u->%u indicate %u->%u reason=%u%s",
+                 event->subscribe.attr_handle,
+                 event->subscribe.prev_notify, event->subscribe.cur_notify,
+                 event->subscribe.prev_indicate, event->subscribe.cur_indicate,
+                 event->subscribe.reason,
+                 event->subscribe.attr_handle == s_kb_val_handle    ? " (keyboard)" :
+                 event->subscribe.attr_handle == s_mouse_val_handle ? " (mouse)" : "");
         break;
 
     default:
+        /* Pairing that stalls is silent otherwise: a peer that connects and
+         * never encrypts leaves nothing but GAP CONNECT in the log. */
+        ESP_LOGI(TAG, "GAP event %d", event->type);
         break;
     }
 
@@ -625,6 +761,31 @@ static void ble_on_target_switch(uint8_t old_target, uint8_t new_target, void *c
 }
 
 /* -------------------------------------------------------------------------
+ * ble_hid_adapter_forget_current_target -- wipe this slot's pairings, reboot.
+ *
+ * Advertising stops first so no peer can connect into the window between the
+ * wipe and the reboot. Erasing NVS is enough: NimBLE's in-RAM copy dies with
+ * the reboot, and nothing rewrites the store without a live connection.
+ * ------------------------------------------------------------------------- */
+void ble_hid_adapter_forget_current_target(void)
+{
+    ESP_LOGW(TAG, "forgetting all pairings for target %u — rebooting",
+             s_active_slot + 1);
+    s_forgetting = true;
+
+    ble_gap_adv_stop();
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    nvs_bond_manager_clear_bonds(s_active_slot);
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_restart();
+}
+
+/* -------------------------------------------------------------------------
  * ble_hid_adapter_create -- initialize BLE HID for a single-connection slot.
  *
  * Caller must have already called nvs_bond_manager_restore_bonds() and
@@ -685,7 +846,7 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
     static esp_hid_device_config_t s_hid_config = {
         .vendor_id         = 0x16C0,
         .product_id        = 0x05DF,
-        .version           = 0x0100,
+        .version           = 0x0101,   /* no zero byte: see publish_pnp_id */
         .device_name       = "",
         .manufacturer_name = "OmniHID",
         .serial_number     = "00000001",
@@ -696,6 +857,10 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
 
     ESP_ERROR_CHECK(esp_hidd_dev_init(&s_hid_config, ESP_HID_TRANSPORT_BLE,
                                      hidd_event_callback, &s_hid_dev));
+
+    /* After esp_hidd_dev_init, which points DIS at its own malformed copy. */
+    publish_pnp_id(s_hid_config.vendor_id, s_hid_config.product_id,
+                   s_hid_config.version);
 
     /* Step 7: Init NimBLE bond storage */
     ble_store_config_init();

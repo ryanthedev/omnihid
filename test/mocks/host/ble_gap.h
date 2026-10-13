@@ -23,7 +23,10 @@ struct ble_gap_event {
     union {
         struct { int status; uint16_t conn_handle; } connect;
         struct { int status; uint16_t conn_handle; } enc_change;
-        struct { uint16_t conn_handle; } repeat_pairing;
+        struct { uint16_t conn_handle; uint8_t cur_key_size; uint8_t cur_authenticated:1; uint8_t cur_sc:1;
+                 uint8_t new_key_size; uint8_t new_authenticated:1; uint8_t new_sc:1; uint8_t new_bonding:1; } repeat_pairing;
+        struct { uint16_t conn_handle; struct { uint8_t action; } params; } passkey;
+        struct { uint16_t conn_handle; uint16_t attr_handle; uint8_t reason; uint8_t prev_notify:1; uint8_t cur_notify:1; uint8_t prev_indicate:1; uint8_t cur_indicate:1; } subscribe;
         struct { struct { uint16_t conn_handle; struct { uint8_t val[6]; } peer_id_addr; } conn; int reason; } disconnect;
         struct { int status; uint16_t conn_handle; } conn_update;
     };
@@ -37,18 +40,32 @@ struct ble_gap_event {
 #define BLE_GAP_EVENT_ENC_CHANGE   2
 #define BLE_GAP_EVENT_REPEAT_PAIRING 3
 #define BLE_GAP_EVENT_CONN_UPDATE  4
-#define BLE_GAP_REPEAT_PAIRING_RETRY 0
+#define BLE_GAP_EVENT_NOTIFY_TX    13
+#define BLE_GAP_EVENT_PASSKEY_ACTION 11
+#define BLE_GAP_EVENT_SUBSCRIBE    14
+#define BLE_GAP_REPEAT_PAIRING_RETRY 1
+#define BLE_GAP_REPEAT_PAIRING_IGNORE 2
 #define BLE_ERR_REM_USER_CONN_TERM 0x13
 #define BLE_ERR_CONN_LIMIT         0x09
 #define BLE_HS_FOREVER             0
 #define BLE_OWN_ADDR_PUBLIC        0
 
 static inline int ble_gap_adv_set_fields(void *fields) { (void)fields; return 0; }
+
+/* Counted so tests can assert a path did or did not re-advertise. */
+static int mock_adv_start_calls __attribute__((unused)) = 0;
+static int mock_adv_stop_calls  __attribute__((unused)) = 0;
+static void *mock_adv_cb         __attribute__((unused)) = 0;
+
 static inline int ble_gap_adv_start(int own_addr, void *direct_addr, int dur,
                                      struct ble_gap_adv_params *params,
                                      void *cb, void *arg) {
-    (void)own_addr; (void)direct_addr; (void)dur; (void)params; (void)cb; (void)arg; return 0;
+    (void)own_addr; (void)direct_addr; (void)dur; (void)params; (void)cb; (void)arg;
+    mock_adv_start_calls++;
+    mock_adv_cb = cb;
+    return 0;
 }
+static inline int ble_gap_adv_stop(void) { mock_adv_stop_calls++; return 0; }
 static inline int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *desc) {
     (void)handle; if (desc) { __builtin_memset(desc, 0, sizeof(*desc)); } return 0;
 }

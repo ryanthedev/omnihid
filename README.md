@@ -26,6 +26,7 @@ captured, so a stray key during adjustment cannot land in whatever is open.
 | `0` | Reset sensitivity to default (5x) |
 | `L` | Toggle verbose diagnostic logging |
 | `K` | Key identify — report each keystroke to the serial log |
+| `Backspace` `Backspace` | Forget this target's pairings and reboot (see below) |
 | `Esc` | Leave settings mode (or leave key identify, if in it) |
 
 Sensitivity is a single multiplier from 1x to 12x, saved to NVS the moment it
@@ -44,6 +45,21 @@ There is no on-device feedback for the current setting — when tethered over US
 it is printed to the serial log as e.g. `mouse sensitivity 5.3x`, otherwise you
 go by feel. Changing the step size versioned the NVS key, so the first boot
 after this change starts from the 5x default regardless of what was stored.
+
+### Forgetting a target (re-pairing a computer)
+
+A target can end up in a state where the computer sees "OmniHID n", clicks
+Connect, and nothing happens: the link comes up but never encrypts, and there
+is nothing to "Forget" on the computer because it never finished connecting.
+The way out is to wipe the board's half of the pairing.
+
+1. `LAlt+n` to the target you want to reset.
+2. `LAlt+S`, then `Backspace` twice. The first press only arms it (any other
+   key cancels); the second wipes that target's pairings and reboots the board
+   into the same target, clean.
+3. On the computer, Connect to "OmniHID n" — it pairs as a brand-new device.
+
+Only the booted target is touched; the other three keep their pairings.
 
 ### Key identify (`tools/keyview.py`)
 
@@ -169,3 +185,34 @@ for t in build/test_*; do "$t"; done
 settings asserts DTR/RTS and resets the board into download mode. To watch the
 log without disturbing a running board, deassert both **before** opening the
 port, and never run `esptool` against the port at the same time.
+
+### Continuous capture (`tools/serial_log.py`)
+
+Most failures worth chasing end in a reboot, which wipes the evidence unless
+something was already listening. `serial_log.py` runs in the background, stays
+attached through board resets and USB unplugs, and appends every line with a
+millisecond timestamp to `logs/serial-YYYYMMDD-HHMMSS.log` (`logs/latest.log`
+points at the current file). A new file starts every 10MB, and the oldest are
+deleted to keep the set under 100MB — weeks of normal use, since the board is
+silent while idle.
+
+```sh
+PY=~/.espressif/python_env/idf5.3_py3.13_env/bin/python
+$PY tools/serial_log.py start
+$PY tools/serial_log.py mark "clicked Connect on the MacBook"
+$PY tools/serial_log.py stop      # before flashing, keyview, or idf.py monitor
+```
+
+`start` only lasts until the Mac restarts. To keep it running all the time,
+install it as a launchd agent: it then starts at login and is restarted if it
+dies. `start` and `stop` keep working the same way (a stop lasts until the next
+`start` or login).
+
+```sh
+$PY tools/serial_log.py install
+$PY tools/serial_log.py uninstall
+```
+
+Resets (`=== BOARD RESET rst:… ===`, with the ROM's reason), port loss, and
+marks are written as `===` lines, so a capture can be skimmed for where things
+happened. It holds the port, so stop it before anything else needs the port.

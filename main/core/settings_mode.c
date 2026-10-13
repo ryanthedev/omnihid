@@ -4,6 +4,7 @@
 #include "core/settings_mode.h"
 #include "core/mouse_settings.h"
 #include "core/diag.h"
+#include "core/scroll_filter.h"
 #include <stddef.h>
 
 static bool                      s_active;
@@ -19,12 +20,18 @@ static bool                   s_keyid;
 static settings_mode_key_cb_t s_key_cb;
 static void                  *s_key_ctx;
 
+/* Forget this target (Backspace twice): armed by the first press. */
+static bool                      s_forget_armed;
+static settings_mode_forget_cb_t s_forget_cb;
+static void                     *s_forget_ctx;
+
 void settings_mode_init(settings_mode_change_cb_t on_change, void *ctx)
 {
-    s_active    = false;
-    s_on_change = on_change;
-    s_cb_ctx    = ctx;
-    s_keyid     = false;
+    s_active       = false;
+    s_on_change    = on_change;
+    s_cb_ctx       = ctx;
+    s_keyid        = false;
+    s_forget_armed = false;
     s_prev_mods = 0;
     for (int i = 0; i < 6; i++) {
         s_prev_keys[i] = 0;
@@ -40,6 +47,17 @@ void settings_mode_set_key_cb(settings_mode_key_cb_t cb, void *ctx)
 bool settings_mode_keyid_is_active(void)
 {
     return s_keyid;
+}
+
+void settings_mode_set_forget_cb(settings_mode_forget_cb_t cb, void *ctx)
+{
+    s_forget_cb  = cb;
+    s_forget_ctx = ctx;
+}
+
+bool settings_mode_forget_is_armed(void)
+{
+    return s_forget_armed;
 }
 
 bool settings_mode_is_active(void)
@@ -67,7 +85,8 @@ static void set_active(bool active)
     }
     s_active = active;
     if (!s_active) {
-        s_keyid = false;   /* never leave the sub-mode armed behind us */
+        s_keyid        = false;   /* never leave the sub-mode armed behind us */
+        s_forget_armed = false;   /* nor a pending forget */
     }
     if (s_on_change != NULL) {
         s_on_change(s_active, s_cb_ctx);
@@ -137,6 +156,16 @@ bool settings_mode_check_and_consume(const hid_keyboard_report_t *report)
             continue;   /* held from the previous report, not a fresh press */
         }
 
+        if (key == HID_KEY_BACKSPACE) {
+            bool confirmed = s_forget_armed;
+            s_forget_armed = !confirmed;
+            if (s_forget_cb != NULL) {
+                s_forget_cb(confirmed, s_forget_ctx);
+            }
+            continue;
+        }
+        s_forget_armed = false;   /* any other key cancels a pending forget */
+
         switch (key) {
         case HID_KEY_MINUS:
             mouse_settings_step(-1);
@@ -152,6 +181,15 @@ bool settings_mode_check_and_consume(const hid_keyboard_report_t *report)
             break;
         case HID_KEY_K:
             s_keyid = true;
+            break;
+        case HID_KEY_LBRACKET:
+            scroll_filter_step_level(-1);
+            break;
+        case HID_KEY_RBRACKET:
+            scroll_filter_step_level(+1);
+            break;
+        case HID_KEY_9:
+            scroll_filter_reset_level();
             break;
         case HID_KEY_ESC:
             set_active(false);

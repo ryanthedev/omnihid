@@ -21,7 +21,11 @@
 #include <stdio.h>
 
 /* Inline stubs for nvs_bond_manager functions used by ble_hid_adapter.c */
-static inline esp_err_t nvs_bond_manager_save_bonds(uint8_t slot) { (void)slot; return ESP_OK; }
+static int     save_bonds_calls  = 0;
+static int     clear_bonds_calls = 0;
+static uint8_t clear_bonds_slot  = 0xFF;
+static inline esp_err_t nvs_bond_manager_save_bonds(uint8_t slot) { (void)slot; save_bonds_calls++; return ESP_OK; }
+static inline esp_err_t nvs_bond_manager_clear_bonds(uint8_t slot) { clear_bonds_calls++; clear_bonds_slot = slot; return ESP_OK; }
 static inline esp_err_t nvs_bond_manager_set_active_slot(uint8_t slot) { (void)slot; return ESP_OK; }
 
 /* Stub for ble_store_config_init (extern in adapter) */
@@ -31,7 +35,9 @@ void ble_store_config_init(void) { }
 struct ble_hs_cfg_t ble_hs_cfg;
 
 /* ble_store_util_delete_peer stub */
-int ble_store_util_delete_peer(void *addr) { (void)addr; return 0; }
+static int mock_delete_peer_calls = 0;
+static int mock_delete_peer_rc    = 0;
+int ble_store_util_delete_peer(void *addr) { (void)addr; mock_delete_peer_calls++; return mock_delete_peer_rc; }
 
 /* ---- Mock tracking for instrumented functions ---- */
 
@@ -140,6 +146,10 @@ void setUp(void)
     mock_mbuf_free_chain_last  = NULL;
     memset(&mock_mbuf_storage, 0, sizeof(mock_mbuf_storage));
 
+    mock_delete_peer_calls = 0;
+    mock_delete_peer_rc    = 0;
+    mock_adv_cb            = 0;
+
     /* Reset module state (statics from ble_hid_adapter.c) */
     s_conn_handle      = BLE_HS_CONN_HANDLE_NONE;
     s_kb_val_handle    = 0;
@@ -155,6 +165,15 @@ void setUp(void)
     mock_now_us    = 0;
     mock_lock_depth = 0;
     mock_lock_max_depth = 0;
+
+    /* Forget-this-target */
+    s_forgetting         = false;
+    s_active_slot        = 0;
+    save_bonds_calls     = 0;
+    clear_bonds_calls    = 0;
+    clear_bonds_slot     = 0xFF;
+    mock_adv_start_calls = 0;
+    mock_adv_stop_calls  = 0;
 }
 
 void tearDown(void) { }
@@ -530,65 +549,64 @@ void test_send_keyboard_ignores_target_parameter(void)
  * merged notches read as a jump and feel lumpy. One notch per packet.
  * ================================================================== */
 
-void test_wheel_sends_one_notch_per_packet(void)
-{
-    set_connected();
-    mock_mbuf_from_flat_return = &mock_mbuf_storage;
-
-    send_wheel(-1);                       /* first one transmits immediately */
-    TEST_ASSERT_EQUAL_INT8(-1, sent_wheel());
-}
-
-void test_wheel_within_interval_banks_instead_of_merging(void)
-{
-    set_connected();
-    mock_mbuf_from_flat_return = &mock_mbuf_storage;
-
-    send_wheel(-1);                       /* goes out, bank empty */
-    advance_ms(4);  send_wheel(-1);       /* inside the 15ms slot: banks */
-    advance_ms(4);  send_wheel(-1);       /* banks */
-    advance_ms(8);  send_wheel(-1);       /* 16ms since tx: this one flushes */
-
-    /* Three notches were banked when the slot opened. The old code summed
-     * them and put wheel=-3 on the wire -- exactly what the hardware capture
-     * caught. Only one may leave; the rest stay banked. */
-    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
-    TEST_ASSERT_EQUAL_INT8(-1, sent_wheel());
-    TEST_ASSERT_EQUAL_INT32(-2, s_pend_wheel);
-}
-
-void test_wheel_never_puts_more_than_one_notch_on_the_wire(void)
-{
-    set_connected();
-    mock_mbuf_from_flat_return = &mock_mbuf_storage;
-
-    /* The exact hardware cadence that produced merged wheel=-3. */
-    for (int i = 0; i < 40; i++) {
-        advance_ms(6);
-        send_wheel(-1);
-        TEST_ASSERT_TRUE(sent_wheel() >= -1 && sent_wheel() <= 1);
-    }
-}
-
-void test_wheel_remainder_drains_over_later_intervals(void)
+void test_wheel_sends_scroll_immediately(void)
 {
     set_connected();
     mock_mbuf_from_flat_return = &mock_mbuf_storage;
 
     send_wheel(-1);
-    advance_ms(4); send_wheel(-1);
-    advance_ms(4); send_wheel(-1);
-    advance_ms(8); send_wheel(-1);     /* flushes one, banks two */
-    TEST_ASSERT_EQUAL_INT32(-2, s_pend_wheel);
-
-    /* Nothing new arrives; the drain timer pays the bank out one at a time. */
-    advance_ms(16); mouse_flush_timer_cb(NULL);
     TEST_ASSERT_EQUAL_INT8(-1, sent_wheel());
-    TEST_ASSERT_EQUAL_INT32(-1, s_pend_wheel);
+}
 
-    advance_ms(16); mouse_flush_timer_cb(NULL);
-    TEST_ASSERT_EQUAL_INT8(-1, sent_wheel());
-    TEST_ASSERT_EQUAL_INT32(0, s_pend_wheel);   /* all three delivered */
+void test_wheel_within_interval_combines_up_to_the_cap(void)
+{
+    /* The input is a trackball: it produces more scroll units per second than
+     * the link has packets, so combining within an interval is REQUIRED --
+     * capping at one unit throttled scrolling to a quarter of the ball's
+     * motion. What must not happen is an unbounded merge. */
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_wheel(-1);                       /* goes out */
+    advance_ms(4);  send_wheel(-1);       /* inside the 15ms slot: banks */
+    advance_ms(4);  send_wheel(-1);
+    advance_ms(8);  send_wheel(-1);       /* 16ms since tx: flushes */
+
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_INT8(-3, sent_wheel());   /* combined, not throttled */
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_wheel);   /* nothing left behind */
+}
+
+void test_wheel_never_exceeds_the_per_packet_cap(void)
+{
+    /* The bound that stops a page jump: hosts accelerate on a single event's
+     * magnitude non-linearly, so an unbounded value does not arrive as "a lot
+     * of scroll", it throws the page to its end. */
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    for (int i = 0; i < 200; i++) {
+        send_wheel(-8);                   /* far faster than a ball can turn */
+        if (i % 3 == 0) advance_ms(16);
+        TEST_ASSERT_TRUE(sent_wheel() >= -MOUSE_WHEEL_WIRE_MAX);
+        TEST_ASSERT_TRUE(sent_wheel() <=  MOUSE_WHEEL_WIRE_MAX);
+    }
+}
+
+void test_wheel_remainder_beyond_the_cap_is_kept_not_dropped(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+
+    send_wheel(-1);                       /* opens the rate gate */
+    for (int i = 0; i < 5; i++) {
+        advance_ms(2);
+        send_wheel(-8);                   /* banks well past one packet's worth */
+    }
+    advance_ms(16);
+    mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL_INT8(-MOUSE_WHEEL_WIRE_MAX, sent_wheel());
+    TEST_ASSERT_TRUE(s_pend_wheel < 0);   /* the rest is still owed */
 }
 
 void test_wheel_bank_is_bounded_so_a_stall_cannot_become_a_jump(void)
@@ -619,6 +637,132 @@ void test_pointer_still_coalesces(void)
     TEST_ASSERT_EQUAL_INT32(0, s_pend_x);   /* 6+4+3 merged into one packet */
 }
 
+/* ==================================================================
+ * FORGET THIS TARGET
+ * ================================================================== */
+
+static void gap_event(int type)
+{
+    struct ble_gap_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    /* The payloads share a union, so fill only the one this type reads --
+     * a disconnect's conn_handle lands on top of enc_change.status. */
+    if (type == BLE_GAP_EVENT_DISCONNECT) {
+        ev.disconnect.conn.conn_handle = s_conn_handle;
+    } else if (type == BLE_GAP_EVENT_ENC_CHANGE) {
+        ev.enc_change.status      = 0;
+        ev.enc_change.conn_handle = s_conn_handle;
+    }
+    our_gap_event(&ev, NULL);
+}
+
+void test_forget_wipes_only_the_booted_slot(void)
+{
+    s_active_slot = 2;
+    set_connected();
+    ble_hid_adapter_forget_current_target();
+    TEST_ASSERT_EQUAL_INT(1, clear_bonds_calls);
+    TEST_ASSERT_EQUAL_UINT8(2, clear_bonds_slot);
+    TEST_ASSERT_EQUAL_INT(1, mock_adv_stop_calls);
+}
+
+void test_disconnect_caused_by_forget_does_not_readvertise(void)
+{
+    /* Re-advertising here would let a peer reconnect and re-save its keys
+     * in the window before the reboot. */
+    set_connected();
+    ble_hid_adapter_forget_current_target();
+    gap_event(BLE_GAP_EVENT_DISCONNECT);
+    TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
+}
+
+void test_ordinary_disconnect_still_readvertises(void)
+{
+    set_connected();
+    gap_event(BLE_GAP_EVENT_DISCONNECT);
+    TEST_ASSERT_EQUAL_INT(1, mock_adv_start_calls);
+}
+
+void test_encryption_during_forget_does_not_save_old_keys(void)
+{
+    set_connected();
+    s_forgetting = true;
+    gap_event(BLE_GAP_EVENT_ENC_CHANGE);   /* status 0: success */
+    TEST_ASSERT_EQUAL_INT(0, save_bonds_calls);
+
+    s_forgetting = false;
+    gap_event(BLE_GAP_EVENT_ENC_CHANGE);
+    TEST_ASSERT_EQUAL_INT(1, save_bonds_calls);
+}
+
+/* ==================================================================
+ * REPEAT PAIRING -- a peer that forgot us while we kept its keys
+ * ================================================================== */
+
+/* The regression itself: REPEAT_PAIRING only reaches the callback given to
+ * ble_gap_adv_start, never a listener. Advertising with NULL left NimBLE to
+ * drop the peer's pairing request silently. */
+void test_advertising_registers_the_connection_callback(void)
+{
+    start_advertising();
+    TEST_ASSERT_TRUE(mock_adv_cb == (void *)conn_gap_event);
+}
+
+void test_repeat_pairing_deletes_old_bond_and_retries(void)
+{
+    struct ble_gap_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = BLE_GAP_EVENT_REPEAT_PAIRING;
+    TEST_ASSERT_EQUAL_INT(BLE_GAP_REPEAT_PAIRING_RETRY, conn_gap_event(&ev, NULL));
+    TEST_ASSERT_EQUAL_INT(1, mock_delete_peer_calls);
+}
+
+/* RETRY with the bond still stored makes NimBLE ask again forever. */
+void test_repeat_pairing_ignores_when_old_bond_survives(void)
+{
+    struct ble_gap_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = BLE_GAP_EVENT_REPEAT_PAIRING;
+    mock_delete_peer_rc = -1;
+    TEST_ASSERT_EQUAL_INT(BLE_GAP_REPEAT_PAIRING_IGNORE, conn_gap_event(&ev, NULL));
+}
+
+/* Everything else must keep NimBLE's no-callback default (0 = accept). */
+void test_connection_callback_leaves_other_events_at_defaults(void)
+{
+    struct ble_gap_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = BLE_GAP_EVENT_CONN_UPDATE;
+    TEST_ASSERT_EQUAL_INT(0, conn_gap_event(&ev, NULL));
+    ev.type = BLE_GAP_EVENT_ENC_CHANGE;
+    TEST_ASSERT_EQUAL_INT(0, conn_gap_event(&ev, NULL));
+    TEST_ASSERT_EQUAL_INT(0, save_bonds_calls);   /* the listener owns that */
+}
+
+/* ==================================================================
+ * DEVICE INFORMATION -- PnP ID
+ * ================================================================== */
+
+/* NimBLE serves DIS values with strlen(), so the 7 binary bytes must all be
+ * non-zero and be followed by a terminator. */
+void test_pnp_id_is_seven_bytes_with_terminator(void)
+{
+    TEST_ASSERT_TRUE(publish_pnp_id(0x16C0, 0x05DF, 0x0101));
+    TEST_ASSERT_TRUE(mock_dis_pnp_id == s_pnp_id);
+    TEST_ASSERT_EQUAL_size_t(7, strlen(mock_dis_pnp_id));
+    const uint8_t want[7] = { 0x02, 0xC0, 0x16, 0xDF, 0x05, 0x01, 0x01 };
+    TEST_ASSERT_EQUAL_MEMORY(want, mock_dis_pnp_id, 7);
+}
+
+/* esp_hid's default version 0x0100 is exactly the value that got truncated. */
+void test_pnp_id_with_a_zero_byte_is_refused(void)
+{
+    mock_dis_pnp_id = 0;
+    TEST_ASSERT_FALSE(publish_pnp_id(0x16C0, 0x05DF, 0x0100));
+    TEST_ASSERT_TRUE(mock_dis_pnp_id == 0);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -647,16 +791,28 @@ int main(void)
     RUN_TEST(test_send_mouse_not_connected_does_not_bank_motion);
     RUN_TEST(test_send_mouse_lock_is_released);
 
-    RUN_TEST(test_wheel_sends_one_notch_per_packet);
-    RUN_TEST(test_wheel_within_interval_banks_instead_of_merging);
-    RUN_TEST(test_wheel_never_puts_more_than_one_notch_on_the_wire);
-    RUN_TEST(test_wheel_remainder_drains_over_later_intervals);
+    RUN_TEST(test_wheel_sends_scroll_immediately);
+    RUN_TEST(test_wheel_within_interval_combines_up_to_the_cap);
+    RUN_TEST(test_wheel_never_exceeds_the_per_packet_cap);
+    RUN_TEST(test_wheel_remainder_beyond_the_cap_is_kept_not_dropped);
     RUN_TEST(test_wheel_bank_is_bounded_so_a_stall_cannot_become_a_jump);
     RUN_TEST(test_pointer_still_coalesces);
 
     /* Port wiring */
     RUN_TEST(test_create_returns_valid_port);
     RUN_TEST(test_send_keyboard_ignores_target_parameter);
+
+    /* Forget this target */
+    RUN_TEST(test_forget_wipes_only_the_booted_slot);
+    RUN_TEST(test_disconnect_caused_by_forget_does_not_readvertise);
+    RUN_TEST(test_ordinary_disconnect_still_readvertises);
+    RUN_TEST(test_encryption_during_forget_does_not_save_old_keys);
+    RUN_TEST(test_advertising_registers_the_connection_callback);
+    RUN_TEST(test_repeat_pairing_deletes_old_bond_and_retries);
+    RUN_TEST(test_repeat_pairing_ignores_when_old_bond_survives);
+    RUN_TEST(test_connection_callback_leaves_other_events_at_defaults);
+    RUN_TEST(test_pnp_id_is_seven_bytes_with_terminator);
+    RUN_TEST(test_pnp_id_with_a_zero_byte_is_refused);
 
     return UNITY_END();
 }

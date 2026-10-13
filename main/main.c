@@ -27,6 +27,7 @@
 #include "core/hid_bridge.h"
 #include "core/mouse_settings.h"
 #include "core/settings_mode.h"
+#include "core/scroll_filter.h"
 #include "core/diag.h"
 
 #define TAG "omnihid"
@@ -50,12 +51,27 @@ static void on_sens_changed(uint8_t level, void *ctx)
     ESP_LOGI(TAG, "mouse sensitivity %u.%ux", SENS_WHOLE(level), SENS_TENTHS(level));
 }
 
+/* Persist a scroll-speed change. Same contract as the pointer dial: only
+ * called when the level actually changed, so this does not write flash on
+ * every keystroke. */
+static void on_scroll_changed(uint8_t level, void *ctx)
+{
+    (void)ctx;
+    esp_err_t err = nvs_bond_manager_set_scroll_level(level);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "could not persist scroll speed: %s", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "scroll speed %u/%u (%u.%02ux)", level, SCROLL_SCALE,
+             level / SCROLL_SCALE,
+             (unsigned)((level % SCROLL_SCALE) * 100 / SCROLL_SCALE));
+}
+
 static void on_settings_mode_changed(bool active, void *ctx)
 {
     (void)ctx;
     uint8_t level = mouse_settings_get_level();
     ESP_LOGI(TAG, "settings mode %s (%u.%ux)",
-             active ? "ENTERED — [-]/[=] adjust, [0] reset, [L] log, [K] keys, [Esc] exit" : "exited",
+             active ? "ENTERED — [-]/[=] pointer, [ ]/[ [ ] scroll, [0]/[9] reset, [L] log, [K] keys, [Bksp]x2 forget target, [Esc] exit" : "exited",
              SENS_WHOLE(level), SENS_TENTHS(level));
 }
 
@@ -101,6 +117,19 @@ static void on_key_report(const hid_keyboard_report_t *report, void *ctx)
              report->keys[3], report->keys[4], report->keys[5]);
 }
 
+/* Forget this target (settings mode, Backspace twice). The arming press is
+ * announced because the log is the only place "armed" can show. */
+static void on_forget(bool confirmed, void *ctx)
+{
+    (void)ctx;
+    if (!confirmed) {
+        ESP_LOGW(TAG, "forget target %u? Backspace again to confirm, any other key cancels",
+                 nvs_bond_manager_get_active_slot() + 1);
+        return;
+    }
+    ble_hid_adapter_forget_current_target();
+}
+
 static void on_diag_changed(bool enabled, void *ctx)
 {
     (void)ctx;
@@ -130,17 +159,14 @@ void app_main(void)
     /* Step 3: Restore BLE bonds for this slot into NimBLE's live namespace */
     nvs_bond_manager_restore_bonds(active_slot);
 
-    /* One-shot recovery for target 1 (slot 0), 2026-08-12. That MacBook was
-     * told to forget the device while the board kept its key, so the board
-     * offered a key the laptop no longer had and the link died every time.
-     * Only the board can undo its half.
-     *
-     * Latched, unlike the first attempt at this: that one ran on every boot
-     * and erased the pairing it had just enabled. Clearing an inactive slot
-     * touches only its stored copy, so whichever target is booted keeps
-     * working and this can run from any slot. */
-    if (nvs_bond_manager_take_once("clr_slot0_v1")) {
+    /* One-shot reset of targets 1 and 2 (slots 0, 1), 2026-10-12. Both held
+     * keys for a MacBook that had already forgotten the device, so every
+     * connect died silently. Runs after the restore so that clearing the
+     * booted slot also empties nimble_bond before NimBLE loads it. Latched:
+     * a later pairing must survive every boot after this one. */
+    if (nvs_bond_manager_take_once("clr_t12_v1")) {
         nvs_bond_manager_clear_bonds(0);
+        nvs_bond_manager_clear_bonds(1);
     }
 
     /* Step 4: Set per-slot MAC address (before any BT init) */
@@ -155,9 +181,12 @@ void app_main(void)
 
     /* Step 6a: Restore mouse sensitivity and arm settings mode (LAlt+S) */
     mouse_settings_init(nvs_bond_manager_get_mouse_sens(), on_sens_changed, NULL);
+    scroll_filter_init(nvs_bond_manager_get_scroll_level(),
+                       on_scroll_changed, NULL);
     settings_mode_init(on_settings_mode_changed, NULL);
     diag_init(on_diag_changed, NULL);
     settings_mode_set_key_cb(on_key_report, NULL);
+    settings_mode_set_forget_cb(on_forget, NULL);
     ESP_LOGI(TAG, "mouse sensitivity %u.%ux (LAlt+S to adjust)",
              SENS_WHOLE(mouse_settings_get_level()),
              SENS_TENTHS(mouse_settings_get_level()));

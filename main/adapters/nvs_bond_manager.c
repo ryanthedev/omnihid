@@ -22,6 +22,7 @@
  * as 1.67x. A new key means the old value is ignored and the default applies
  * once; the stale "mouse_sens" entry is harmless dead weight in NVS. */
 #define NVS_KEY_MOUSE_SENS "mouse_sens3"
+#define NVS_KEY_SCROLL_LVL "scroll_lvl1"
 #define NIMBLE_BOND_NS   "nimble_bond"
 #define NVS_PARTITION    "nvs"
 
@@ -200,6 +201,29 @@ esp_err_t nvs_bond_manager_set_mouse_sens(uint8_t level)
     if (err != ESP_OK) return err;
 
     err = nvs_set_u8(h, NVS_KEY_MOUSE_SENS, level);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+uint8_t nvs_bond_manager_get_scroll_level(void)
+{
+    nvs_handle_t h;
+    uint8_t level = 0;   /* 0 = unset; scroll_filter maps it to the default */
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, NVS_KEY_SCROLL_LVL, &level);
+        nvs_close(h);
+    }
+    return level;
+}
+
+esp_err_t nvs_bond_manager_set_scroll_level(uint8_t level)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+
+    err = nvs_set_u8(h, NVS_KEY_SCROLL_LVL, level);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     return err;
