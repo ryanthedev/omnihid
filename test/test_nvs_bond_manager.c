@@ -45,10 +45,16 @@ static int mock_nvs_open_last_mode = 0;
 static int mock_entry_find_return = 0x105; /* ESP_ERR_NVS_NOT_FOUND by default */
 
 /* Source entries the copy iterates: mock_entries blobs, keys "k0".."kN". Setting
- * mock_entries makes entry_find succeed. A read or write fails when its 0-based
- * entry index matches the *_fail_at value (-1: never). */
+ * mock_entries makes entry_find succeed. A read or write of key "k<i>" fails
+ * when i matches the *_fail_at value (-1: never). Listings after the first see
+ * mock_relist_entries instead, when that is >= 0 (the read-back of the copy). */
 static int mock_entries = 0;
+static int mock_relist_entries = -1;
+static int mock_entry_total = 0;
 static int mock_entry_pos = 0;
+static int mock_find_calls = 0;
+static int mock_iterating = 0;
+static int mock_wrote_while_iterating = 0;
 static int mock_get_blob_fail_at = -1;
 static int mock_set_blob_fail_at = -1;
 static int mock_set_blob_calls = 0;
@@ -63,6 +69,7 @@ typedef int esp_err_t;
 #define ESP_ERR_NVS_NOT_FOUND  0x1102
 #define ESP_ERR_NO_MEM         0x101
 #define ESP_ERR_NOT_SUPPORTED  0x106
+#define ESP_ERR_INVALID_STATE  0x103
 
 /* esp_log.h mock */
 #define ESP_LOGE(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
@@ -156,23 +163,26 @@ esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) {
 esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *val) { (void)h; (void)key; (void)val; return ESP_OK; }
 esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
 {
-    (void)h; (void)key; (void)out;
-    if (mock_entry_pos == mock_get_blob_fail_at) return ESP_FAIL;
+    (void)h; (void)out;
+    if (atoi(key + 1) == mock_get_blob_fail_at) return ESP_FAIL;
     *len = 16;
     return ESP_OK;
 }
 esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *val, size_t len)
 {
-    (void)h; (void)key; (void)val; (void)len;
+    (void)h; (void)val; (void)len;
     mock_set_blob_calls++;
-    return (mock_entry_pos == mock_set_blob_fail_at) ? ESP_FAIL : ESP_OK;
+    if (mock_iterating) mock_wrote_while_iterating = 1;
+    return (atoi(key + 1) == mock_set_blob_fail_at) ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t nvs_entry_find(const char *partition, const char *ns, nvs_type_t type,
                           nvs_iterator_t *it) {
     (void)partition; (void)ns; (void)type; (void)it;
     mock_entry_pos = 0;
-    if (mock_entries > 0) return ESP_OK;
+    mock_entry_total = (mock_find_calls++ > 0 && mock_relist_entries >= 0)
+                       ? mock_relist_entries : mock_entries;
+    if (mock_entry_total > 0) { mock_iterating = 1; return ESP_OK; }
     return mock_entry_find_return;
 }
 esp_err_t nvs_entry_info(nvs_iterator_t it, nvs_entry_info_t *info)
@@ -185,9 +195,11 @@ esp_err_t nvs_entry_info(nvs_iterator_t it, nvs_entry_info_t *info)
 esp_err_t nvs_entry_next(nvs_iterator_t *it)
 {
     (void)it;
-    return (++mock_entry_pos < mock_entries) ? ESP_OK : ESP_FAIL;
+    if (++mock_entry_pos < mock_entry_total) return ESP_OK;
+    mock_iterating = 0;
+    return ESP_ERR_NVS_NOT_FOUND;
 }
-void nvs_release_iterator(nvs_iterator_t it) { (void)it; }
+void nvs_release_iterator(nvs_iterator_t it) { (void)it; mock_iterating = 0; }
 
 /* ---- Mock esp_mac.h ---- */
 #define ESP_MAC_BASE 0
@@ -247,7 +259,12 @@ void setUp(void)
     mock_stored_slot       = 0;
     mock_entry_find_return = ESP_ERR_NVS_NOT_FOUND;
     mock_entries           = 0;
+    mock_relist_entries    = -1;
+    mock_entry_total       = 0;
     mock_entry_pos         = 0;
+    mock_find_calls        = 0;
+    mock_iterating         = 0;
+    mock_wrote_while_iterating = 0;
     mock_get_blob_fail_at  = -1;
     mock_set_blob_fail_at  = -1;
     mock_set_blob_calls    = 0;
@@ -499,6 +516,32 @@ void test_copy_with_a_failed_read_returns_an_error(void)
     TEST_ASSERT_EQUAL_INT(7, mock_set_blob_calls);   /* the unreadable one is skipped */
 }
 
+/* NVS locks per call, not per iteration: a write that triggers garbage
+ * collection can end an iteration early as if it were done. The copy's own
+ * writes must therefore never happen while an iterator is open. */
+void test_copy_lists_the_source_before_writing(void)
+{
+    mock_entries = 8;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(0, mock_wrote_while_iterating);
+}
+
+void test_copy_whose_destination_comes_up_short_returns_an_error(void)
+{
+    mock_entries = 8;
+    mock_relist_entries = 1;   /* the field failure: 8 written, 1 found */
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+}
+
+void test_copy_from_an_empty_source_clears_the_destination(void)
+{
+    mock_nvs_open_return = ESP_OK;
+    mock_entries = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(3));
+    TEST_ASSERT_EQUAL_INT(1, mock_nvs_erase_all_calls);
+    TEST_ASSERT_EQUAL_INT(0, mock_set_blob_calls);
+}
+
 void test_copy_with_a_failed_commit_returns_an_error(void)
 {
     mock_entries = 2;
@@ -534,6 +577,9 @@ int main(void)
     RUN_TEST(test_copy_with_a_failed_write_returns_an_error);
     RUN_TEST(test_copy_with_a_failed_read_returns_an_error);
     RUN_TEST(test_copy_with_a_failed_commit_returns_an_error);
+    RUN_TEST(test_copy_lists_the_source_before_writing);
+    RUN_TEST(test_copy_whose_destination_comes_up_short_returns_an_error);
+    RUN_TEST(test_copy_from_an_empty_source_clears_the_destination);
     RUN_TEST(test_restore_bonds_empty_source_clears_dst);
 
     /* set_slot_mac */

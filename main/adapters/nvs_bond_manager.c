@@ -117,73 +117,122 @@ static esp_err_t copy_entry(nvs_handle_t src_h, nvs_handle_t dst_h,
     }
 }
 
+/* More than NimBLE ever stores per slot (bonds, CCCDs, IRKs at their Kconfig
+ * maximums come to a few dozen). Hitting it is an error, never a truncation. */
+#define COPY_MAX_ENTRIES 64
+
+/* List a namespace's entries into list[] (up to max). Returns how many, or -1
+ * if there were more than max. No NVS writes may happen while this runs. */
+static int list_entries(const char *ns, nvs_entry_info_t *list, int max)
+{
+    nvs_iterator_t it = NULL;
+    int n = 0;
+    esp_err_t err = nvs_entry_find(NVS_PARTITION, ns, NVS_TYPE_ANY, &it);
+    while (err == ESP_OK) {
+        if (n == max) {
+            nvs_release_iterator(it);
+            return -1;
+        }
+        nvs_entry_info(it, &list[n++]);
+        err = nvs_entry_next(&it);
+    }
+    nvs_release_iterator(it);
+    return n;
+}
+
 /* Copy all entries from one NVS namespace to another.
  * Destination is erased first. If source doesn't exist, destination is left empty.
  *
- * Every entry's read and write is checked. These namespaces hold pairing keys,
- * and a key that silently fails to copy is a pairing the board loses while the
- * computer keeps it -- the link then dies with "key missing" on the next
- * connect. This used to count entries visited rather than entries written, so
- * a save that dropped 7 of 8 keys still logged "copied 8". Any failure is
- * logged by key and returned. */
+ * These namespaces hold pairing keys, and a key that silently fails to copy is
+ * a pairing the board loses while the computer keeps it -- the link then dies
+ * with "key missing" on the next connect. That happened: a save logged
+ * "copied 8" and the backup held 1. So:
+ *
+ *   - The source is listed in full BEFORE anything is written. NVS takes its
+ *     lock per call, not across an iteration, and a write that triggers
+ *     garbage collection on the page the iterator is on ends the iteration
+ *     early with what looks like a normal end. The write doing that can be
+ *     this copy's own. Listing first means no write ever runs mid-iteration.
+ *   - Every read, write and the commit is checked; only entries actually
+ *     written are counted, and each failure is logged by key.
+ *   - The destination is counted afterwards and must match. */
 static esp_err_t copy_nvs_namespace(const char *src_ns, const char *dst_ns)
 {
-    nvs_handle_t dst_h;
+    nvs_handle_t src_h, dst_h;
     esp_err_t err;
+
+    err = nvs_open(src_ns, NVS_READONLY, &src_h);
+    bool src_empty = (err == ESP_ERR_NVS_NOT_FOUND);
+    if (err != ESP_OK && !src_empty) {
+        ESP_LOGE(TAG, "open src '%s' failed: %s", src_ns, esp_err_to_name(err));
+        return err;
+    }
+
+    nvs_entry_info_t *list = NULL;
+    int n = 0;
+    if (!src_empty) {
+        list = malloc(COPY_MAX_ENTRIES * sizeof(*list));
+        if (!list) {
+            nvs_close(src_h);
+            return ESP_ERR_NO_MEM;
+        }
+        n = list_entries(src_ns, list, COPY_MAX_ENTRIES);
+        if (n < 0) {
+            ESP_LOGE(TAG, "'%s' has more than %d entries -- not copying a partial set",
+                     src_ns, COPY_MAX_ENTRIES);
+            free(list);
+            nvs_close(src_h);
+            return ESP_ERR_NO_MEM;
+        }
+    }
 
     err = nvs_open(dst_ns, NVS_READWRITE, &dst_h);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "open dst '%s' failed: %s", dst_ns, esp_err_to_name(err));
+        free(list);
+        if (!src_empty) nvs_close(src_h);
         return err;
     }
-    nvs_erase_all(dst_h);
+    esp_err_t first_err = nvs_erase_all(dst_h);
 
-    nvs_handle_t src_h;
-    err = nvs_open(src_ns, NVS_READONLY, &src_h);
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
+    if (src_empty) {
+        esp_err_t cerr = nvs_commit(dst_h);
+        nvs_close(dst_h);
         ESP_LOGI(TAG, "src '%s' empty — dst '%s' cleared", src_ns, dst_ns);
-        nvs_commit(dst_h);
-        nvs_close(dst_h);
-        return ESP_OK;
+        return (first_err != ESP_OK) ? first_err : cerr;
     }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "open src '%s' failed: %s", src_ns, esp_err_to_name(err));
-        nvs_commit(dst_h);
-        nvs_close(dst_h);
-        return err;
-    }
-
-    nvs_iterator_t it = NULL;
-    err = nvs_entry_find(NVS_PARTITION, src_ns, NVS_TYPE_ANY, &it);
 
     int copied = 0;
-    int failed = 0;
-    esp_err_t first_err = ESP_OK;
-    while (err == ESP_OK) {
-        nvs_entry_info_t info;
-        nvs_entry_info(it, &info);
-
-        esp_err_t e = copy_entry(src_h, dst_h, &info);
+    for (int i = 0; i < n; i++) {
+        esp_err_t e = copy_entry(src_h, dst_h, &list[i]);
         if (e == ESP_OK) {
             copied++;
         } else {
-            failed++;
             if (first_err == ESP_OK) first_err = e;
             ESP_LOGE(TAG, "copy '%s' -> '%s': key '%s' (type 0x%02x) failed: %s",
-                     src_ns, dst_ns, info.key, info.type, esp_err_to_name(e));
+                     src_ns, dst_ns, list[i].key, list[i].type, esp_err_to_name(e));
         }
-        err = nvs_entry_next(&it);
     }
-    nvs_release_iterator(it);
 
     esp_err_t cerr = nvs_commit(dst_h);
     if (cerr != ESP_OK && first_err == ESP_OK) first_err = cerr;
     nvs_close(src_h);
     nvs_close(dst_h);
 
+    /* Read back what landed. Reuses the list buffer: the copy is done with it. */
+    if (first_err == ESP_OK) {
+        int landed = list_entries(dst_ns, list, COPY_MAX_ENTRIES);
+        if (landed != copied) {
+            ESP_LOGE(TAG, "'%s' holds %d entries after copying %d from '%s'",
+                     dst_ns, landed, copied, src_ns);
+            first_err = ESP_ERR_INVALID_STATE;
+        }
+    }
+    free(list);
+
     if (first_err != ESP_OK) {
         ESP_LOGE(TAG, "copied %d of %d entries: '%s' -> '%s' (%s)",
-                 copied, copied + failed, src_ns, dst_ns, esp_err_to_name(first_err));
+                 copied, n, src_ns, dst_ns, esp_err_to_name(first_err));
         return first_err;
     }
     ESP_LOGI(TAG, "copied %d entries: '%s' -> '%s'", copied, src_ns, dst_ns);
