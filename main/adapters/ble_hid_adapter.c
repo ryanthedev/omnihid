@@ -89,10 +89,11 @@ static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 /* Active slot index — set during create, used for on_target_switch */
 static uint8_t s_active_slot = 0;
 
-/* Set while a forget tears the link down: the disconnect it causes must not
- * re-advertise, and an encryption that races in must not save the old keys
- * back over the wipe. */
-static volatile bool s_forgetting = false;
+/* Set while a target switch or a forget tears the link down for a reboot. The
+ * disconnect it causes must not re-advertise, and an encryption that races in
+ * must not save. Without it the switch re-advertised, the computer reconnected
+ * inside the save, and the slot's backup came out with 1 of its 8 keys. */
+static volatile bool s_rebooting = false;
 
 /* Characteristic value handles for targeted notifications */
 static uint16_t s_kb_val_handle          = 0;
@@ -648,8 +649,8 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
          * bond" signal here, and a redundant copy is cheap next to losing a
          * pairing. It runs on the NimBLE host task, which ble_store_config
          * already uses for its own NVS writes. */
-        if (s_forgetting) {
-            break;   /* the wipe owns the bond store now */
+        if (s_rebooting) {
+            break;   /* the switch or wipe owns the bond store now */
         }
         nvs_bond_manager_save_bonds(s_active_slot);
         break;
@@ -664,7 +665,7 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
             mouse_pending_reset();
             s_sent_buttons = 0;
         }
-        if (!s_forgetting) {
+        if (!s_rebooting) {
             start_advertising();
         }
         break;
@@ -741,19 +742,33 @@ static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report
  *
  * Called by the bridge after zero-reports have been sent.
  * This function does not return — it reboots the chip.
+ *
+ * The radio goes quiet before the save, the same way a forget does: stop
+ * advertising, and keep the disconnect from restarting it. Otherwise the
+ * computer reconnects within milliseconds and NimBLE works the bond store
+ * while this task copies it.
  * ------------------------------------------------------------------------- */
 static void ble_on_target_switch(uint8_t old_target, uint8_t new_target, void *ctx)
 {
     (void)ctx;
     ESP_LOGI(TAG, "switching slot %u -> %u — saving bonds and rebooting",
              old_target, new_target);
+    s_rebooting = true;
 
+    ble_gap_adv_stop();
     if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 
-    nvs_bond_manager_save_bonds(old_target);
+    /* A failed save is a pairing this target loses on the reboot, since the
+     * next slot's restore overwrites the live store. One retry, after the
+     * failure is already logged key by key. */
+    if (nvs_bond_manager_save_bonds(old_target) != ESP_OK) {
+        ESP_LOGE(TAG, "saving bonds for slot %u failed — retrying once", old_target);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        nvs_bond_manager_save_bonds(old_target);
+    }
     nvs_bond_manager_set_active_slot(new_target);
 
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -771,7 +786,7 @@ void ble_hid_adapter_forget_current_target(void)
 {
     ESP_LOGW(TAG, "forgetting all pairings for target %u — rebooting",
              s_active_slot + 1);
-    s_forgetting = true;
+    s_rebooting = true;
 
     ble_gap_adv_stop();
     if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {

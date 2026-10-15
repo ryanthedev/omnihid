@@ -44,6 +44,15 @@ static int mock_nvs_open_last_mode = 0;
 /* Track entry_find for copy_nvs_namespace */
 static int mock_entry_find_return = 0x105; /* ESP_ERR_NVS_NOT_FOUND by default */
 
+/* Source entries the copy iterates: mock_entries blobs, keys "k0".."kN". Setting
+ * mock_entries makes entry_find succeed. A read or write fails when its 0-based
+ * entry index matches the *_fail_at value (-1: never). */
+static int mock_entries = 0;
+static int mock_entry_pos = 0;
+static int mock_get_blob_fail_at = -1;
+static int mock_set_blob_fail_at = -1;
+static int mock_set_blob_calls = 0;
+
 /* Handle counter */
 static uint32_t mock_handle_counter = 1;
 
@@ -52,6 +61,8 @@ typedef int esp_err_t;
 #define ESP_OK                 0
 #define ESP_FAIL               (-1)
 #define ESP_ERR_NVS_NOT_FOUND  0x1102
+#define ESP_ERR_NO_MEM         0x101
+#define ESP_ERR_NOT_SUPPORTED  0x106
 
 /* esp_log.h mock */
 #define ESP_LOGE(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
@@ -143,16 +154,39 @@ esp_err_t nvs_get_i64(nvs_handle_t h, const char *key, int64_t *out) { (void)h; 
 esp_err_t nvs_set_i64(nvs_handle_t h, const char *key, int64_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
 esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) { (void)h; (void)key; (void)out; (void)len; return ESP_FAIL; }
 esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *val) { (void)h; (void)key; (void)val; return ESP_OK; }
-esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len) { (void)h; (void)key; (void)out; (void)len; return ESP_FAIL; }
-esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *val, size_t len) { (void)h; (void)key; (void)val; (void)len; return ESP_OK; }
+esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
+{
+    (void)h; (void)key; (void)out;
+    if (mock_entry_pos == mock_get_blob_fail_at) return ESP_FAIL;
+    *len = 16;
+    return ESP_OK;
+}
+esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *val, size_t len)
+{
+    (void)h; (void)key; (void)val; (void)len;
+    mock_set_blob_calls++;
+    return (mock_entry_pos == mock_set_blob_fail_at) ? ESP_FAIL : ESP_OK;
+}
 
 esp_err_t nvs_entry_find(const char *partition, const char *ns, nvs_type_t type,
                           nvs_iterator_t *it) {
     (void)partition; (void)ns; (void)type; (void)it;
+    mock_entry_pos = 0;
+    if (mock_entries > 0) return ESP_OK;
     return mock_entry_find_return;
 }
-esp_err_t nvs_entry_info(nvs_iterator_t it, nvs_entry_info_t *info) { (void)it; (void)info; return ESP_OK; }
-esp_err_t nvs_entry_next(nvs_iterator_t *it) { (void)it; return ESP_FAIL; }
+esp_err_t nvs_entry_info(nvs_iterator_t it, nvs_entry_info_t *info)
+{
+    (void)it;
+    snprintf(info->key, sizeof(info->key), "k%d", mock_entry_pos);
+    info->type = NVS_TYPE_BLOB;
+    return ESP_OK;
+}
+esp_err_t nvs_entry_next(nvs_iterator_t *it)
+{
+    (void)it;
+    return (++mock_entry_pos < mock_entries) ? ESP_OK : ESP_FAIL;
+}
 void nvs_release_iterator(nvs_iterator_t it) { (void)it; }
 
 /* ---- Mock esp_mac.h ---- */
@@ -212,6 +246,11 @@ void setUp(void)
     mock_nvs_get_u8_return = ESP_OK;
     mock_stored_slot       = 0;
     mock_entry_find_return = ESP_ERR_NVS_NOT_FOUND;
+    mock_entries           = 0;
+    mock_entry_pos         = 0;
+    mock_get_blob_fail_at  = -1;
+    mock_set_blob_fail_at  = -1;
+    mock_set_blob_calls    = 0;
     mock_handle_counter    = 1;
     mock_read_mac_return   = ESP_OK;
     mock_read_mac_calls    = 0;
@@ -431,6 +470,42 @@ void test_slot_ns_name_format(void)
  * Test runner
  * ================================================================== */
 
+/* ==================================================================
+ * COPY -- a key that fails to copy must be reported, not counted
+ * ================================================================== */
+
+void test_copy_of_every_entry_succeeds(void)
+{
+    mock_entries = 8;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(8, mock_set_blob_calls);
+}
+
+/* The field failure: a save that kept 1 of 8 keys still logged "copied 8"
+ * and returned ESP_OK, so nothing upstream could react. */
+void test_copy_with_a_failed_write_returns_an_error(void)
+{
+    mock_entries = 8;
+    mock_set_blob_fail_at = 3;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(8, mock_set_blob_calls);   /* the rest still copied */
+}
+
+void test_copy_with_a_failed_read_returns_an_error(void)
+{
+    mock_entries = 8;
+    mock_get_blob_fail_at = 5;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(0));
+    TEST_ASSERT_EQUAL_INT(7, mock_set_blob_calls);   /* the unreadable one is skipped */
+}
+
+void test_copy_with_a_failed_commit_returns_an_error(void)
+{
+    mock_entries = 2;
+    mock_nvs_commit_return = ESP_FAIL;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -455,6 +530,10 @@ int main(void)
     RUN_TEST(test_save_bonds_delegates_to_copy);
     RUN_TEST(test_restore_bonds_open_fails);
     RUN_TEST(test_save_bonds_open_fails);
+    RUN_TEST(test_copy_of_every_entry_succeeds);
+    RUN_TEST(test_copy_with_a_failed_write_returns_an_error);
+    RUN_TEST(test_copy_with_a_failed_read_returns_an_error);
+    RUN_TEST(test_copy_with_a_failed_commit_returns_an_error);
     RUN_TEST(test_restore_bonds_empty_source_clears_dst);
 
     /* set_slot_mac */

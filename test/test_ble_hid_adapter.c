@@ -22,9 +22,19 @@
 
 /* Inline stubs for nvs_bond_manager functions used by ble_hid_adapter.c */
 static int     save_bonds_calls  = 0;
+static int     save_bonds_fails  = 0;   /* this many calls fail before one succeeds */
+static int     adv_stops_at_save = -1;  /* mock_adv_stop_calls when save first ran */
+static int     mock_adv_stop_calls;     /* defined in mocks/host/ble_gap.h, included later */
 static int     clear_bonds_calls = 0;
 static uint8_t clear_bonds_slot  = 0xFF;
-static inline esp_err_t nvs_bond_manager_save_bonds(uint8_t slot) { (void)slot; save_bonds_calls++; return ESP_OK; }
+static inline esp_err_t nvs_bond_manager_save_bonds(uint8_t slot)
+{
+    (void)slot;
+    if (adv_stops_at_save < 0) adv_stops_at_save = mock_adv_stop_calls;
+    save_bonds_calls++;
+    if (save_bonds_fails > 0) { save_bonds_fails--; return ESP_FAIL; }
+    return ESP_OK;
+}
 static inline esp_err_t nvs_bond_manager_clear_bonds(uint8_t slot) { clear_bonds_calls++; clear_bonds_slot = slot; return ESP_OK; }
 static inline esp_err_t nvs_bond_manager_set_active_slot(uint8_t slot) { (void)slot; return ESP_OK; }
 
@@ -167,9 +177,11 @@ void setUp(void)
     mock_lock_max_depth = 0;
 
     /* Forget-this-target */
-    s_forgetting         = false;
+    s_rebooting         = false;
     s_active_slot        = 0;
     save_bonds_calls     = 0;
+    save_bonds_fails     = 0;
+    adv_stops_at_save    = -1;
     clear_bonds_calls    = 0;
     clear_bonds_slot     = 0xFF;
     mock_adv_start_calls = 0;
@@ -687,13 +699,57 @@ void test_ordinary_disconnect_still_readvertises(void)
 void test_encryption_during_forget_does_not_save_old_keys(void)
 {
     set_connected();
-    s_forgetting = true;
+    s_rebooting = true;
     gap_event(BLE_GAP_EVENT_ENC_CHANGE);   /* status 0: success */
     TEST_ASSERT_EQUAL_INT(0, save_bonds_calls);
 
-    s_forgetting = false;
+    s_rebooting = false;
     gap_event(BLE_GAP_EVENT_ENC_CHANGE);
     TEST_ASSERT_EQUAL_INT(1, save_bonds_calls);
+}
+
+/* ==================================================================
+ * TARGET SWITCH -- the radio goes quiet before the bond save
+ * ================================================================== */
+
+void test_switch_stops_advertising_before_saving(void)
+{
+    /* The bug: the switch's disconnect re-advertised, the computer reconnected
+     * inside the save, and slot 0's backup kept 1 of its 8 keys. */
+    set_connected();
+    ble_on_target_switch(0, 1, NULL);
+    TEST_ASSERT_EQUAL_INT(1, save_bonds_calls);
+    TEST_ASSERT_EQUAL_INT(1, adv_stops_at_save);
+}
+
+void test_disconnect_caused_by_switch_does_not_readvertise(void)
+{
+    set_connected();
+    ble_on_target_switch(0, 1, NULL);
+    gap_event(BLE_GAP_EVENT_DISCONNECT);
+    TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
+}
+
+void test_encryption_during_switch_does_not_save_again(void)
+{
+    set_connected();
+    ble_on_target_switch(0, 1, NULL);
+    gap_event(BLE_GAP_EVENT_ENC_CHANGE);   /* status 0: success */
+    TEST_ASSERT_EQUAL_INT(1, save_bonds_calls);   /* only the switch's own */
+}
+
+void test_switch_retries_a_failed_save_once(void)
+{
+    save_bonds_fails = 1;
+    ble_on_target_switch(0, 1, NULL);
+    TEST_ASSERT_EQUAL_INT(2, save_bonds_calls);
+}
+
+void test_switch_does_not_loop_on_a_save_that_keeps_failing(void)
+{
+    save_bonds_fails = 10;
+    ble_on_target_switch(0, 1, NULL);
+    TEST_ASSERT_EQUAL_INT(2, save_bonds_calls);
 }
 
 /* ==================================================================
@@ -807,6 +863,14 @@ int main(void)
     RUN_TEST(test_disconnect_caused_by_forget_does_not_readvertise);
     RUN_TEST(test_ordinary_disconnect_still_readvertises);
     RUN_TEST(test_encryption_during_forget_does_not_save_old_keys);
+
+    /* Target switch */
+    RUN_TEST(test_switch_stops_advertising_before_saving);
+    RUN_TEST(test_disconnect_caused_by_switch_does_not_readvertise);
+    RUN_TEST(test_encryption_during_switch_does_not_save_again);
+    RUN_TEST(test_switch_retries_a_failed_save_once);
+    RUN_TEST(test_switch_does_not_loop_on_a_save_that_keeps_failing);
+
     RUN_TEST(test_advertising_registers_the_connection_callback);
     RUN_TEST(test_repeat_pairing_deletes_old_bond_and_retries);
     RUN_TEST(test_repeat_pairing_ignores_when_old_bond_survives);

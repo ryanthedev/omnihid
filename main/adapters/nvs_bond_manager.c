@@ -33,8 +33,99 @@ static const char *slot_ns_name(uint8_t slot)
     return buf;
 }
 
+/* Copy one entry, whatever its type. Returns the first failure of the read or
+ * the write, so the caller can tell a copied key from one that was dropped. */
+static esp_err_t copy_entry(nvs_handle_t src_h, nvs_handle_t dst_h,
+                            const nvs_entry_info_t *info)
+{
+    esp_err_t err;
+
+    switch (info->type) {
+    case NVS_TYPE_U8: {
+        uint8_t v;
+        err = nvs_get_u8(src_h, info->key, &v);
+        if (err == ESP_OK) err = nvs_set_u8(dst_h, info->key, v);
+        return err;
+    }
+    case NVS_TYPE_I8: {
+        int8_t v;
+        err = nvs_get_i8(src_h, info->key, &v);
+        if (err == ESP_OK) err = nvs_set_i8(dst_h, info->key, v);
+        return err;
+    }
+    case NVS_TYPE_U16: {
+        uint16_t v;
+        err = nvs_get_u16(src_h, info->key, &v);
+        if (err == ESP_OK) err = nvs_set_u16(dst_h, info->key, v);
+        return err;
+    }
+    case NVS_TYPE_I16: {
+        int16_t v;
+        err = nvs_get_i16(src_h, info->key, &v);
+        if (err == ESP_OK) err = nvs_set_i16(dst_h, info->key, v);
+        return err;
+    }
+    case NVS_TYPE_U32: {
+        uint32_t v;
+        err = nvs_get_u32(src_h, info->key, &v);
+        if (err == ESP_OK) err = nvs_set_u32(dst_h, info->key, v);
+        return err;
+    }
+    case NVS_TYPE_I32: {
+        int32_t v;
+        err = nvs_get_i32(src_h, info->key, &v);
+        if (err == ESP_OK) err = nvs_set_i32(dst_h, info->key, v);
+        return err;
+    }
+    case NVS_TYPE_U64: {
+        uint64_t v;
+        err = nvs_get_u64(src_h, info->key, &v);
+        if (err == ESP_OK) err = nvs_set_u64(dst_h, info->key, v);
+        return err;
+    }
+    case NVS_TYPE_I64: {
+        int64_t v;
+        err = nvs_get_i64(src_h, info->key, &v);
+        if (err == ESP_OK) err = nvs_set_i64(dst_h, info->key, v);
+        return err;
+    }
+    case NVS_TYPE_STR: {
+        size_t len = 0;
+        err = nvs_get_str(src_h, info->key, NULL, &len);
+        if (err != ESP_OK) return err;
+        char *buf = malloc(len);
+        if (!buf) return ESP_ERR_NO_MEM;
+        err = nvs_get_str(src_h, info->key, buf, &len);
+        if (err == ESP_OK) err = nvs_set_str(dst_h, info->key, buf);
+        free(buf);
+        return err;
+    }
+    case NVS_TYPE_BLOB: {
+        size_t len = 0;
+        err = nvs_get_blob(src_h, info->key, NULL, &len);
+        if (err != ESP_OK) return err;
+        if (len == 0) return ESP_OK;   /* nothing to carry, as before */
+        uint8_t *buf = malloc(len);
+        if (!buf) return ESP_ERR_NO_MEM;
+        err = nvs_get_blob(src_h, info->key, buf, &len);
+        if (err == ESP_OK) err = nvs_set_blob(dst_h, info->key, buf, len);
+        free(buf);
+        return err;
+    }
+    default:
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+}
+
 /* Copy all entries from one NVS namespace to another.
- * Destination is erased first. If source doesn't exist, destination is left empty. */
+ * Destination is erased first. If source doesn't exist, destination is left empty.
+ *
+ * Every entry's read and write is checked. These namespaces hold pairing keys,
+ * and a key that silently fails to copy is a pairing the board loses while the
+ * computer keeps it -- the link then dies with "key missing" on the next
+ * connect. This used to count entries visited rather than entries written, so
+ * a save that dropped 7 of 8 keys still logged "copied 8". Any failure is
+ * logged by key and returned. */
 static esp_err_t copy_nvs_namespace(const char *src_ns, const char *dst_ns)
 {
     nvs_handle_t dst_h;
@@ -65,95 +156,37 @@ static esp_err_t copy_nvs_namespace(const char *src_ns, const char *dst_ns)
     nvs_iterator_t it = NULL;
     err = nvs_entry_find(NVS_PARTITION, src_ns, NVS_TYPE_ANY, &it);
 
-    int count = 0;
+    int copied = 0;
+    int failed = 0;
+    esp_err_t first_err = ESP_OK;
     while (err == ESP_OK) {
         nvs_entry_info_t info;
         nvs_entry_info(it, &info);
 
-        switch (info.type) {
-        case NVS_TYPE_U8: {
-            uint8_t v;
-            if (nvs_get_u8(src_h, info.key, &v) == ESP_OK)
-                nvs_set_u8(dst_h, info.key, v);
-            break;
+        esp_err_t e = copy_entry(src_h, dst_h, &info);
+        if (e == ESP_OK) {
+            copied++;
+        } else {
+            failed++;
+            if (first_err == ESP_OK) first_err = e;
+            ESP_LOGE(TAG, "copy '%s' -> '%s': key '%s' (type 0x%02x) failed: %s",
+                     src_ns, dst_ns, info.key, info.type, esp_err_to_name(e));
         }
-        case NVS_TYPE_I8: {
-            int8_t v;
-            if (nvs_get_i8(src_h, info.key, &v) == ESP_OK)
-                nvs_set_i8(dst_h, info.key, v);
-            break;
-        }
-        case NVS_TYPE_U16: {
-            uint16_t v;
-            if (nvs_get_u16(src_h, info.key, &v) == ESP_OK)
-                nvs_set_u16(dst_h, info.key, v);
-            break;
-        }
-        case NVS_TYPE_I16: {
-            int16_t v;
-            if (nvs_get_i16(src_h, info.key, &v) == ESP_OK)
-                nvs_set_i16(dst_h, info.key, v);
-            break;
-        }
-        case NVS_TYPE_U32: {
-            uint32_t v;
-            if (nvs_get_u32(src_h, info.key, &v) == ESP_OK)
-                nvs_set_u32(dst_h, info.key, v);
-            break;
-        }
-        case NVS_TYPE_I32: {
-            int32_t v;
-            if (nvs_get_i32(src_h, info.key, &v) == ESP_OK)
-                nvs_set_i32(dst_h, info.key, v);
-            break;
-        }
-        case NVS_TYPE_U64: {
-            uint64_t v;
-            if (nvs_get_u64(src_h, info.key, &v) == ESP_OK)
-                nvs_set_u64(dst_h, info.key, v);
-            break;
-        }
-        case NVS_TYPE_I64: {
-            int64_t v;
-            if (nvs_get_i64(src_h, info.key, &v) == ESP_OK)
-                nvs_set_i64(dst_h, info.key, v);
-            break;
-        }
-        case NVS_TYPE_STR: {
-            size_t len = 0;
-            if (nvs_get_str(src_h, info.key, NULL, &len) == ESP_OK) {
-                char *buf = malloc(len);
-                if (buf && nvs_get_str(src_h, info.key, buf, &len) == ESP_OK)
-                    nvs_set_str(dst_h, info.key, buf);
-                free(buf);
-            }
-            break;
-        }
-        case NVS_TYPE_BLOB: {
-            size_t len = 0;
-            if (nvs_get_blob(src_h, info.key, NULL, &len) == ESP_OK && len > 0) {
-                uint8_t *buf = malloc(len);
-                if (buf && nvs_get_blob(src_h, info.key, buf, &len) == ESP_OK)
-                    nvs_set_blob(dst_h, info.key, buf, len);
-                free(buf);
-            }
-            break;
-        }
-        default:
-            ESP_LOGW(TAG, "unknown NVS type %d for key '%s'", info.type, info.key);
-            break;
-        }
-
-        count++;
         err = nvs_entry_next(&it);
     }
     nvs_release_iterator(it);
 
-    nvs_commit(dst_h);
+    esp_err_t cerr = nvs_commit(dst_h);
+    if (cerr != ESP_OK && first_err == ESP_OK) first_err = cerr;
     nvs_close(src_h);
     nvs_close(dst_h);
 
-    ESP_LOGI(TAG, "copied %d entries: '%s' -> '%s'", count, src_ns, dst_ns);
+    if (first_err != ESP_OK) {
+        ESP_LOGE(TAG, "copied %d of %d entries: '%s' -> '%s' (%s)",
+                 copied, copied + failed, src_ns, dst_ns, esp_err_to_name(first_err));
+        return first_err;
+    }
+    ESP_LOGI(TAG, "copied %d entries: '%s' -> '%s'", copied, src_ns, dst_ns);
     return ESP_OK;
 }
 
