@@ -42,12 +42,18 @@ esp_err_t nvs_bond_manager_set_active_slot(uint8_t slot);
  * If the backup namespace doesn't exist (first boot for this slot),
  * nimble_bond is cleared so NimBLE starts with a clean slate.
  * Must be called BEFORE nimble_port_init / esp_nimble_init.
+ *
+ * A failed restore is retried once. If it fails again the slot's backup is
+ * protected for the rest of this boot: save_bonds refuses it, so an incomplete
+ * live store can never overwrite the good copy. clear_bonds lifts that.
  */
 esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot);
 
 /*
  * Save current bonds: copies "nimble_bond" -> "ble_bond_<slot>".
  * Safe to call even if nimble_bond is empty (new/unpaired slot).
+ * Returns ESP_ERR_INVALID_STATE, without writing, for a slot whose restore
+ * failed this boot (see restore_bonds).
  */
 esp_err_t nvs_bond_manager_save_bonds(uint8_t slot);
 

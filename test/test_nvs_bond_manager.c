@@ -56,6 +56,7 @@ static int mock_find_calls = 0;
 static int mock_iterating = 0;
 static int mock_wrote_while_iterating = 0;
 static int mock_get_blob_fail_at = -1;
+static int mock_get_blob_fail_times = 1000;   /* how many times that read fails */
 static int mock_set_blob_fail_at = -1;
 static int mock_set_blob_calls = 0;
 
@@ -164,7 +165,10 @@ esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *val) { (void)
 esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
 {
     (void)h; (void)out;
-    if (atoi(key + 1) == mock_get_blob_fail_at) return ESP_FAIL;
+    if (atoi(key + 1) == mock_get_blob_fail_at && mock_get_blob_fail_times > 0) {
+        mock_get_blob_fail_times--;
+        return ESP_FAIL;
+    }
     *len = 16;
     return ESP_OK;
 }
@@ -266,6 +270,8 @@ void setUp(void)
     mock_iterating         = 0;
     mock_wrote_while_iterating = 0;
     mock_get_blob_fail_at  = -1;
+    mock_get_blob_fail_times = 1000;
+    s_protected_slot       = -1;
     mock_set_blob_fail_at  = -1;
     mock_set_blob_calls    = 0;
     mock_handle_counter    = 1;
@@ -512,7 +518,7 @@ void test_copy_with_a_failed_read_returns_an_error(void)
 {
     mock_entries = 8;
     mock_get_blob_fail_at = 5;
-    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(0));
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
     TEST_ASSERT_EQUAL_INT(7, mock_set_blob_calls);   /* the unreadable one is skipped */
 }
 
@@ -549,6 +555,54 @@ void test_copy_with_a_failed_commit_returns_an_error(void)
     TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
 }
 
+/* ==================================================================
+ * BOOT-RESTORE GUARD -- a failed restore must not lead to a save over
+ * the good backup
+ * ================================================================== */
+
+void test_restore_that_fails_once_is_retried(void)
+{
+    mock_entries = 8;
+    mock_get_blob_fail_at = 2;
+    mock_get_blob_fail_times = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(0));
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));   /* not protected */
+}
+
+/* The field failure's second half: a short restore, then the next connect's
+ * save replaced the 8-key backup with the 1 key that made it across. */
+void test_failed_restore_blocks_saving_over_that_backup(void)
+{
+    mock_entries = 8;
+    mock_get_blob_fail_at = 2;   /* fails every time */
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(0));
+
+    int erases = mock_nvs_erase_all_calls;
+    int writes = mock_set_blob_calls;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(erases, mock_nvs_erase_all_calls);   /* backup untouched */
+    TEST_ASSERT_EQUAL_INT(writes, mock_set_blob_calls);
+}
+
+void test_failed_restore_does_not_block_other_slots(void)
+{
+    mock_entries = 8;
+    mock_get_blob_fail_at = 2;
+    nvs_bond_manager_restore_bonds(0);
+    mock_get_blob_fail_at = -1;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(1));
+}
+
+void test_forget_lifts_the_protection(void)
+{
+    mock_entries = 8;
+    mock_get_blob_fail_at = 2;
+    nvs_bond_manager_restore_bonds(0);
+    nvs_bond_manager_clear_bonds(0);
+    mock_get_blob_fail_at = -1;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -580,6 +634,10 @@ int main(void)
     RUN_TEST(test_copy_lists_the_source_before_writing);
     RUN_TEST(test_copy_whose_destination_comes_up_short_returns_an_error);
     RUN_TEST(test_copy_from_an_empty_source_clears_the_destination);
+    RUN_TEST(test_restore_that_fails_once_is_retried);
+    RUN_TEST(test_failed_restore_blocks_saving_over_that_backup);
+    RUN_TEST(test_failed_restore_does_not_block_other_slots);
+    RUN_TEST(test_forget_lifts_the_protection);
     RUN_TEST(test_restore_bonds_empty_source_clears_dst);
 
     /* set_slot_mac */

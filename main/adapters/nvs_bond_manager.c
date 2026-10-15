@@ -26,6 +26,12 @@
 #define NIMBLE_BOND_NS   "nimble_bond"
 #define NVS_PARTITION    "nvs"
 
+/* A slot whose restore failed this boot. Its live store is then incomplete, and
+ * the next save -- on any connect -- would replace the good backup with it.
+ * The keys are lost at that save, not at the failed restore, so the save is
+ * refused instead. -1: none. Cleared by a deliberate clear_bonds. */
+static int s_protected_slot = -1;
+
 static const char *slot_ns_name(uint8_t slot)
 {
     static char buf[16];
@@ -368,6 +374,9 @@ esp_err_t nvs_bond_manager_clear_bonds(uint8_t slot)
     ESP_LOGW(TAG, "clearing bonds for slot %u — this target must be re-paired", slot);
 
     esp_err_t err = erase_namespace(slot_ns_name(slot));
+    if (slot == s_protected_slot) {
+        s_protected_slot = -1;   /* the backup it guarded is gone on purpose */
+    }
 
     /* nimble_bond holds the live keys of whichever slot is currently booted.
      * Erasing it while a different slot is active would throw away THAT
@@ -384,11 +393,27 @@ esp_err_t nvs_bond_manager_clear_bonds(uint8_t slot)
 esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot)
 {
     ESP_LOGI(TAG, "restoring bonds for slot %u", slot);
-    return copy_nvs_namespace(slot_ns_name(slot), NIMBLE_BOND_NS);
+    esp_err_t err = copy_nvs_namespace(slot_ns_name(slot), NIMBLE_BOND_NS);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "restore of slot %u failed — retrying once", slot);
+        err = copy_nvs_namespace(slot_ns_name(slot), NIMBLE_BOND_NS);
+    }
+    if (err != ESP_OK) {
+        s_protected_slot = slot;
+        ESP_LOGE(TAG, "restore of slot %u failed twice — its backup is kept as is "
+                 "and will not be saved over until reboot. If this repeats, "
+                 "forget the target (settings mode, Backspace twice).", slot);
+    }
+    return err;
 }
 
 esp_err_t nvs_bond_manager_save_bonds(uint8_t slot)
 {
+    if (slot == s_protected_slot) {
+        ESP_LOGE(TAG, "not saving bonds for slot %u: this boot's restore failed, "
+                 "and saving would replace its backup with an incomplete copy", slot);
+        return ESP_ERR_INVALID_STATE;
+    }
     ESP_LOGI(TAG, "saving bonds for slot %u", slot);
     return copy_nvs_namespace(NIMBLE_BOND_NS, slot_ns_name(slot));
 }
