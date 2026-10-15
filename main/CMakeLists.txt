@@ -6,6 +6,7 @@ idf_component_register(
           "core/settings_mode.c"
           "core/scroll_filter.c"
           "core/diag.c"
+          "core/usb_recovery.c"
           "adapters/ble_hid_adapter.c"
           "adapters/nvs_bond_manager.c"
           "adapters/usb_hid_adapter.c"

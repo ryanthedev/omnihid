@@ -18,6 +18,13 @@
  *      Separating connect handling from the HID background task avoids calling
  *      blocking USB control transfers from within the driver's event callback.
  *
+ *   4. usb_watchdog (core 0, priority 1):
+ *      Boot-time only. If a hub is on the bus but no HID device has come up
+ *      after a few seconds, power-cycles the root port (core/usb_recovery.h
+ *      has the policy and the field failure behind it). Also keeps the USB
+ *      hub driver's debug logging on until a HID device arrives, so a boot
+ *      that goes wrong records why. Deletes itself when done.
+ *
  * Report path:
  *   USB keyboard → HID background task callback → hid_bridge_on_keyboard()
  *   (bridge is called directly; no additional queue on the report hot path)
@@ -45,8 +52,24 @@
 #include "core/mouse_settings.h"
 #include "core/scroll_filter.h"
 #include "core/diag.h"
+#include "core/usb_recovery.h"
 
 #define TAG "usb_hid_adapter"
+
+/* Set once any HID interface connects. Read by the watchdog task. */
+static volatile bool s_hid_seen = false;
+
+/* The USB Host's hub and enumeration code logs why a device did or did not
+ * come up only at debug level. Those tags are raised for the boot window and
+ * dropped back once a HID device is up, so a normal day's log stays quiet. */
+static const char *const s_usb_debug_tags[] = { "HUB", "EXT_HUB", "EXT_PORT", "ENUM" };
+
+static void usb_debug_logging(bool on)
+{
+    for (size_t i = 0; i < sizeof(s_usb_debug_tags) / sizeof(s_usb_debug_tags[0]); i++) {
+        esp_log_level_set(s_usb_debug_tags[i], on ? ESP_LOG_DEBUG : ESP_LOG_INFO);
+    }
+}
 
 /* Protocol name strings for logging (indexed by hid_protocol_t) */
 static const char *s_proto_names[] = { "NONE", "KEYBOARD", "MOUSE" };
@@ -520,6 +543,7 @@ static void usb_event_task(void *arg)
 
         ESP_LOGI(TAG, "USB HID device connected (protocol=%s, addr=%u, iface=%u)",
                  s_proto_names[params.proto], params.addr, params.iface_num);
+        s_hid_seen = true;
 
         /* Open the interface and register the input/disconnect callback */
         const hid_host_device_config_t dev_config = {
@@ -626,6 +650,73 @@ static void usb_lib_task(void *arg)
 }
 
 /* -------------------------------------------------------------------------
+ * usb_watchdog_task -- recover a boot where the keyboard never comes up.
+ *
+ * A target switch reboots without cutting VBUS, and now and then the hub
+ * re-enumerates while the keyboard behind it stays dark. Turning the root
+ * port off and on is the software version of a replug. It cannot cut the
+ * keyboard's power -- VBUS is wired to 5V -- so if a hub ever needs a true
+ * power cycle, this gives up after a few tries and says to replug.
+ * ------------------------------------------------------------------------- */
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void cycle_root_port(void)
+{
+    esp_err_t off = usb_host_lib_set_root_port_power(false);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_err_t on = usb_host_lib_set_root_port_power(true);
+    if (off != ESP_OK || on != ESP_OK) {
+        ESP_LOGE(TAG, "USB port power cycle: off=%s on=%s",
+                 esp_err_to_name(off), esp_err_to_name(on));
+    }
+}
+
+static void usb_watchdog_task(void *arg)
+{
+    (void)arg;
+    usb_recovery_t rec;
+    usb_recovery_init(&rec, now_ms());
+
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+
+        uint8_t addrs[8];
+        int n = 0;
+        if (usb_host_device_addr_list_fill(sizeof(addrs), addrs, &n) != ESP_OK) {
+            n = 0;
+        }
+
+        switch (usb_recovery_poll(&rec, now_ms(), s_hid_seen, n)) {
+        case USB_RECOVERY_WAIT:
+            continue;
+        case USB_RECOVERY_CYCLE:
+            ESP_LOGW(TAG, "%d USB device(s) on the bus but no keyboard after %u ms "
+                     "-- power-cycling the USB port (attempt %u of %u)",
+                     n, USB_RECOVERY_WAIT_MS, rec.attempts, USB_RECOVERY_MAX_ATTEMPTS);
+            cycle_root_port();
+            continue;
+        case USB_RECOVERY_GIVE_UP:
+            ESP_LOGE(TAG, "keyboard still missing after %u USB port power cycles "
+                     "-- unplug and replug the keyboard", USB_RECOVERY_MAX_ATTEMPTS);
+            break;
+        case USB_RECOVERY_DONE:
+            if (rec.attempts > 0) {
+                ESP_LOGW(TAG, "keyboard recovered after %u USB port power cycle(s)",
+                         rec.attempts);
+            }
+            break;
+        }
+        break;
+    }
+
+    usb_debug_logging(false);
+    vTaskDelete(NULL);
+}
+
+/* -------------------------------------------------------------------------
  * usb_hid_adapter_init -- public entry point.
  *
  * Creates the event queue and three background tasks, then returns.
@@ -634,6 +725,8 @@ static void usb_lib_task(void *arg)
  * ------------------------------------------------------------------------- */
 void usb_hid_adapter_init(void)
 {
+    usb_debug_logging(true);
+
     /* Create the event queue before starting tasks that post to it */
     s_event_queue = xQueueCreate(10, sizeof(usb_event_t));
     configASSERT(s_event_queue != NULL);
@@ -689,6 +782,10 @@ void usb_hid_adapter_init(void)
         NULL,
         0
     );
+    configASSERT(created == pdTRUE);
+
+    created = xTaskCreatePinnedToCore(usb_watchdog_task, "usb_watchdog",
+                                      3072, NULL, 1, NULL, 0);
     configASSERT(created == pdTRUE);
 
     ESP_LOGI(TAG, "USB HID adapter ready -- waiting for device");

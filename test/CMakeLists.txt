@@ -65,6 +65,15 @@ target_include_directories(test_scroll_filter PRIVATE ${CORE_INCLUDES})
 target_compile_options(test_scroll_filter PRIVATE -pedantic)
 target_link_libraries(test_scroll_filter PRIVATE unity)
 
+# test_usb_recovery: when to power-cycle the USB port at boot (pure C).
+add_executable(test_usb_recovery
+    test_usb_recovery.c
+    "${MAIN_DIR}/core/usb_recovery.c"
+)
+target_include_directories(test_usb_recovery PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_usb_recovery PRIVATE -pedantic)
+target_link_libraries(test_usb_recovery PRIVATE unity)
+
 # test_ble_hid_adapter: BLE adapter send paths and mbuf leak fix tests.
 # Uses mock headers (mocks/) to shadow ESP-IDF includes. The adapter .c file
 # is #included directly by the test to access static functions. No -pedantic
@@ -87,6 +96,7 @@ add_custom_target(run_tests
     COMMAND test_hid_bridge
     COMMAND test_ble_hid_adapter
     COMMAND test_nvs_bond_manager
-    DEPENDS test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager
+    COMMAND test_usb_recovery
+    DEPENDS test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery
     COMMENT "Running all omnihid tests"
 )

@@ -39,3 +39,8 @@ CONFIG_USB_HOST_HUBS_SUPPORTED=y
 
 # Logging
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# Compile debug logs in (default level stays INFO). The USB adapter raises
+# the USB Host hub/enumeration tags to DEBUG during boot only, so a boot where
+# the keyboard never comes up records why.
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
