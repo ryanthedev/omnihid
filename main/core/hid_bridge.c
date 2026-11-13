@@ -48,28 +48,8 @@ void hid_bridge_init(const hid_output_port_t *output, uint8_t initial_target)
     target_switcher_init(initial_target, bridge_on_switch, NULL);
 }
 
-/* Key remap: Right Ctrl acts as Right Alt (Option on macOS).
- *
- * Applied before every other layer, so settings mode, the target switcher
- * and the computer all see the remapped key -- there is no Right Ctrl.
- * Both are modifier bits in byte 0 of the boot report, so the remap is a
- * bit move; press and release follow automatically because each report
- * carries the full modifier state. If Right Alt is already held, the result
- * is just Right Alt. */
-static uint8_t remap_modifiers(uint8_t mods)
+void hid_bridge_on_keyboard(const hid_keyboard_report_t *report)
 {
-    if (mods & HID_MOD_RIGHT_CTRL) {
-        mods = (uint8_t)((mods & ~HID_MOD_RIGHT_CTRL) | HID_MOD_RIGHT_ALT);
-    }
-    return mods;
-}
-
-void hid_bridge_on_keyboard(const hid_keyboard_report_t *in)
-{
-    hid_keyboard_report_t remapped = *in;
-    remapped.modifiers = remap_modifiers(in->modifiers);
-    const hid_keyboard_report_t *report = &remapped;
-
     /* Settings mode goes first: while it is active it owns the keyboard, so a
      * target-switch chord typed during adjustment should not also switch. */
     if (settings_mode_check_and_consume(report)) {

@@ -480,64 +480,6 @@ void test_DW_2_8_null_on_target_switch_does_not_crash(void)
     TEST_PASS();
 }
 
-/* ---- Key remap: Right Ctrl becomes Right Alt (Option) ---- */
-
-void test_remap_right_ctrl_sent_as_right_alt(void)
-{
-    mock_output_t m;
-    hid_output_port_t port = make_port(&m);
-    hid_bridge_init(&port, 0);
-
-    hid_keyboard_report_t r = make_kb(HID_MOD_RIGHT_CTRL, 0x04);
-    hid_bridge_on_keyboard(&r);
-
-    TEST_ASSERT_EQUAL_UINT8(HID_MOD_RIGHT_ALT, m.last_kb_report.modifiers);
-    TEST_ASSERT_EQUAL_UINT8(0x04, m.last_kb_report.keys[0]);
-}
-
-void test_remap_keeps_other_modifiers(void)
-{
-    mock_output_t m;
-    hid_output_port_t port = make_port(&m);
-    hid_bridge_init(&port, 0);
-
-    hid_keyboard_report_t r = make_kb(HID_MOD_RIGHT_CTRL | HID_MOD_LEFT_SHIFT |
-                                      HID_MOD_LEFT_CTRL, 0);
-    hid_bridge_on_keyboard(&r);
-
-    TEST_ASSERT_EQUAL_UINT8(HID_MOD_RIGHT_ALT | HID_MOD_LEFT_SHIFT |
-                            HID_MOD_LEFT_CTRL, m.last_kb_report.modifiers);
-}
-
-void test_remap_right_ctrl_release_releases_alt(void)
-{
-    mock_output_t m;
-    hid_output_port_t port = make_port(&m);
-    hid_bridge_init(&port, 0);
-
-    hid_keyboard_report_t down = make_kb(HID_MOD_RIGHT_CTRL, 0);
-    hid_bridge_on_keyboard(&down);
-    hid_keyboard_report_t up = make_kb(0, 0);
-    hid_bridge_on_keyboard(&up);
-
-    TEST_ASSERT_EQUAL_UINT8(0, m.last_kb_report.modifiers);
-}
-
-void test_remap_right_ctrl_does_not_trigger_switch(void)
-{
-    mock_output_t m;
-    hid_output_port_t port = make_port(&m);
-    hid_bridge_init(&port, 0);
-
-    /* RCtrl+2 becomes RAlt+2: forwarded, not a target switch (LAlt only) */
-    hid_keyboard_report_t r = make_kb(HID_MOD_RIGHT_CTRL, HID_KEY_2);
-    hid_bridge_on_keyboard(&r);
-
-    TEST_ASSERT_EQUAL(1, m.keyboard_calls);
-    TEST_ASSERT_EQUAL_UINT8(0, m.last_kb_target);
-    TEST_ASSERT_EQUAL_UINT8(HID_MOD_RIGHT_ALT, m.last_kb_report.modifiers);
-}
-
 /* ---- Test runner ---- */
 
 int main(void)
@@ -581,12 +523,6 @@ int main(void)
     /* DW-2.8: on_target_switch callback */
     RUN_TEST(test_DW_2_8_switch_invokes_on_target_switch_callback);
     RUN_TEST(test_DW_2_8_null_on_target_switch_does_not_crash);
-
-    /* Key remap */
-    RUN_TEST(test_remap_right_ctrl_sent_as_right_alt);
-    RUN_TEST(test_remap_keeps_other_modifiers);
-    RUN_TEST(test_remap_right_ctrl_release_releases_alt);
-    RUN_TEST(test_remap_right_ctrl_does_not_trigger_switch);
 
     return UNITY_END();
 }
