@@ -1,0 +1,13 @@
+# OmniFloor repository configuration for OmniHID
+auto_push = false
+agent_timeout_ms = 900000
+
+[oracle]
+tier = "T0"
+verify = 'cd test && cmake -S . -B build && cmake --build build && for t in build/test_*; do "$t" || exit 1; done && cd .. && export PATH=/usr/bin:$PATH && export IDF_PYTHON_ENV_PATH=/Users/r/.espressif/python_env/idf5.3_py3.13_env && source /Users/r/esp/esp-idf/export.sh >/dev/null 2>&1 && idf.py build'
+
+[handoff]
+next_steps = [
+  "Stop serial_log.py, flash /dev/cu.wchusbserial5C381872461 via idf.py, and restart serial_log.py",
+  "Verify clean boot, BLE reconnect, and zero mbuf/WDT errors in logs/latest.log",
+]
