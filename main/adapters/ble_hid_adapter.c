@@ -83,8 +83,10 @@ static const uint8_t s_hid_report_map[] = {
 
 static esp_hidd_dev_t *s_hid_dev = NULL;
 
-/* Single connection handle — only one BLE peer at a time */
-static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+/* Single connection handle — only one BLE peer at a time. Written on the
+ * NimBLE host task (GAP events), read from the USB HID task and the mouse
+ * drain timer, so every read must go to memory. */
+static volatile uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
 /* Active slot index — set during create, used for on_target_switch */
 static uint8_t s_active_slot = 0;
@@ -310,6 +312,7 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
 #define MOUSE_WHEEL_PEND_MAX  (MOUSE_WHEEL_WIRE_MAX * 3)
 #define MOUSE_FLUSH_MS      8     /* drain timer period */
 #define MOUSE_ITVL_MS_DFLT  15    /* assumed interval until the link reports one */
+#define MOUSE_FAIL_LOG_MS   1000  /* at most one TX-failure warning per this long */
 
 /* 4-byte BLE mouse report -- must match the descriptor byte-for-byte. */
 typedef struct {
@@ -326,6 +329,15 @@ static uint8_t  s_pend_buttons = 0;
 static uint8_t  s_sent_buttons = 0;   /* button state the peer last saw */
 static uint32_t s_last_tx_ms   = 0;
 static uint16_t s_conn_itvl_ms = MOUSE_ITVL_MS_DFLT;
+
+/* Set when the last attempt failed (msys pool dry, or notify refused). While
+ * set, NOTHING bypasses the rate gate -- not a button change, not the first
+ * packet -- because a pending button change would otherwise retry on every
+ * input report and every drain tick, ~165 times a second, each one logging and
+ * each one holding s_mouse_lock. Cleared by the next successful send. */
+static bool     s_tx_backoff        = false;
+static uint32_t s_tx_fail_log_ms    = 0;   /* when the last warning went out; 0 = never */
+static uint32_t s_tx_fail_suppressed = 0;  /* failures not logged since then */
 static esp_timer_handle_t s_mouse_flush_timer = NULL;
 
 /* The accumulator is touched from two tasks -- the USB HID callback feeding it
@@ -344,6 +356,25 @@ static void mouse_pending_reset(void)
     s_pend_x = s_pend_y = s_pend_wheel = 0;
 }
 
+/* A send attempt failed: wait one connection interval before the next one, and
+ * say so at most once per MOUSE_FAIL_LOG_MS. The banked motion is kept. */
+static void mouse_tx_failed(uint32_t now, const char *what, int rc)
+{
+    s_last_tx_ms = (now == 0) ? 1 : now;
+    s_tx_backoff = true;
+
+    if (s_tx_fail_log_ms != 0 && (now - s_tx_fail_log_ms) < MOUSE_FAIL_LOG_MS) {
+        s_tx_fail_suppressed++;
+        return;
+    }
+    ESP_LOGW(TAG, "send_mouse: %s (rc=%d), backing off %ums; %lu more "
+                  "failures since the last warning",
+             what, rc, (unsigned)s_conn_itvl_ms,
+             (unsigned long)s_tx_fail_suppressed);
+    s_tx_fail_log_ms     = (now == 0) ? 1 : now;
+    s_tx_fail_suppressed = 0;
+}
+
 /* Transmit one combined report if the link is ready for another one.
  * force: bypass the rate gate (button change -- must not be delayed).
  * Caller must hold s_mouse_lock. */
@@ -359,6 +390,9 @@ static void mouse_flush_locked(bool force)
     }
 
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (s_tx_backoff && (now - s_last_tx_ms) < s_conn_itvl_ms) {
+        return;   /* last attempt failed -- give the pool an interval to drain */
+    }
     bool never_sent = (s_last_tx_ms == 0);
     if (!force && !buttons_changed && !never_sent &&
         (now - s_last_tx_ms) < s_conn_itvl_ms) {
@@ -392,18 +426,23 @@ static void mouse_flush_locked(bool force)
 
     struct os_mbuf *om = ble_hs_mbuf_from_flat(&wire, sizeof(wire));
     if (om == NULL) {
-        /* Pool still dry -- hold the motion and try again next tick rather
-         * than discarding it. */
-        ESP_LOGW(TAG, "send_mouse: mbuf alloc failed, deferring");
+        /* Pool still dry -- hold the motion and try again an interval later
+         * rather than discarding it. */
+        mouse_tx_failed(now, "mbuf alloc failed", 0);
         return;
     }
 
+    /* ble_gatts_notify_custom() consumes om on EVERY outcome (ble_gatt.h:
+     * "consumes the supplied mbuf regardless of the outcome"). Freeing it
+     * again on failure was a double free: it put the block back on the msys
+     * free list twice, the list became a self-loop, and the next allocation
+     * spun the NimBLE host task until the Task WDT fired on CPU 0. */
     int rc = ble_gatts_notify_custom(s_conn_handle, s_mouse_val_handle, om);
     if (rc != 0) {
-        os_mbuf_free_chain(om);
-        ESP_LOGW(TAG, "send_mouse notify failed: rc=%d, deferring", rc);
+        mouse_tx_failed(now, "notify failed", rc);
         return;
     }
+    s_tx_backoff = false;
 
     /* Committed: subtract exactly what went out, keep the remainder. */
     s_pend_x     -= wire.x;
@@ -548,6 +587,19 @@ static int conn_gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGW(TAG, "GAP REPEAT_PAIRING: old bond deleted, retrying");
         return BLE_GAP_REPEAT_PAIRING_RETRY;
 
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        /* Advertising ended without a connection (controller error, reset,
+         * a timeout). Left alone the board goes dark until a reboot. Handled
+         * here, not in the listener: NimBLE calls listeners BEFORE it resets
+         * its advertising state (ble_gap_adv_finished ->
+         * ble_gap_slave_extract_cb), so a restart from the listener would be
+         * wiped out by that reset. This callback runs after it. */
+        ESP_LOGW(TAG, "GAP ADV_COMPLETE: reason=%d", event->adv_complete.reason);
+        if (!s_rebooting && s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+            start_advertising();
+        }
+        return 0;
+
     case BLE_GAP_EVENT_PASSKEY_ACTION:
         /* NO_IO should never get here; if it does, pairing is waiting on an
          * answer this board has no way to give. */
@@ -578,7 +630,13 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
 
         rc = ble_gap_conn_find(event->connect.conn_handle, &desc);
         if (rc != 0) {
-            ESP_LOGE(TAG, "GAP CONNECT: conn_find failed rc=%d", rc);
+            /* The link is already gone. Advertising stopped when it formed,
+             * and no DISCONNECT will follow for a connection we never
+             * adopted, so nothing else would ever restart it. */
+            ESP_LOGE(TAG, "GAP CONNECT: conn_find failed rc=%d, re-advertising", rc);
+            if (!s_rebooting && s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+                start_advertising();
+            }
             break;
         }
 
@@ -590,16 +648,22 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
             break;
         }
 
-        s_conn_handle = event->connect.conn_handle;
-
         /* The peer picks the connection interval, and it is the rate the mouse
-         * output must match. desc.conn_itvl is in 1.25ms units. */
-        s_conn_itvl_ms = (uint16_t)((desc.conn_itvl * 125) / 100);
-        if (s_conn_itvl_ms == 0) {
-            s_conn_itvl_ms = MOUSE_ITVL_MS_DFLT;
-        }
+         * output must match. desc.conn_itvl is in 1.25ms units.
+         *
+         * The accumulator belongs to the USB task and the drain timer as much
+         * as to this one, so it changes only under s_mouse_lock -- and the
+         * handle with it, so no sender sees the new link with the old link's
+         * banked motion. Only the assignments: nothing that can block on
+         * NimBLE runs under the lock. */
+        uint16_t itvl_ms = (uint16_t)((desc.conn_itvl * 125) / 100);
+        xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
+        s_conn_handle  = event->connect.conn_handle;
+        s_conn_itvl_ms = (itvl_ms != 0) ? itvl_ms : MOUSE_ITVL_MS_DFLT;
         mouse_pending_reset();
         s_sent_buttons = 0;
+        s_tx_backoff   = false;
+        xSemaphoreGive(s_mouse_lock);
         ESP_LOGI(TAG, "conn interval %ums -> mouse flush rate", s_conn_itvl_ms);
 
         ESP_LOGI(TAG, "GAP CONNECT: conn=%u peer=%02x:%02x:%02x:%02x:%02x:%02x",
@@ -619,7 +683,9 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
         if (ble_gap_conn_find(event->conn_update.conn_handle, &desc) == 0) {
             uint16_t itvl_ms = (uint16_t)((desc.conn_itvl * 125) / 100);
             if (itvl_ms > 0) {
+                xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
                 s_conn_itvl_ms = itvl_ms;
+                xSemaphoreGive(s_mouse_lock);
             }
             ESP_LOGI(TAG, "GAP CONN_UPDATE: interval now %ums", s_conn_itvl_ms);
         }
@@ -660,10 +726,13 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
                  event->disconnect.conn.conn_handle,
                  event->disconnect.reason);
         if (event->disconnect.conn.conn_handle == s_conn_handle) {
-            s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
             /* Banked motion belongs to a link that no longer exists. */
+            xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
+            s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
             mouse_pending_reset();
             s_sent_buttons = 0;
+            s_tx_backoff   = false;
+            xSemaphoreGive(s_mouse_lock);
         }
         if (!s_rebooting) {
             start_advertising();
@@ -727,9 +796,10 @@ static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report
         return -1;
     }
 
+    /* Consumes om whatever it returns -- never free it here (see
+     * mouse_flush_locked). */
     int rc = ble_gatts_notify_custom(s_conn_handle, s_kb_val_handle, om);
     if (rc != 0) {
-        os_mbuf_free_chain(om);
         ESP_LOGE(TAG, "send_keyboard notify failed: rc=%d", rc);
         return -1;
     }
@@ -887,14 +957,18 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
     /* Step 9: Register GAP event listener */
     ble_gap_event_listener_register(&s_gap_listener, our_gap_event, NULL);
 
-    /* Step 10: Start NimBLE host task */
-    ESP_ERROR_CHECK(esp_nimble_enable(nimble_host_task));
-
-    /* Step 11: Start the mouse drain timer. Input reports stop arriving the
-     * moment the hand stops, so without a tick the last accumulated movement
-     * would sit unsent until the next time the mouse moves. */
+    /* Step 10: The mouse lock, BEFORE the host task exists. GAP events take
+     * it from the moment NimBLE runs, and a peer that reconnects at once can
+     * deliver CONNECT before this function would otherwise have reached it. */
     s_mouse_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(s_mouse_lock != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+
+    /* Step 11: Start NimBLE host task */
+    ESP_ERROR_CHECK(esp_nimble_enable(nimble_host_task));
+
+    /* Step 12: Start the mouse drain timer. Input reports stop arriving the
+     * moment the hand stops, so without a tick the last accumulated movement
+     * would sit unsent until the next time the mouse moves. */
 
     const esp_timer_create_args_t flush_args = {
         .callback = mouse_flush_timer_cb,

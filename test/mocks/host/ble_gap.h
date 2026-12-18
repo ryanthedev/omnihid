@@ -29,6 +29,7 @@ struct ble_gap_event {
         struct { uint16_t conn_handle; uint16_t attr_handle; uint8_t reason; uint8_t prev_notify:1; uint8_t cur_notify:1; uint8_t prev_indicate:1; uint8_t cur_indicate:1; } subscribe;
         struct { struct { uint16_t conn_handle; struct { uint8_t val[6]; } peer_id_addr; } conn; int reason; } disconnect;
         struct { int status; uint16_t conn_handle; } conn_update;
+        struct { int reason; } adv_complete;
     };
 };
 
@@ -40,6 +41,7 @@ struct ble_gap_event {
 #define BLE_GAP_EVENT_ENC_CHANGE   2
 #define BLE_GAP_EVENT_REPEAT_PAIRING 3
 #define BLE_GAP_EVENT_CONN_UPDATE  4
+#define BLE_GAP_EVENT_ADV_COMPLETE 9
 #define BLE_GAP_EVENT_NOTIFY_TX    13
 #define BLE_GAP_EVENT_PASSKEY_ACTION 11
 #define BLE_GAP_EVENT_SUBSCRIBE    14
@@ -66,8 +68,14 @@ static inline int ble_gap_adv_start(int own_addr, void *direct_addr, int dur,
     return 0;
 }
 static inline int ble_gap_adv_stop(void) { mock_adv_stop_calls++; return 0; }
+/* Settable so tests can model a link that dropped before CONNECT was handled. */
+static int      mock_conn_find_rc   __attribute__((unused)) = 0;
+static uint16_t mock_conn_itvl      __attribute__((unused)) = 0;
 static inline int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *desc) {
-    (void)handle; if (desc) { __builtin_memset(desc, 0, sizeof(*desc)); } return 0;
+    (void)handle;
+    if (mock_conn_find_rc != 0) return mock_conn_find_rc;
+    if (desc) { __builtin_memset(desc, 0, sizeof(*desc)); desc->conn_itvl = mock_conn_itvl; }
+    return 0;
 }
 static inline int ble_gap_terminate(uint16_t handle, int reason) {
     (void)handle; (void)reason; return 0;

@@ -140,6 +140,16 @@ int xSemaphoreGive(SemaphoreHandle_t sem) { (void)sem; mock_lock_depth--; return
 #include "adapters/ble_hid_adapter.c"
 #pragma GCC diagnostic pop
 
+/* Records whether the mouse lock existed when the host task was started --
+ * GAP events take it from the first moment NimBLE runs. */
+static int mock_lock_at_enable = -1;
+esp_err_t esp_nimble_enable(void (*fn)(void *))
+{
+    (void)fn;
+    mock_lock_at_enable = (s_mouse_lock != NULL);
+    return ESP_OK;
+}
+
 /* ---- Unity ---- */
 #include "unity.h"
 
@@ -171,6 +181,13 @@ void setUp(void)
     s_sent_buttons = 0;
     s_last_tx_ms   = 0;
     s_conn_itvl_ms = MOUSE_ITVL_MS_DFLT;
+    s_tx_backoff   = false;
+    s_tx_fail_log_ms     = 0;
+    s_tx_fail_suppressed = 0;
+    mock_logw_calls      = 0;
+    mock_conn_find_rc    = 0;
+    mock_conn_itvl       = 0;
+    mock_lock_at_enable  = -1;
     s_mouse_lock   = (SemaphoreHandle_t)1;
     mock_now_us    = 0;
     mock_lock_depth = 0;
@@ -262,7 +279,11 @@ void test_send_keyboard_notify_success_no_free(void)
     TEST_ASSERT_EQUAL(0, mock_mbuf_free_chain_calls);
 }
 
-void test_send_keyboard_notify_fails_frees_mbuf(void)
+/* ble_gatts_notify_custom() consumes the mbuf whatever it returns
+ * (ble_gatt.h; ble_gattc.c frees it on every path). Freeing it again put the
+ * block on the msys free list twice -- a self-loop that hung CPU 0 until the
+ * Task WDT fired. */
+void test_send_keyboard_notify_fails_does_not_free_mbuf(void)
 {
     set_connected();
     mock_mbuf_from_flat_return = &mock_mbuf_storage;
@@ -276,11 +297,10 @@ void test_send_keyboard_notify_fails_frees_mbuf(void)
     TEST_ASSERT_EQUAL(-1, rc);
     TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
     TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
-    TEST_ASSERT_EQUAL(1, mock_mbuf_free_chain_calls);
-    TEST_ASSERT_EQUAL_PTR(&mock_mbuf_storage, mock_mbuf_free_chain_last);
+    TEST_ASSERT_EQUAL(0, mock_mbuf_free_chain_calls);   /* NimBLE already did */
 }
 
-void test_send_keyboard_notify_error_code_frees_mbuf(void)
+void test_send_keyboard_notify_error_code_does_not_free_mbuf(void)
 {
     set_connected();
     mock_mbuf_from_flat_return = &mock_mbuf_storage;
@@ -292,8 +312,7 @@ void test_send_keyboard_notify_error_code_frees_mbuf(void)
     int rc = ble_send_keyboard(0, &report, NULL);
 
     TEST_ASSERT_EQUAL(-1, rc);
-    TEST_ASSERT_EQUAL(1, mock_mbuf_free_chain_calls);
-    TEST_ASSERT_EQUAL_PTR(&mock_mbuf_storage, mock_mbuf_free_chain_last);
+    TEST_ASSERT_EQUAL(0, mock_mbuf_free_chain_calls);
 }
 
 /* ==================================================================
@@ -441,7 +460,7 @@ void test_send_mouse_alloc_failure_defers_motion_instead_of_dropping(void)
     TEST_ASSERT_EQUAL_INT32(30, s_pend_y);
 }
 
-void test_send_mouse_notify_failure_frees_mbuf_and_keeps_motion(void)
+void test_send_mouse_notify_failure_does_not_free_mbuf_and_keeps_motion(void)
 {
     set_connected();
     mock_mbuf_from_flat_return = &mock_mbuf_storage;
@@ -450,9 +469,127 @@ void test_send_mouse_notify_failure_frees_mbuf_and_keeps_motion(void)
     send_move(20, 0);
 
     TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
-    TEST_ASSERT_EQUAL(1, mock_mbuf_free_chain_calls);   /* no leak */
-    TEST_ASSERT_EQUAL_PTR(&mock_mbuf_storage, mock_mbuf_free_chain_last);
+    TEST_ASSERT_EQUAL(0, mock_mbuf_free_chain_calls);   /* consumed by NimBLE */
     TEST_ASSERT_EQUAL_INT32(20, s_pend_x);              /* retried later */
+}
+
+/* ==================================================================
+ * TX FAILURE BACKOFF -- a dry pool must not be hammered at input rate
+ * ================================================================== */
+
+/* The storm: with the pool dry, every input report (~118Hz) and every drain
+ * tick (125Hz) retried at once, logging each time, holding s_mouse_lock. */
+void test_mouse_alloc_failure_backs_off_one_interval(void)
+{
+    set_connected();
+    advance_ms(100);                       /* a real clock, not boot ms 0 */
+    mock_mbuf_from_flat_return = NULL;
+
+    send_move(5, 0);
+    TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
+
+    for (int i = 0; i < 3; i++) {          /* 12ms of input and drain ticks */
+        advance_ms(4);
+        send_move(5, 0);
+        mouse_flush_timer_cb(NULL);
+    }
+    TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);   /* no retry yet */
+    TEST_ASSERT_EQUAL_INT32(20, s_pend_x);             /* nothing dropped */
+
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+    advance_ms(4);                          /* 16ms since the failure */
+    mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL(2, mock_mbuf_from_flat_calls);
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_x);
+}
+
+void test_mouse_notify_failure_backs_off_one_interval(void)
+{
+    set_connected();
+    advance_ms(100);
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+    mock_notify_custom_return  = 6;         /* BLE_HS_ENOMEM */
+
+    send_move(5, 0);
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
+    advance_ms(8);  mouse_flush_timer_cb(NULL);
+    advance_ms(4);  send_move(1, 0);
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
+
+    mock_notify_custom_return = 0;
+    advance_ms(4);  mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_x);
+}
+
+/* A pending button change bypasses the gate by design -- which, after a
+ * failure, made it retry on every single tick. The backoff must hold it too. */
+void test_mouse_failure_backoff_also_holds_a_pending_click(void)
+{
+    set_connected();
+    advance_ms(100);
+    mock_mbuf_from_flat_return = NULL;
+
+    hid_mouse_report_t click;
+    memset(&click, 0, sizeof(click));
+    click.buttons = 0x01;
+    ble_send_mouse(0, &click, NULL);
+    TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
+
+    advance_ms(2);  ble_send_mouse(0, &click, NULL);
+    advance_ms(2);  mouse_flush_timer_cb(NULL);
+    advance_ms(8);  mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
+
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+    advance_ms(4);  mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL_UINT8(0x01, s_sent_buttons);     /* the click landed */
+}
+
+/* Once a packet goes out, clicks are immediate again. */
+void test_mouse_success_clears_the_backoff(void)
+{
+    set_connected();
+    advance_ms(100);
+    mock_mbuf_from_flat_return = NULL;
+    send_move(5, 0);
+
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+    advance_ms(16);  mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
+
+    hid_mouse_report_t click;
+    memset(&click, 0, sizeof(click));
+    click.buttons = 0x01;
+    advance_ms(2);
+    ble_send_mouse(0, &click, NULL);
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+}
+
+void test_mouse_failure_warning_is_rate_limited(void)
+{
+    set_connected();
+    advance_ms(100);
+    mock_mbuf_from_flat_return = NULL;
+    mock_logw_calls = 0;
+
+    send_move(1, 0);
+    TEST_ASSERT_EQUAL(1, mock_logw_calls);              /* the first one says so */
+
+    int attempts_before = mock_mbuf_from_flat_calls;
+    for (int i = 0; i < 60; i++) {                       /* 960ms of failures */
+        advance_ms(16);
+        mouse_flush_timer_cb(NULL);
+    }
+    TEST_ASSERT_TRUE(mock_mbuf_from_flat_calls - attempts_before >= 50);  /* still retrying */
+    TEST_ASSERT_EQUAL(1, mock_logw_calls);              /* but quietly */
+
+    advance_ms(48);                                      /* 1008ms since the warning */
+    mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL(2, mock_logw_calls);
+    TEST_ASSERT_TRUE(s_tx_fail_suppressed == 0);
 }
 
 void test_send_mouse_button_change_bypasses_rate_gate(void)
@@ -524,6 +661,13 @@ void test_create_returns_valid_port(void)
     TEST_ASSERT_NOT_NULL(port.send_mouse);
     TEST_ASSERT_NOT_NULL(port.on_target_switch);
     TEST_ASSERT_NULL(port.ctx);
+}
+
+void test_create_makes_the_mouse_lock_before_starting_the_host(void)
+{
+    s_mouse_lock = NULL;
+    ble_hid_adapter_create(0);
+    TEST_ASSERT_EQUAL_INT(1, mock_lock_at_enable);
 }
 
 void test_send_keyboard_ignores_target_parameter(void)
@@ -819,6 +963,110 @@ void test_pnp_id_with_a_zero_byte_is_refused(void)
     TEST_ASSERT_TRUE(mock_dis_pnp_id == 0);
 }
 
+/* ==================================================================
+ * ADVERTISING RECOVERY -- the board must never go dark
+ * ================================================================== */
+
+static int adv_complete(int (*cb)(struct ble_gap_event *, void *))
+{
+    struct ble_gap_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = BLE_GAP_EVENT_ADV_COMPLETE;
+    ev.adv_complete.reason = 13;
+    return cb(&ev, NULL);
+}
+
+void test_adv_complete_while_idle_restarts_advertising(void)
+{
+    TEST_ASSERT_EQUAL_INT(0, adv_complete(conn_gap_event));
+    TEST_ASSERT_EQUAL_INT(1, mock_adv_start_calls);
+}
+
+/* NimBLE resets its advertising state after the listeners run, so the
+ * restart belongs to the advertising callback only -- never both. */
+void test_adv_complete_listener_does_not_also_restart(void)
+{
+    adv_complete(our_gap_event);
+    TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
+}
+
+void test_adv_complete_while_rebooting_stays_quiet(void)
+{
+    s_rebooting = true;
+    adv_complete(conn_gap_event);
+    TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
+}
+
+void test_adv_complete_while_connected_does_not_advertise(void)
+{
+    set_connected();
+    adv_complete(conn_gap_event);
+    TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
+}
+
+static void connect_event(uint16_t handle)
+{
+    struct ble_gap_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = BLE_GAP_EVENT_CONNECT;
+    ev.connect.status = 0;
+    ev.connect.conn_handle = handle;
+    our_gap_event(&ev, NULL);
+}
+
+/* A link that dropped before CONNECT was handled: advertising stopped when it
+ * formed and no DISCONNECT will come for it, so this is the only chance. */
+void test_connect_whose_link_is_gone_restarts_advertising(void)
+{
+    mock_conn_find_rc = 7;   /* BLE_HS_ENOTCONN */
+    connect_event(5);
+    TEST_ASSERT_EQUAL_INT(1, mock_adv_start_calls);
+    TEST_ASSERT_EQUAL_HEX16(BLE_HS_CONN_HANDLE_NONE, s_conn_handle);
+}
+
+void test_connect_whose_link_is_gone_during_reboot_stays_quiet(void)
+{
+    s_rebooting = true;
+    mock_conn_find_rc = 7;
+    connect_event(5);
+    TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
+}
+
+void test_connect_adopts_link_and_interval_under_the_lock(void)
+{
+    s_pend_x = 40; s_sent_buttons = 1; s_tx_backoff = true;
+    mock_conn_itvl = 24;     /* 24 * 1.25ms = 30ms */
+    connect_event(5);
+    TEST_ASSERT_EQUAL_UINT16(5, s_conn_handle);
+    TEST_ASSERT_EQUAL_UINT16(30, s_conn_itvl_ms);
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_x);
+    TEST_ASSERT_EQUAL_UINT8(0, s_sent_buttons);
+    TEST_ASSERT_FALSE(s_tx_backoff);
+    TEST_ASSERT_EQUAL_INT(1, mock_lock_max_depth);
+    TEST_ASSERT_EQUAL_INT(0, mock_lock_depth);
+}
+
+void test_conn_update_and_disconnect_take_the_lock(void)
+{
+    set_connected();
+    struct ble_gap_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = BLE_GAP_EVENT_CONN_UPDATE;
+    ev.conn_update.conn_handle = s_conn_handle;
+    mock_conn_itvl = 12;     /* 15ms */
+    our_gap_event(&ev, NULL);
+    TEST_ASSERT_EQUAL_UINT16(15, s_conn_itvl_ms);
+    TEST_ASSERT_EQUAL_INT(1, mock_lock_max_depth);
+
+    mock_lock_max_depth = 0;
+    s_pend_x = 9;
+    gap_event(BLE_GAP_EVENT_DISCONNECT);
+    TEST_ASSERT_EQUAL_HEX16(BLE_HS_CONN_HANDLE_NONE, s_conn_handle);
+    TEST_ASSERT_EQUAL_INT32(0, s_pend_x);
+    TEST_ASSERT_EQUAL_INT(1, mock_lock_max_depth);
+    TEST_ASSERT_EQUAL_INT(0, mock_lock_depth);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -828,8 +1076,8 @@ int main(void)
     RUN_TEST(test_send_keyboard_no_val_handle_returns_0);
     RUN_TEST(test_send_keyboard_mbuf_alloc_fails_returns_neg1);
     RUN_TEST(test_send_keyboard_notify_success_no_free);
-    RUN_TEST(test_send_keyboard_notify_fails_frees_mbuf);
-    RUN_TEST(test_send_keyboard_notify_error_code_frees_mbuf);
+    RUN_TEST(test_send_keyboard_notify_fails_does_not_free_mbuf);
+    RUN_TEST(test_send_keyboard_notify_error_code_does_not_free_mbuf);
 
     /* Mouse send paths */
     RUN_TEST(test_send_mouse_not_connected_returns_0);
@@ -841,7 +1089,12 @@ int main(void)
     RUN_TEST(test_send_mouse_clamps_to_wire_range_and_keeps_remainder);
     RUN_TEST(test_send_mouse_remainder_drains_on_timer_without_new_input);
     RUN_TEST(test_send_mouse_alloc_failure_defers_motion_instead_of_dropping);
-    RUN_TEST(test_send_mouse_notify_failure_frees_mbuf_and_keeps_motion);
+    RUN_TEST(test_send_mouse_notify_failure_does_not_free_mbuf_and_keeps_motion);
+    RUN_TEST(test_mouse_alloc_failure_backs_off_one_interval);
+    RUN_TEST(test_mouse_notify_failure_backs_off_one_interval);
+    RUN_TEST(test_mouse_failure_backoff_also_holds_a_pending_click);
+    RUN_TEST(test_mouse_success_clears_the_backoff);
+    RUN_TEST(test_mouse_failure_warning_is_rate_limited);
     RUN_TEST(test_send_mouse_button_change_bypasses_rate_gate);
     RUN_TEST(test_send_mouse_banked_motion_is_bounded);
     RUN_TEST(test_send_mouse_not_connected_does_not_bank_motion);
@@ -856,6 +1109,7 @@ int main(void)
 
     /* Port wiring */
     RUN_TEST(test_create_returns_valid_port);
+    RUN_TEST(test_create_makes_the_mouse_lock_before_starting_the_host);
     RUN_TEST(test_send_keyboard_ignores_target_parameter);
 
     /* Forget this target */
@@ -877,6 +1131,16 @@ int main(void)
     RUN_TEST(test_connection_callback_leaves_other_events_at_defaults);
     RUN_TEST(test_pnp_id_is_seven_bytes_with_terminator);
     RUN_TEST(test_pnp_id_with_a_zero_byte_is_refused);
+
+    /* Advertising recovery + GAP state under the mouse lock */
+    RUN_TEST(test_adv_complete_while_idle_restarts_advertising);
+    RUN_TEST(test_adv_complete_listener_does_not_also_restart);
+    RUN_TEST(test_adv_complete_while_rebooting_stays_quiet);
+    RUN_TEST(test_adv_complete_while_connected_does_not_advertise);
+    RUN_TEST(test_connect_whose_link_is_gone_restarts_advertising);
+    RUN_TEST(test_connect_whose_link_is_gone_during_reboot_stays_quiet);
+    RUN_TEST(test_connect_adopts_link_and_interval_under_the_lock);
+    RUN_TEST(test_conn_update_and_disconnect_take_the_lock);
 
     return UNITY_END();
 }

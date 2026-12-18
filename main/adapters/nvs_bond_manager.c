@@ -146,6 +146,96 @@ static int list_entries(const char *ns, nvs_entry_info_t *list, int max)
     return n;
 }
 
+/* Read one variable-length value (string or blob) into a fresh buffer. */
+static esp_err_t read_var(nvs_handle_t h, const nvs_entry_info_t *info,
+                          uint8_t **out, size_t *len)
+{
+    *out = NULL;
+    *len = 0;
+    esp_err_t err = (info->type == NVS_TYPE_STR)
+        ? nvs_get_str(h, info->key, NULL, len)
+        : nvs_get_blob(h, info->key, NULL, len);
+    if (err != ESP_OK) return err;
+    if (*len == 0) return ESP_OK;
+    *out = malloc(*len);
+    if (!*out) return ESP_ERR_NO_MEM;
+    err = (info->type == NVS_TYPE_STR)
+        ? nvs_get_str(h, info->key, (char *)*out, len)
+        : nvs_get_blob(h, info->key, *out, len);
+    if (err != ESP_OK) {
+        free(*out);
+        *out = NULL;
+    }
+    return err;
+}
+
+/* True only if the entry reads back from both handles with the same value.
+ * Any read failure answers false: the caller then does the full copy, which
+ * reports that failure properly. */
+static bool entry_equal(nvs_handle_t a_h, nvs_handle_t b_h,
+                        const nvs_entry_info_t *info)
+{
+#define SAME_SCALAR(T, getter) do {                                         \
+        T a, b;                                                             \
+        return getter(a_h, info->key, &a) == ESP_OK &&                      \
+               getter(b_h, info->key, &b) == ESP_OK && a == b;              \
+    } while (0)
+
+    switch (info->type) {
+    case NVS_TYPE_U8:  SAME_SCALAR(uint8_t,  nvs_get_u8);
+    case NVS_TYPE_I8:  SAME_SCALAR(int8_t,   nvs_get_i8);
+    case NVS_TYPE_U16: SAME_SCALAR(uint16_t, nvs_get_u16);
+    case NVS_TYPE_I16: SAME_SCALAR(int16_t,  nvs_get_i16);
+    case NVS_TYPE_U32: SAME_SCALAR(uint32_t, nvs_get_u32);
+    case NVS_TYPE_I32: SAME_SCALAR(int32_t,  nvs_get_i32);
+    case NVS_TYPE_U64: SAME_SCALAR(uint64_t, nvs_get_u64);
+    case NVS_TYPE_I64: SAME_SCALAR(int64_t,  nvs_get_i64);
+    case NVS_TYPE_STR:
+    case NVS_TYPE_BLOB: {
+        uint8_t *a = NULL, *b = NULL;
+        size_t a_len = 0, b_len = 0;
+        bool same = read_var(a_h, info, &a, &a_len) == ESP_OK &&
+                    read_var(b_h, info, &b, &b_len) == ESP_OK &&
+                    a_len == b_len &&
+                    (a_len == 0 || memcmp(a, b, a_len) == 0);
+        free(a);
+        free(b);
+        return same;
+    }
+    default:
+        return false;
+    }
+#undef SAME_SCALAR
+}
+
+/* True if dst_ns already holds exactly src_list[0..n): the same count, the
+ * same keys with the same types, and the same values. Matched by key, not by
+ * position -- NVS lists in storage order, which a past GC may have shuffled.
+ * Only reads; any doubt (a failed read, a namespace too big to list) answers
+ * false so the caller falls through to the full erase-copy-verify path. */
+static bool namespace_matches(nvs_handle_t src_h, nvs_handle_t dst_h,
+                              const char *dst_ns,
+                              const nvs_entry_info_t *src_list, int n)
+{
+    nvs_entry_info_t *dst_list = malloc(COPY_MAX_ENTRIES * sizeof(*dst_list));
+    if (!dst_list) return false;
+
+    bool same = (list_entries(dst_ns, dst_list, COPY_MAX_ENTRIES) == n);
+    for (int i = 0; same && i < n; i++) {
+        const nvs_entry_info_t *d = NULL;
+        for (int j = 0; j < n; j++) {
+            if (strncmp(dst_list[j].key, src_list[i].key, sizeof(dst_list[j].key)) == 0) {
+                d = &dst_list[j];
+                break;
+            }
+        }
+        same = (d != NULL && d->type == src_list[i].type &&
+                entry_equal(src_h, dst_h, &src_list[i]));
+    }
+    free(dst_list);
+    return same;
+}
+
 /* Copy all entries from one NVS namespace to another.
  * Destination is erased first. If source doesn't exist, destination is left empty.
  *
@@ -161,7 +251,14 @@ static int list_entries(const char *ns, nvs_entry_info_t *list, int max)
  *     this copy's own. Listing first means no write ever runs mid-iteration.
  *   - Every read, write and the commit is checked; only entries actually
  *     written are counted, and each failure is logged by key.
- *   - The destination is counted afterwards and must match. */
+ *   - The destination is counted afterwards and must match.
+ *
+ * A destination that already matches the source entry for entry is left
+ * alone. Every encrypted reconnect saves the bonds (ble_hid_adapter.c,
+ * ENC_CHANGE), and nearly always nothing changed -- yet the erase, rewrite and
+ * commit cost 70-100ms of flash on the NimBLE host task each time. Comparing
+ * is reads only. An empty source still erases: there is nothing to compare,
+ * and erasing an empty namespace writes next to nothing. */
 static esp_err_t copy_nvs_namespace(const char *src_ns, const char *dst_ns)
 {
     nvs_handle_t src_h, dst_h;
@@ -199,6 +296,15 @@ static esp_err_t copy_nvs_namespace(const char *src_ns, const char *dst_ns)
         if (!src_empty) nvs_close(src_h);
         return err;
     }
+    if (!src_empty && n > 0 && namespace_matches(src_h, dst_h, dst_ns, list, n)) {
+        nvs_close(src_h);
+        nvs_close(dst_h);
+        free(list);
+        ESP_LOGI(TAG, "'%s' already matches '%s' (%d entries) -- nothing written",
+                 dst_ns, src_ns, n);
+        return ESP_OK;
+    }
+
     esp_err_t first_err = nvs_erase_all(dst_h);
 
     if (src_empty) {

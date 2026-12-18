@@ -232,6 +232,12 @@ static bool mouse_glitch_filter(int8_t x, int8_t y, int8_t w)
  * interface callback, which is a single task -- no lock needed. */
 static mouse_accel_state_t s_accel;
 
+/* Buttons in the last mouse report forwarded. File scope, not function-local,
+ * because the disconnect has to see it: a trackball unplugged mid-drag leaves
+ * the BLE host holding that button down until something releases it. Same
+ * single-task access as s_accel. */
+static uint8_t s_prev_mouse_buttons = 0;
+
 /* -------------------------------------------------------------------------
  * hid_host_interface_callback -- fires from HID background task on each
  * interface event (input report, disconnect, transfer error).
@@ -426,12 +432,11 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             mouse.y       = accel_y;
             mouse.wheel   = emit_wheel;
 
-            static uint8_t prev_buttons = 0;
             if (mouse.buttons || mouse.x || mouse.y || mouse.wheel ||
-                prev_buttons != mouse.buttons) {
+                s_prev_mouse_buttons != mouse.buttons) {
                 hid_bridge_on_mouse(&mouse);
             }
-            prev_buttons = mouse.buttons;
+            s_prev_mouse_buttons = mouse.buttons;
         } else if (data_len > 0 && diag_enabled()) {
             ESP_LOGI(TAG, "USB iface %u: len=%u data=[%02x %02x %02x]",
                      params.iface_num, (unsigned)data_len,
@@ -459,6 +464,21 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
         if (params.proto == HID_PROTOCOL_KEYBOARD) {
             hid_keyboard_report_t zero = { 0 };
             hid_bridge_on_keyboard(&zero);
+        }
+
+        /* The mouse branch's interfaces: everything INPUT_REPORT does not
+         * parse as the boot keyboard (same test). Their sub-unit carry
+         * belongs to the device going away, and a button held at unplug would
+         * stay held on the BLE host. Guarded so unplugging a keyboard on the
+         * hub never releases a mouse button that is still down. */
+        if (!(params.sub_class == HID_SUBCLASS_BOOT_INTERFACE &&
+              params.proto == HID_PROTOCOL_KEYBOARD)) {
+            s_accel = (mouse_accel_state_t){ 0 };
+            if (s_prev_mouse_buttons != 0) {
+                hid_mouse_report_t zero = { 0 };
+                hid_bridge_on_mouse(&zero);
+                s_prev_mouse_buttons = 0;
+            }
         }
 
         err = hid_host_device_close(handle);

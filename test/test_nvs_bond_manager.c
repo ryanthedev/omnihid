@@ -44,14 +44,43 @@ static int mock_nvs_open_last_mode = 0;
 /* Track entry_find for copy_nvs_namespace */
 static int mock_entry_find_return = 0x105; /* ESP_ERR_NVS_NOT_FOUND by default */
 
-/* Source entries the copy iterates: mock_entries blobs, keys "k0".."kN". Setting
- * mock_entries makes entry_find succeed. A read or write of key "k<i>" fails
- * when i matches the *_fail_at value (-1: never). Listings after the first see
- * mock_relist_entries instead, when that is >= 0 (the read-back of the copy). */
+/* A small namespace-aware NVS fake, so a copy can be compared with what the
+ * destination already holds.
+ *
+ * Source entries: the first namespace opened READONLY that holds nothing yet is
+ * seeded with mock_entries blobs, keys "k0".."kN", each 16 bytes of value
+ * blob_byte(i) -- so setting mock_entries before a save or restore gives that
+ * copy a source. Every other namespace starts empty unless a test seeds it.
+ * Writes land in the store; erase_all empties it.
+ *
+ * A read or write of key "k<i>" fails when i matches the *_fail_at value (-1:
+ * never). When mock_relist_entries >= 0, a listing of a namespace this test
+ * has written to sees only that many entries (the copy's read-back). */
+#define FAKE_NS_MAX   8
+#define FAKE_ENT_MAX  70
+#define FAKE_VAL_MAX  32
+typedef struct {
+    char     key[16];
+    int      type;
+    uint8_t  val[FAKE_VAL_MAX];
+    size_t   len;
+} fake_entry_t;
+typedef struct {
+    char         name[16];
+    int          used;
+    int          seeded;     /* materialised: either seeded or written to */
+    int          written;
+    int          n;
+    fake_entry_t e[FAKE_ENT_MAX];
+} fake_ns_t;
+static fake_ns_t fake_ns[FAKE_NS_MAX];
+static char      fake_handle_ns[256][16];
+
 static int mock_entries = 0;
 static int mock_relist_entries = -1;
 static int mock_entry_total = 0;
 static int mock_entry_pos = 0;
+static fake_ns_t *mock_iter_ns = NULL;
 static int mock_find_calls = 0;
 static int mock_iterating = 0;
 static int mock_wrote_while_iterating = 0;
@@ -59,6 +88,61 @@ static int mock_get_blob_fail_at = -1;
 static int mock_get_blob_fail_times = 1000;   /* how many times that read fails */
 static int mock_set_blob_fail_at = -1;
 static int mock_set_blob_calls = 0;
+static int mock_get_blob_calls = 0;
+
+static uint8_t blob_byte(int i) { return (uint8_t)(0xA0 + i); }
+
+static fake_ns_t *fake_find(const char *name, int create)
+{
+    for (int i = 0; i < FAKE_NS_MAX; i++)
+        if (fake_ns[i].used && strcmp(fake_ns[i].name, name) == 0) return &fake_ns[i];
+    if (!create) return NULL;
+    for (int i = 0; i < FAKE_NS_MAX; i++) {
+        if (!fake_ns[i].used) {
+            memset(&fake_ns[i], 0, sizeof(fake_ns[i]));
+            fake_ns[i].used = 1;
+            strncpy(fake_ns[i].name, name, sizeof(fake_ns[i].name) - 1);
+            return &fake_ns[i];
+        }
+    }
+    return NULL;
+}
+
+static fake_entry_t *fake_entry(fake_ns_t *ns, const char *key)
+{
+    for (int i = 0; i < ns->n; i++)
+        if (strcmp(ns->e[i].key, key) == 0) return &ns->e[i];
+    return NULL;
+}
+
+/* Put (or overwrite) one blob in a namespace. Tests use it to pre-seed. */
+static void fake_put(fake_ns_t *ns, const char *key, int type, const void *val, size_t len)
+{
+    fake_entry_t *e = fake_entry(ns, key);
+    if (!e) e = &ns->e[ns->n++];
+    memset(e, 0, sizeof(*e));
+    strncpy(e->key, key, sizeof(e->key) - 1);
+    e->type = type;
+    e->len  = len;
+    memcpy(e->val, val, len);
+    ns->seeded = 1;
+}
+
+/* Seed a namespace with the same "k0".."k<n-1>" blobs a source gets. */
+static void fake_seed(const char *name, int n)
+{
+    fake_ns_t *ns = fake_find(name, 1);
+    for (int i = 0; i < n; i++) {
+        char key[16];
+        uint8_t v[16];
+        snprintf(key, sizeof(key), "k%d", i);
+        memset(v, blob_byte(i), sizeof(v));
+        fake_put(ns, key, 0x42 /* NVS_TYPE_BLOB */, v, sizeof(v));
+    }
+    ns->seeded = 1;
+}
+
+static fake_ns_t *fake_ns_of(uint32_t h) { return fake_find(fake_handle_ns[h & 0xFF], 1); }
 
 /* Handle counter */
 static uint32_t mock_handle_counter = 1;
@@ -118,6 +202,10 @@ esp_err_t nvs_open(const char *ns, int open_mode, nvs_handle_t *out_handle)
     mock_nvs_open_last_mode = open_mode;
     if (mock_nvs_open_return != ESP_OK) return mock_nvs_open_return;
     *out_handle = mock_handle_counter++;
+    strncpy(fake_handle_ns[*out_handle & 0xFF], ns, 15);
+    fake_ns_t *f = fake_find(ns, 1);
+    if (open_mode == 0 /* NVS_READONLY */ && !f->seeded && mock_entries > 0)
+        fake_seed(ns, mock_entries);
     return ESP_OK;
 }
 
@@ -125,7 +213,15 @@ void nvs_close(nvs_handle_t h) { (void)h; mock_nvs_close_calls++; }
 
 esp_err_t nvs_commit(nvs_handle_t h) { (void)h; mock_nvs_commit_calls++; return mock_nvs_commit_return; }
 
-esp_err_t nvs_erase_all(nvs_handle_t h) { (void)h; mock_nvs_erase_all_calls++; return ESP_OK; }
+esp_err_t nvs_erase_all(nvs_handle_t h)
+{
+    mock_nvs_erase_all_calls++;
+    fake_ns_t *ns = fake_ns_of(h);
+    ns->n = 0;
+    ns->seeded = 1;
+    ns->written = 1;
+    return ESP_OK;
+}
 
 esp_err_t nvs_get_u8(nvs_handle_t h, const char *key, uint8_t *out)
 {
@@ -164,36 +260,51 @@ esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) {
 esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *val) { (void)h; (void)key; (void)val; return ESP_OK; }
 esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
 {
-    (void)h; (void)out;
+    mock_get_blob_calls++;
     if (atoi(key + 1) == mock_get_blob_fail_at && mock_get_blob_fail_times > 0) {
         mock_get_blob_fail_times--;
         return ESP_FAIL;
     }
-    *len = 16;
+    fake_entry_t *e = fake_entry(fake_ns_of(h), key);
+    if (!e || e->type != NVS_TYPE_BLOB) return ESP_ERR_NVS_NOT_FOUND;
+    if (out) {
+        if (*len < e->len) return ESP_FAIL;
+        memcpy(out, e->val, e->len);
+    }
+    *len = e->len;
     return ESP_OK;
 }
 esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *val, size_t len)
 {
-    (void)h; (void)val; (void)len;
     mock_set_blob_calls++;
     if (mock_iterating) mock_wrote_while_iterating = 1;
-    return (atoi(key + 1) == mock_set_blob_fail_at) ? ESP_FAIL : ESP_OK;
+    if (atoi(key + 1) == mock_set_blob_fail_at) return ESP_FAIL;
+    fake_ns_t *ns = fake_ns_of(h);
+    fake_put(ns, key, NVS_TYPE_BLOB, val, len <= FAKE_VAL_MAX ? len : FAKE_VAL_MAX);
+    ns->written = 1;
+    return ESP_OK;
 }
 
 esp_err_t nvs_entry_find(const char *partition, const char *ns, nvs_type_t type,
                           nvs_iterator_t *it) {
-    (void)partition; (void)ns; (void)type; (void)it;
+    (void)partition; (void)type; (void)it;
+    mock_find_calls++;
     mock_entry_pos = 0;
-    mock_entry_total = (mock_find_calls++ > 0 && mock_relist_entries >= 0)
-                       ? mock_relist_entries : mock_entries;
+    mock_iter_ns = fake_find(ns, 1);
+    mock_entry_total = mock_iter_ns->n;
+    if (mock_iter_ns->written && mock_relist_entries >= 0 &&
+        mock_relist_entries < mock_entry_total)
+        mock_entry_total = mock_relist_entries;
     if (mock_entry_total > 0) { mock_iterating = 1; return ESP_OK; }
     return mock_entry_find_return;
 }
 esp_err_t nvs_entry_info(nvs_iterator_t it, nvs_entry_info_t *info)
 {
     (void)it;
-    snprintf(info->key, sizeof(info->key), "k%d", mock_entry_pos);
-    info->type = NVS_TYPE_BLOB;
+    const fake_entry_t *e = &mock_iter_ns->e[mock_entry_pos];
+    memset(info->key, 0, sizeof(info->key));
+    strncpy(info->key, e->key, sizeof(info->key) - 1);
+    info->type = (nvs_type_t)e->type;
     return ESP_OK;
 }
 esp_err_t nvs_entry_next(nvs_iterator_t *it)
@@ -274,6 +385,10 @@ void setUp(void)
     s_protected_slot       = -1;
     mock_set_blob_fail_at  = -1;
     mock_set_blob_calls    = 0;
+    mock_get_blob_calls    = 0;
+    mock_iter_ns           = NULL;
+    memset(fake_ns, 0, sizeof(fake_ns));
+    memset(fake_handle_ns, 0, sizeof(fake_handle_ns));
     mock_handle_counter    = 1;
     mock_read_mac_return   = ESP_OK;
     mock_read_mac_calls    = 0;
@@ -603,6 +718,152 @@ void test_forget_lifts_the_protection(void)
     TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
 }
 
+/* ==================================================================
+ * UNCHANGED BONDS -- a reconnect must not rewrite flash for nothing
+ *
+ * Every encrypted reconnect saves the bonds. Erase + rewrite + commit stalled
+ * the NimBLE host task 70-100ms each time, though nothing had changed.
+ * ================================================================== */
+
+static void set_dst_blob(const char *ns, const char *key, uint8_t fill)
+{
+    uint8_t v[16];
+    memset(v, fill, sizeof(v));
+    fake_put(fake_find(ns, 1), key, NVS_TYPE_BLOB, v, sizeof(v));
+}
+
+void test_save_over_an_identical_backup_writes_nothing(void)
+{
+    mock_entries = 8;
+    fake_seed("ble_bond_0", 8);
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(0, mock_nvs_erase_all_calls);
+    TEST_ASSERT_EQUAL_INT(0, mock_set_blob_calls);
+    TEST_ASSERT_EQUAL_INT(0, mock_nvs_commit_calls);
+    TEST_ASSERT_EQUAL_INT(mock_nvs_open_calls, mock_nvs_close_calls);  /* no handle leak */
+}
+
+void test_restore_into_an_identical_live_store_writes_nothing(void)
+{
+    mock_entries = 8;
+    fake_seed("nimble_bond", 8);
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(2));
+    TEST_ASSERT_EQUAL_INT(0, mock_nvs_erase_all_calls);
+    TEST_ASSERT_EQUAL_INT(0, mock_set_blob_calls);
+    TEST_ASSERT_EQUAL_INT(0, mock_nvs_commit_calls);
+}
+
+/* NVS lists in storage order; the same entries in another order are equal. */
+void test_identical_entries_in_another_order_still_match(void)
+{
+    mock_entries = 3;
+    fake_ns_t *d = fake_find("ble_bond_0", 1);
+    uint8_t v[16];
+    for (int i = 2; i >= 0; i--) {
+        char key[16];
+        snprintf(key, sizeof(key), "k%d", i);
+        memset(v, blob_byte(i), sizeof(v));
+        fake_put(d, key, NVS_TYPE_BLOB, v, sizeof(v));
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(0, mock_set_blob_calls);
+}
+
+void test_a_changed_value_is_copied_and_verified(void)
+{
+    mock_entries = 8;
+    fake_seed("ble_bond_0", 8);
+    set_dst_blob("ble_bond_0", "k3", 0x00);    /* a re-pair changed one key */
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(1, mock_nvs_erase_all_calls);
+    TEST_ASSERT_EQUAL_INT(8, mock_set_blob_calls);
+    TEST_ASSERT_EQUAL_INT(1, mock_nvs_commit_calls);
+    fake_entry_t *e = fake_entry(fake_find("ble_bond_0", 0), "k3");
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_EQUAL_HEX8(blob_byte(3), e->val[0]);   /* the new value landed */
+}
+
+void test_a_changed_value_whose_copy_comes_up_short_still_fails(void)
+{
+    mock_entries = 8;
+    fake_seed("ble_bond_0", 8);
+    set_dst_blob("ble_bond_0", "k3", 0x00);
+    mock_relist_entries = 1;                    /* the read-back verify still runs */
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+}
+
+void test_a_value_of_another_length_is_copied(void)
+{
+    mock_entries = 4;
+    fake_seed("ble_bond_0", 4);
+    uint8_t v[8];
+    memset(v, blob_byte(1), sizeof(v));         /* same prefix, shorter */
+    fake_put(fake_find("ble_bond_0", 0), "k1", NVS_TYPE_BLOB, v, sizeof(v));
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(4, mock_set_blob_calls);
+}
+
+void test_a_missing_entry_is_copied(void)
+{
+    mock_entries = 8;
+    fake_seed("ble_bond_0", 7);
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(1, mock_nvs_erase_all_calls);
+    TEST_ASSERT_EQUAL_INT(8, mock_set_blob_calls);
+}
+
+void test_an_extra_entry_is_erased_by_the_copy(void)
+{
+    mock_entries = 4;
+    fake_seed("ble_bond_0", 5);                 /* a bond the live store dropped */
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(1, mock_nvs_erase_all_calls);
+    TEST_ASSERT_EQUAL_INT(4, fake_find("ble_bond_0", 0)->n);
+}
+
+void test_a_renamed_key_is_copied(void)
+{
+    mock_entries = 3;
+    fake_seed("ble_bond_0", 2);
+    set_dst_blob("ble_bond_0", "k9", blob_byte(2));   /* same count, other key */
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(3, mock_set_blob_calls);
+    TEST_ASSERT_NULL(fake_entry(fake_find("ble_bond_0", 0), "k9"));
+}
+
+void test_a_key_of_another_type_is_copied(void)
+{
+    mock_entries = 2;
+    fake_seed("ble_bond_0", 2);
+    fake_put(fake_find("ble_bond_0", 0), "k1", NVS_TYPE_STR, "x", 2);
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(2, mock_set_blob_calls);
+    TEST_ASSERT_EQUAL_INT(NVS_TYPE_BLOB, fake_entry(fake_find("ble_bond_0", 0), "k1")->type);
+}
+
+/* A read that fails during the comparison is doubt, not a match: the full
+ * copy runs, and its own checks decide the result. */
+void test_a_failed_read_while_comparing_falls_through_to_the_copy(void)
+{
+    mock_entries = 8;
+    fake_seed("ble_bond_0", 8);
+    mock_get_blob_fail_at = 4;
+    mock_get_blob_fail_times = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(1, mock_nvs_erase_all_calls);
+    TEST_ASSERT_EQUAL_INT(8, mock_set_blob_calls);
+}
+
+/* The comparison only reads. Nothing may be written while it lists dst. */
+void test_comparing_never_writes_while_iterating(void)
+{
+    mock_entries = 8;
+    fake_seed("ble_bond_0", 8);
+    set_dst_blob("ble_bond_0", "k7", 0x11);
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL_INT(0, mock_wrote_while_iterating);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -639,6 +900,20 @@ int main(void)
     RUN_TEST(test_failed_restore_does_not_block_other_slots);
     RUN_TEST(test_forget_lifts_the_protection);
     RUN_TEST(test_restore_bonds_empty_source_clears_dst);
+
+    /* unchanged bonds are not rewritten */
+    RUN_TEST(test_save_over_an_identical_backup_writes_nothing);
+    RUN_TEST(test_restore_into_an_identical_live_store_writes_nothing);
+    RUN_TEST(test_identical_entries_in_another_order_still_match);
+    RUN_TEST(test_a_changed_value_is_copied_and_verified);
+    RUN_TEST(test_a_changed_value_whose_copy_comes_up_short_still_fails);
+    RUN_TEST(test_a_value_of_another_length_is_copied);
+    RUN_TEST(test_a_missing_entry_is_copied);
+    RUN_TEST(test_an_extra_entry_is_erased_by_the_copy);
+    RUN_TEST(test_a_renamed_key_is_copied);
+    RUN_TEST(test_a_key_of_another_type_is_copied);
+    RUN_TEST(test_a_failed_read_while_comparing_falls_through_to_the_copy);
+    RUN_TEST(test_comparing_never_writes_while_iterating);
 
     /* set_slot_mac */
     RUN_TEST(test_set_slot_mac_modifies_low_nibble);
