@@ -13,25 +13,38 @@
  *      and hid_host_interface_callback() on each input report or disconnect.
  *
  *   3. usb_event_task (core 0, priority 4):
- *      Dequeues connect events from s_event_queue and calls
- *      hid_host_device_open() + set_protocol + hid_host_device_start().
- *      Separating connect handling from the HID background task avoids calling
- *      blocking USB control transfers from within the driver's event callback.
+ *      The single owner of the USB device lifecycle. Everything that opens,
+ *      starts, stops, closes or probes an interface runs here, in queue
+ *      order, so two tasks never race over one handle:
+ *        - CONNECTED: open, filter by report descriptor, set_protocol, start.
+ *        - DISCONNECTED: the second hid_host_device_close() that frees it.
+ *        - TRANSFER_ERROR: stop + start the interface (or cycle the port).
+ *        - HEALTH_PROBE: ask the idle keyboard GET_PROTOCOL (see below).
+ *      Blocking USB control transfers are safe here; they are not safe in
+ *      the driver's callbacks.
  *
  *   4. usb_watchdog (core 0, priority 1):
- *      Boot-time only. If a hub is on the bus but no HID device has come up
- *      after a few seconds, power-cycles the root port (core/usb_recovery.h
- *      has the policy and the field failure behind it). Also keeps the USB
- *      hub driver's debug logging on until a HID device arrives, so a boot
- *      that goes wrong records why. Deletes itself when done.
+ *      At boot: if a hub is on the bus but no HID device has come up after a
+ *      few seconds, power-cycles the root port (core/usb_recovery.h has the
+ *      policy and the field failure behind it). Keeps the USB hub driver's
+ *      debug logging on until a HID device arrives, so a boot that goes
+ *      wrong records why. After boot: every USB_HEALTH_POLL_MS, if the
+ *      report stream has been idle for USB_HEALTH_IDLE_MS, posts a health
+ *      probe to usb_event_task (runtime freeze recovery, core/usb_recovery.h).
  *
  * Report path:
  *   USB keyboard → HID background task callback → hid_bridge_on_keyboard()
  *   (bridge is called directly; no additional queue on the report hot path)
  *
  * Disconnect path:
- *   HID background task callback (DISCONNECTED) → hid_host_device_close()
- *   No crash; next connect event re-opens the device automatically.
+ *   HID background task callback (DISCONNECTED) releases held keys/buttons
+ *   immediately, then posts to usb_event_task, which closes the handle.
+ *
+ * Host channels:
+ *   The ESP32-S3's DWC2 controller has 8 host channels and each started
+ *   interface holds one. Non-boot ("NONE") interfaces are only started when
+ *   their report descriptor is a mouse or keyboard (core/hid_desc_filter.h);
+ *   vendor raw HID, consumer control and the like are closed again at once.
  */
 #include "adapters/usb_hid_adapter.h"
 
@@ -43,6 +56,7 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "usb/usb_host.h"
 #include "usb/hid_host.h"
 #include "usb/hid_usage_keyboard.h"
@@ -53,6 +67,7 @@
 #include "core/scroll_filter.h"
 #include "core/diag.h"
 #include "core/usb_recovery.h"
+#include "core/hid_desc_filter.h"
 
 #define TAG "usb_hid_adapter"
 
@@ -75,18 +90,84 @@ static void usb_debug_logging(bool on)
 static const char *s_proto_names[] = { "NONE", "KEYBOARD", "MOUSE" };
 
 /* -------------------------------------------------------------------------
- * Event queue: connect events from HID driver callback → usb_event_task.
- * Interface callbacks (input reports, disconnect) fire on the HID background
- * task and call the bridge / close the device directly -- they do NOT use
- * this queue. Only device-level connect events are queued here.
+ * Event queue: everything that changes an interface's lifecycle → usb_event_task.
+ *
+ * Input reports stay off this queue (the bridge is called straight from the
+ * HID background task). Connects, disconnects, transfer errors and health
+ * probes all go through it, so they are handled one at a time on one task.
  * ------------------------------------------------------------------------- */
+typedef enum {
+    USB_EVT_CONNECTED,       /* driver: a new HID interface appeared */
+    USB_EVT_DISCONNECTED,    /* interface: first close done, second one due */
+    USB_EVT_TRANSFER_ERROR,  /* interface: IN transfer failed, not resubmitted */
+    USB_EVT_HEALTH_PROBE,    /* watchdog: report stream idle, check the keyboard */
+} usb_evt_kind_t;
+
 typedef struct {
-    hid_host_device_handle_t handle;
-    hid_host_driver_event_t  event;
-    void                    *arg;
+    usb_evt_kind_t           kind;
+    hid_host_device_handle_t handle;     /* NULL for HEALTH_PROBE */
+    hid_host_dev_params_t    params;     /* valid for interface events */
+    bool                     self_close; /* DISCONNECTED caused by our own close */
 } usb_event_t;
 
+/* Sized for a full composite device disconnecting at once (each interface
+ * posts one DISCONNECTED) plus its reconnect, with room to spare. */
+#define USB_EVENT_QUEUE_LEN 24
+
 static QueueHandle_t s_event_queue = NULL;
+
+/* Non-blocking: the senders include the HID driver's own task and, for a
+ * close we start ourselves, usb_event_task -- the queue's only reader. A
+ * dropped DISCONNECTED would leak the interface, so a drop is an error. */
+static void usb_event_post(const usb_event_t *evt)
+{
+    if (s_event_queue == NULL) {
+        ESP_LOGE(TAG, "USB event %d before queue initialized", (int)evt->kind);
+        return;
+    }
+    if (xQueueSend(s_event_queue, evt, 0) != pdTRUE) {
+        ESP_LOGE(TAG, "USB event queue full, dropping event %d (iface=%u)",
+                 (int)evt->kind, (unsigned)evt->params.iface_num);
+    }
+}
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+/* -------------------------------------------------------------------------
+ * Lifecycle and health state.
+ * ------------------------------------------------------------------------- */
+/* The started boot-keyboard interface, the one health probes ask. Written
+ * only by usb_event_task; the HID callback only compares against it. */
+static hid_host_device_handle_t s_kb_handle = NULL;
+
+/* Set by the HID callback when s_kb_handle's device is unplugged. The driver
+ * frees the device right after that callback, before usb_event_task gets to
+ * the DISCONNECTED event, so a probe in between must not touch the handle. */
+static volatile bool s_kb_lost = false;
+
+/* Interface usb_event_task is closing on purpose (skipped by the descriptor
+ * filter, or failed to start). hid_host_device_close() fires the
+ * DISCONNECTED callback synchronously on usb_event_task; this tells the
+ * callback it is not an unplug. */
+static hid_host_device_handle_t volatile s_self_close_handle = NULL;
+
+/* Time of the latest USB input report on any interface. Written by the HID
+ * callback, read by the watchdog and usb_event_task. */
+static volatile uint32_t s_last_usb_report_ms = 0;
+
+/* GET_PROTOCOL works on the current keyboard (tested once per connect). */
+static bool s_probe_supported = false;
+
+/* A HEALTH_PROBE is queued and not handled yet: no need to queue another. */
+static volatile bool s_probe_pending = false;
+
+/* Runtime health policy state; owned by usb_event_task. */
+static usb_health_t s_health;
+
+#define USB_HEALTH_POLL_MS 5000
 
 /* -------------------------------------------------------------------------
  * Mouse sensor-glitch filter (jerk-based spike suppression).
@@ -247,11 +328,11 @@ static uint8_t s_prev_mouse_buttons = 0;
  *   Logs modifier byte and first key code at DEBUG level for hardware verify.
  *
  * DISCONNECTED:
- *   Log and close the device. The adapter stays ready; the next connect event
- *   from hid_host_device_callback will re-open and start the device.
+ *   Release held keys/buttons now, then queue the close for usb_event_task.
+ *   The next connect event re-opens and starts the device.
  *
  * TRANSFER_ERROR:
- *   Log and continue -- transient errors (USB glitch) should not crash.
+ *   Queue a stop + start for usb_event_task; the driver will not resubmit.
  * ------------------------------------------------------------------------- */
 static void hid_host_interface_callback(hid_host_device_handle_t handle,
                                         const hid_host_interface_event_t event,
@@ -271,6 +352,8 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
     case HID_HOST_INTERFACE_EVENT_INPUT_REPORT: {
         uint8_t data[64] = { 0 };
         size_t  data_len = 0;
+
+        s_last_usb_report_ms = now_ms();
 
         err = hid_host_device_get_raw_input_report_data(handle, data,
                                                         sizeof(data),
@@ -446,21 +529,35 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
         break;
     }
 
-    case HID_HOST_INTERFACE_EVENT_DISCONNECTED:
-        /* Log the disconnect and close the device handle.
-         * The adapter stays alive; the next plug-in will trigger a new
-         * HID_HOST_DRIVER_EVENT_CONNECTED and the device re-opens. */
-        ESP_LOGI(TAG, "USB HID device disconnected (protocol=%s)",
-                 s_proto_names[params.proto]);
+    case HID_HOST_INTERFACE_EVENT_DISCONNECTED: {
+        usb_event_t evt = {
+            .kind       = USB_EVT_DISCONNECTED,
+            .handle     = handle,
+            .params     = params,
+            .self_close = (handle == s_self_close_handle),
+        };
+
+        if (evt.self_close) {
+            /* Our own close of an interface that never delivered a report:
+             * nothing is held, and the mouse state below belongs to a live
+             * interface. Just hand the second close to usb_event_task. */
+            usb_event_post(&evt);
+            break;
+        }
+
+        ESP_LOGI(TAG, "USB HID device disconnected (protocol=%s, iface=%u)",
+                 s_proto_names[params.proto], (unsigned)params.iface_num);
+
+        if (handle == s_kb_handle) {
+            s_kb_lost = true;   /* the driver frees the device after this */
+        }
 
         /* Whatever scroll carry is banked belongs to the device being
          * unplugged; the next one may not even count detents the same way. */
         scroll_filter_reset();
 
-        /* Send a zero keyboard report before closing so the BLE host releases
-         * any keys that were held when the USB device was unplugged.
-         * Must happen before hid_host_device_close() to avoid referencing the
-         * handle after it is freed. */
+        /* Release now, not when usb_event_task gets to the close: the BLE
+         * host must let go of any key held when the keyboard was unplugged. */
         if (params.proto == HID_PROTOCOL_KEYBOARD) {
             hid_keyboard_report_t zero = { 0 };
             hid_bridge_on_keyboard(&zero);
@@ -481,19 +578,26 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             }
         }
 
-        err = hid_host_device_close(handle);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "hid_host_device_close failed: %s",
-                     esp_err_to_name(err));
-        }
+        /* The driver waits for a second hid_host_device_close() before it
+         * forgets the interface; usb_event_task makes it. */
+        usb_event_post(&evt);
         break;
+    }
 
-    case HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR:
-        /* Transient transfer errors (USB glitch, cable noise). Log and
-         * continue -- the driver will retry on the next interrupt poll. */
-        ESP_LOGW(TAG, "USB HID transfer error (protocol=%s)",
-                 s_proto_names[params.proto]);
+    case HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR: {
+        /* hid_host.c does NOT resubmit the IN transfer after an error, so
+         * without a restart this interface is silent for good -- the frozen
+         * keyboard seen in the field. usb_event_task stops and restarts it. */
+        ESP_LOGW(TAG, "USB HID transfer error (protocol=%s, iface=%u) -- restarting",
+                 s_proto_names[params.proto], (unsigned)params.iface_num);
+        const usb_event_t evt = {
+            .kind   = USB_EVT_TRANSFER_ERROR,
+            .handle = handle,
+            .params = params,
+        };
+        usb_event_post(&evt);
         break;
+    }
 
     default:
         ESP_LOGW(TAG, "unhandled interface event %d", (int)event);
@@ -510,115 +614,19 @@ static void hid_host_device_callback(hid_host_device_handle_t handle,
                                      const hid_host_driver_event_t event,
                                      void *arg)
 {
-    const usb_event_t evt = {
-        .handle = handle,
-        .event  = event,
-        .arg    = arg,
-    };
+    (void)arg;
 
-    if (s_event_queue == NULL) {
-        ESP_LOGE(TAG, "device callback fired before queue initialized");
+    if (event != HID_HOST_DRIVER_EVENT_CONNECTED) {
+        /* Currently the only defined driver event is CONNECTED. */
+        ESP_LOGW(TAG, "unhandled driver event %d", (int)event);
         return;
     }
 
-    /* Non-blocking send -- if the queue is full, drop this event and log.
-     * A full queue means usb_event_task is stalled, which should not happen
-     * in normal operation (single device, events are rare). */
-    if (xQueueSend(s_event_queue, &evt, 0) != pdTRUE) {
-        ESP_LOGE(TAG, "event queue full, dropping device event");
-    }
-}
-
-/* -------------------------------------------------------------------------
- * usb_event_task -- dequeues device connect events and opens/starts the device.
- *
- * Runs the hid_host_device_open() + set_protocol + hid_host_device_start()
- * sequence outside the driver's callback context so blocking USB control
- * transfers (set_protocol, set_idle) are safe.
- * ------------------------------------------------------------------------- */
-static void usb_event_task(void *arg)
-{
-    usb_event_t evt;
-    esp_err_t err;
-
-    while (true) {
-        if (xQueueReceive(s_event_queue, &evt, portMAX_DELAY) != pdTRUE) {
-            continue;
-        }
-
-        if (evt.event != HID_HOST_DRIVER_EVENT_CONNECTED) {
-            /* Currently the only defined driver event is CONNECTED.
-             * Log and skip any future events we don't handle yet. */
-            ESP_LOGW(TAG, "unhandled driver event %d", (int)evt.event);
-            continue;
-        }
-
-        hid_host_dev_params_t params;
-        err = hid_host_device_get_params(evt.handle, &params);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "get_params failed in event task: %s",
-                     esp_err_to_name(err));
-            continue;
-        }
-
-        ESP_LOGI(TAG, "USB HID device connected (protocol=%s, addr=%u, iface=%u)",
-                 s_proto_names[params.proto], params.addr, params.iface_num);
-        s_hid_seen = true;
-
-        /* Open the interface and register the input/disconnect callback */
-        const hid_host_device_config_t dev_config = {
-            .callback     = hid_host_interface_callback,
-            .callback_arg = NULL,
-        };
-
-        err = hid_host_device_open(evt.handle, &dev_config);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "hid_host_device_open failed: %s",
-                     esp_err_to_name(err));
-            continue;
-        }
-
-        /* For boot-subclass devices, force boot protocol so report format is
-         * the fixed 8-byte structure we parse. Devices default to report
-         * protocol on power-up; without this they may send variable-length
-         * report-protocol data we can't parse without a report descriptor. */
-        if (params.sub_class == HID_SUBCLASS_BOOT_INTERFACE) {
-            err = hid_class_request_set_protocol(evt.handle,
-                                                 HID_REPORT_PROTOCOL_BOOT);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "set_protocol(BOOT) failed: %s (continuing)",
-                         esp_err_to_name(err));
-                /* Non-fatal: device may already be in boot protocol.
-                 * Continue and attempt to start -- reports will reveal
-                 * whether the protocol is correct. */
-            }
-
-            /* Suppress repeated reports when no key is held.
-             * Idle rate 0 = only send reports on state change (HID spec 7.2.4).
-             * This reduces bridge load; report_id=0 applies to all inputs. */
-            if (params.proto == HID_PROTOCOL_KEYBOARD) {
-                err = hid_class_request_set_idle(evt.handle, 0, 0);
-                if (err != ESP_OK) {
-                    ESP_LOGW(TAG, "set_idle failed: %s (non-fatal)",
-                             esp_err_to_name(err));
-                }
-            }
-        }
-
-        /* Begin receiving input reports. The interface callback will fire
-         * for each report from this point on. */
-        err = hid_host_device_start(evt.handle);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "hid_host_device_start failed: %s",
-                     esp_err_to_name(err));
-            /* Close on start failure to avoid a leaked open handle */
-            hid_host_device_close(evt.handle);
-            continue;
-        }
-
-        ESP_LOGI(TAG, "USB HID device started (protocol=%s)",
-                 s_proto_names[params.proto]);
-    }
+    const usb_event_t evt = {
+        .kind   = USB_EVT_CONNECTED,
+        .handle = handle,
+    };
+    usb_event_post(&evt);
 }
 
 /* -------------------------------------------------------------------------
@@ -670,19 +678,11 @@ static void usb_lib_task(void *arg)
 }
 
 /* -------------------------------------------------------------------------
- * usb_watchdog_task -- recover a boot where the keyboard never comes up.
+ * Root-port power cycle: the software version of a replug.
  *
- * A target switch reboots without cutting VBUS, and now and then the hub
- * re-enumerates while the keyboard behind it stays dark. Turning the root
- * port off and on is the software version of a replug. It cannot cut the
- * keyboard's power -- VBUS is wired to 5V -- so if a hub ever needs a true
- * power cycle, this gives up after a few tries and says to replug.
+ * It cannot cut the keyboard's power -- VBUS is wired to 5V -- but it drops
+ * every device on the port and makes the hub and keyboard enumerate again.
  * ------------------------------------------------------------------------- */
-static uint32_t now_ms(void)
-{
-    return (uint32_t)(esp_timer_get_time() / 1000);
-}
-
 static void cycle_root_port(void)
 {
     esp_err_t off = usb_host_lib_set_root_port_power(false);
@@ -694,13 +694,286 @@ static void cycle_root_port(void)
     }
 }
 
+/* Close an interface usb_event_task opened, outside an unplug. The driver
+ * calls our DISCONNECTED callback from inside this close (on this task), and
+ * that callback queues the second close. */
+static void usb_self_close(hid_host_device_handle_t handle)
+{
+    s_self_close_handle = handle;
+    esp_err_t err = hid_host_device_close(handle);
+    s_self_close_handle = NULL;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "hid_host_device_close failed: %s", esp_err_to_name(err));
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * USB_EVT_CONNECTED: open, filter, configure and start one interface.
+ * ------------------------------------------------------------------------- */
+static void usb_on_connected(hid_host_device_handle_t handle)
+{
+    hid_host_dev_params_t params;
+    esp_err_t err = hid_host_device_get_params(handle, &params);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "get_params failed in event task: %s",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    ESP_LOGI(TAG, "USB HID device connected (protocol=%s, addr=%u, iface=%u)",
+             s_proto_names[params.proto], params.addr, params.iface_num);
+    s_hid_seen = true;
+
+    /* Open the interface and register the input/disconnect callback */
+    const hid_host_device_config_t dev_config = {
+        .callback     = hid_host_interface_callback,
+        .callback_arg = NULL,
+    };
+
+    err = hid_host_device_open(handle, &dev_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "hid_host_device_open failed: %s",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    /* Only 8 host channels: a NONE interface is started only if its report
+     * descriptor says mouse or keyboard. Boot keyboard and mouse interfaces
+     * are always started. The descriptor buffer belongs to the driver and is
+     * freed by the close, so everything is read out of it before that. */
+    if (params.proto == HID_PROTOCOL_NONE) {
+        size_t desc_len = 0;
+        const uint8_t *desc = hid_host_get_report_descriptor(handle, &desc_len);
+        if (desc == NULL) {
+            ESP_LOGW(TAG, "iface %u: report descriptor unavailable -- starting it anyway",
+                     (unsigned)params.iface_num);
+        } else {
+            uint16_t usage_page = 0;
+            hid_desc_type_t type = hid_desc_classify(desc, desc_len, &usage_page);
+            if (type == HID_DESC_OTHER) {
+                ESP_LOGI(TAG, "iface %u: skipped (usage_page=0x%04x, not mouse/keyboard) "
+                              "-- closing to free its host channel",
+                         (unsigned)params.iface_num, (unsigned)usage_page);
+                usb_self_close(handle);
+                return;
+            }
+            ESP_LOGI(TAG, "iface %u: report descriptor is %s (usage_page=0x%04x)",
+                     (unsigned)params.iface_num,
+                     type == HID_DESC_MOUSE ? "mouse" : "keyboard",
+                     (unsigned)usage_page);
+        }
+    }
+
+    /* For boot-subclass devices, force boot protocol so report format is
+     * the fixed 8-byte structure we parse. Devices default to report
+     * protocol on power-up; without this they may send variable-length
+     * report-protocol data we can't parse without a report descriptor. */
+    if (params.sub_class == HID_SUBCLASS_BOOT_INTERFACE) {
+        err = hid_class_request_set_protocol(handle, HID_REPORT_PROTOCOL_BOOT);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "set_protocol(BOOT) failed: %s (continuing)",
+                     esp_err_to_name(err));
+            /* Non-fatal: device may already be in boot protocol.
+             * Continue and attempt to start -- reports will reveal
+             * whether the protocol is correct. */
+        }
+
+        /* Suppress repeated reports when no key is held.
+         * Idle rate 0 = only send reports on state change (HID spec 7.2.4).
+         * This reduces bridge load; report_id=0 applies to all inputs. */
+        if (params.proto == HID_PROTOCOL_KEYBOARD) {
+            err = hid_class_request_set_idle(handle, 0, 0);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "set_idle failed: %s (non-fatal)",
+                         esp_err_to_name(err));
+            }
+        }
+    }
+
+    /* Begin receiving input reports. The interface callback will fire
+     * for each report from this point on. */
+    err = hid_host_device_start(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "hid_host_device_start failed: %s",
+                 esp_err_to_name(err));
+        /* Close on start failure to avoid a leaked open handle */
+        usb_self_close(handle);
+        return;
+    }
+
+    ESP_LOGI(TAG, "USB HID device started (protocol=%s, iface=%u)",
+             s_proto_names[params.proto], (unsigned)params.iface_num);
+
+    if (params.sub_class == HID_SUBCLASS_BOOT_INTERFACE &&
+        params.proto == HID_PROTOCOL_KEYBOARD) {
+        s_kb_handle = handle;
+        s_kb_lost = false;
+
+        /* The health probe is GET_PROTOCOL. Try it once now: a keyboard that
+         * STALLs it (the driver reports ESP_ERR_INVALID_RESPONSE, or
+         * ESP_ERR_INVALID_SIZE for the empty reply) would read as frozen on
+         * every probe and get its port cycled for nothing. A timeout here is
+         * not "unsupported" -- it is exactly what the probe watches for. */
+        hid_report_protocol_t proto;
+        err = hid_class_request_get_protocol(handle, &proto);
+        if (err == ESP_ERR_INVALID_RESPONSE || err == ESP_ERR_INVALID_SIZE) {
+            s_probe_supported = false;
+            /* Nothing can be judged on this keyboard; start clean so an
+             * unplug later is not counted against a past cycle. */
+            usb_health_init(&s_health);
+            ESP_LOGW(TAG, "keyboard rejects GET_PROTOCOL (%s) -- USB health "
+                          "probing disabled for it", esp_err_to_name(err));
+        } else {
+            s_probe_supported = true;
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "GET_PROTOCOL on connect failed: %s "
+                              "(health probing stays on)", esp_err_to_name(err));
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * USB_EVT_DISCONNECTED: the second close, which frees the interface.
+ * ------------------------------------------------------------------------- */
+static void usb_on_disconnected(const usb_event_t *evt)
+{
+    if (evt->handle == s_kb_handle) {
+        s_kb_handle = NULL;
+        s_kb_lost = false;
+    }
+    esp_err_t err = hid_host_device_close(evt->handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "hid_host_device_close (iface=%u) failed: %s",
+                 (unsigned)evt->params.iface_num, esp_err_to_name(err));
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * USB_EVT_TRANSFER_ERROR: the driver left the IN transfer dead; restart it.
+ * ------------------------------------------------------------------------- */
+static void usb_on_transfer_error(const usb_event_t *evt)
+{
+    esp_err_t stop = hid_host_device_stop(evt->handle);
+    if (stop == ESP_ERR_INVALID_STATE || stop == ESP_ERR_NOT_FOUND) {
+        /* Not started any more: it is being closed (unplug or our own close,
+         * whose DISCONNECTED is queued behind this). Nothing to restart. */
+        ESP_LOGI(TAG, "iface %u no longer active (%s) -- not restarting",
+                 (unsigned)evt->params.iface_num, esp_err_to_name(stop));
+        return;
+    }
+
+    esp_err_t start = (stop == ESP_OK) ? hid_host_device_start(evt->handle) : stop;
+    if (stop == ESP_OK && start == ESP_OK) {
+        ESP_LOGI(TAG, "iface %u restarted after transfer error",
+                 (unsigned)evt->params.iface_num);
+        return;
+    }
+
+    ESP_LOGE(TAG, "iface %u restart failed (stop=%s start=%s) -- power-cycling the USB port",
+             (unsigned)evt->params.iface_num, esp_err_to_name(stop),
+             stop == ESP_OK ? esp_err_to_name(start) : "skipped");
+    cycle_root_port();
+}
+
+/* -------------------------------------------------------------------------
+ * USB_EVT_HEALTH_PROBE: is the idle keyboard alive or frozen?
+ * ------------------------------------------------------------------------- */
+static void usb_on_health_probe(void)
+{
+    s_probe_pending = false;
+
+    if (!usb_health_should_probe(&s_health, now_ms(), s_last_usb_report_ms)) {
+        return;   /* reports flowed since the probe was queued */
+    }
+
+    usb_health_action_t action;
+    if (s_kb_handle == NULL || s_kb_lost) {
+        action = usb_health_on_missing(&s_health);
+    } else if (!s_probe_supported) {
+        return;
+    } else {
+        hid_report_protocol_t proto;
+        esp_err_t err = hid_class_request_get_protocol(s_kb_handle, &proto);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "USB health probe failed: %s (failures=%u, cycles=%u)",
+                     esp_err_to_name(err), (unsigned)(s_health.fails + 1u),
+                     (unsigned)s_health.cycles);
+        }
+        action = usb_health_on_probe(&s_health, err == ESP_OK);
+    }
+
+    switch (action) {
+    case USB_HEALTH_NONE:
+        break;
+    case USB_HEALTH_CYCLE:
+        ESP_LOGW(TAG, "USB keyboard unresponsive -- power-cycling the USB port "
+                      "(cycle %u of %u)",
+                 (unsigned)s_health.cycles, (unsigned)USB_HEALTH_MAX_CYCLES);
+        cycle_root_port();
+        break;
+    case USB_HEALTH_REBOOT:
+        ESP_LOGE(TAG, "USB keyboard still unresponsive after %u port power cycles "
+                      "-- rebooting", (unsigned)USB_HEALTH_MAX_CYCLES);
+        vTaskDelay(pdMS_TO_TICKS(100));   /* let the log line drain */
+        esp_restart();
+        break;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * usb_event_task -- the single owner of interface lifecycle (see top).
+ * ------------------------------------------------------------------------- */
+static void usb_event_task(void *arg)
+{
+    (void)arg;
+    usb_event_t evt;
+
+    usb_health_init(&s_health);
+
+    while (true) {
+        if (xQueueReceive(s_event_queue, &evt, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        switch (evt.kind) {
+        case USB_EVT_CONNECTED:
+            usb_on_connected(evt.handle);
+            break;
+        case USB_EVT_DISCONNECTED:
+            usb_on_disconnected(&evt);
+            break;
+        case USB_EVT_TRANSFER_ERROR:
+            usb_on_transfer_error(&evt);
+            break;
+        case USB_EVT_HEALTH_PROBE:
+            usb_on_health_probe();
+            break;
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * usb_watchdog_task -- recover a keyboard that never comes up, or freezes.
+ *
+ * Boot: a target switch reboots without cutting VBUS, and now and then the
+ * hub re-enumerates while the keyboard behind it stays dark. The root port
+ * is power-cycled a few times; if that does not help it gives up and says
+ * to replug.
+ *
+ * Runtime: the task keeps running. Every USB_HEALTH_POLL_MS, once a HID
+ * device has been seen and the report stream has been quiet for
+ * USB_HEALTH_IDLE_MS, it queues a health probe for usb_event_task, which
+ * owns the keyboard handle and does the actual check.
+ * ------------------------------------------------------------------------- */
 static void usb_watchdog_task(void *arg)
 {
     (void)arg;
     usb_recovery_t rec;
     usb_recovery_init(&rec, now_ms());
 
-    while (true) {
+    bool booting = true;
+    while (booting) {
         vTaskDelay(pdMS_TO_TICKS(500));
 
         uint8_t addrs[8];
@@ -711,29 +984,44 @@ static void usb_watchdog_task(void *arg)
 
         switch (usb_recovery_poll(&rec, now_ms(), s_hid_seen, n)) {
         case USB_RECOVERY_WAIT:
-            continue;
+            break;
         case USB_RECOVERY_CYCLE:
             ESP_LOGW(TAG, "%d USB device(s) on the bus but no keyboard after %u ms "
                      "-- power-cycling the USB port (attempt %u of %u)",
                      n, USB_RECOVERY_WAIT_MS, rec.attempts, USB_RECOVERY_MAX_ATTEMPTS);
             cycle_root_port();
-            continue;
+            break;
         case USB_RECOVERY_GIVE_UP:
             ESP_LOGE(TAG, "keyboard still missing after %u USB port power cycles "
                      "-- unplug and replug the keyboard", USB_RECOVERY_MAX_ATTEMPTS);
+            booting = false;
             break;
         case USB_RECOVERY_DONE:
             if (rec.attempts > 0) {
                 ESP_LOGW(TAG, "keyboard recovered after %u USB port power cycle(s)",
                          rec.attempts);
             }
+            booting = false;
             break;
         }
-        break;
     }
 
     usb_debug_logging(false);
-    vTaskDelete(NULL);
+
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(USB_HEALTH_POLL_MS));
+
+        if (!s_hid_seen || s_probe_pending ||
+            !usb_health_is_idle(now_ms(), s_last_usb_report_ms)) {
+            continue;
+        }
+        s_probe_pending = true;
+        const usb_event_t evt = { .kind = USB_EVT_HEALTH_PROBE };
+        if (xQueueSend(s_event_queue, &evt, 0) != pdTRUE) {
+            /* Busy with lifecycle events; the next poll tries again. */
+            s_probe_pending = false;
+        }
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -748,7 +1036,7 @@ void usb_hid_adapter_init(void)
     usb_debug_logging(true);
 
     /* Create the event queue before starting tasks that post to it */
-    s_event_queue = xQueueCreate(10, sizeof(usb_event_t));
+    s_event_queue = xQueueCreate(USB_EVENT_QUEUE_LEN, sizeof(usb_event_t));
     configASSERT(s_event_queue != NULL);
 
     /* Start the USB library task and wait for it to finish installing the

@@ -779,13 +779,40 @@ static void nimble_host_task(void *param)
  * ble_send_keyboard -- send keyboard report to the single connected peer.
  * The target parameter is ignored (single-connection model).
  * ------------------------------------------------------------------------- */
+/* Keystrokes typed with no computer connected go nowhere. That used to be
+ * silent, which made "the keyboard is dead" indistinguishable from "BLE is not
+ * connected" in the serial log. One warning per KB_DROP_LOG_MS says which. */
+#define KB_DROP_LOG_MS 5000
+static bool     s_kb_drop_logged     = false; /* a warning has gone out */
+static uint32_t s_kb_drop_log_ms     = 0;     /* when the last warning went out */
+static uint32_t s_kb_drop_suppressed = 0;     /* drops not logged since then */
+
+static void kb_drop_warn(void)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (s_kb_drop_logged && (now - s_kb_drop_log_ms) < KB_DROP_LOG_MS) {
+        s_kb_drop_suppressed++;
+        return;
+    }
+    ESP_LOGW(TAG, "send_keyboard: no BLE connection, dropping report "
+                  "(%lu more dropped since last warning)",
+             (unsigned long)s_kb_drop_suppressed);
+    s_kb_drop_logged     = true;
+    s_kb_drop_log_ms     = now;
+    s_kb_drop_suppressed = 0;
+}
+
 static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report,
                              void *ctx)
 {
     (void)target;
     (void)ctx;
 
-    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_kb_val_handle == 0) {
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        kb_drop_warn();
+        return 0;
+    }
+    if (s_kb_val_handle == 0) {
         return 0;
     }
 

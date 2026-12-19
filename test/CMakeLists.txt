@@ -74,6 +74,15 @@ target_include_directories(test_usb_recovery PRIVATE ${CORE_INCLUDES})
 target_compile_options(test_usb_recovery PRIVATE -pedantic)
 target_link_libraries(test_usb_recovery PRIVATE unity)
 
+# test_hid_desc_filter: which HID interfaces get a host channel (pure C).
+add_executable(test_hid_desc_filter
+    test_hid_desc_filter.c
+    "${MAIN_DIR}/core/hid_desc_filter.c"
+)
+target_include_directories(test_hid_desc_filter PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_hid_desc_filter PRIVATE -pedantic)
+target_link_libraries(test_hid_desc_filter PRIVATE unity)
+
 # test_ble_hid_adapter: BLE adapter send paths and mbuf leak fix tests.
 # Uses mock headers (mocks/) to shadow ESP-IDF includes. The adapter .c file
 # is #included directly by the test to access static functions. No -pedantic
@@ -97,6 +106,7 @@ add_custom_target(run_tests
     COMMAND test_ble_hid_adapter
     COMMAND test_nvs_bond_manager
     COMMAND test_usb_recovery
-    DEPENDS test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery
+    COMMAND test_hid_desc_filter
+    DEPENDS test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter
     COMMENT "Running all omnihid tests"
 )

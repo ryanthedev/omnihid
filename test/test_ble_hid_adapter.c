@@ -184,6 +184,9 @@ void setUp(void)
     s_tx_backoff   = false;
     s_tx_fail_log_ms     = 0;
     s_tx_fail_suppressed = 0;
+    s_kb_drop_logged     = false;
+    s_kb_drop_log_ms     = 0;
+    s_kb_drop_suppressed = 0;
     mock_logw_calls      = 0;
     mock_conn_find_rc    = 0;
     mock_conn_itvl       = 0;
@@ -230,6 +233,48 @@ void test_send_keyboard_not_connected_returns_0(void)
     TEST_ASSERT_EQUAL(0, rc);
     TEST_ASSERT_EQUAL(0, mock_mbuf_from_flat_calls);
     TEST_ASSERT_EQUAL(0, mock_notify_custom_calls);
+}
+
+void test_send_keyboard_dropped_while_disconnected_warns_rate_limited(void)
+{
+    hid_keyboard_report_t report;
+    memset(&report, 0, sizeof(report));
+    mock_logw_calls = 0;
+
+    /* The very first drop warns, even with the clock at 0. */
+    TEST_ASSERT_EQUAL(0, ble_send_keyboard(0, &report, NULL));
+    TEST_ASSERT_EQUAL(1, mock_logw_calls);
+
+    /* A burst of typing inside the window stays quiet. */
+    for (int i = 0; i < 100; i++) {
+        advance_ms(49);                                  /* 4900ms total */
+        TEST_ASSERT_EQUAL(0, ble_send_keyboard(0, &report, NULL));
+    }
+    TEST_ASSERT_EQUAL(1, mock_logw_calls);
+    TEST_ASSERT_EQUAL(100, s_kb_drop_suppressed);
+    TEST_ASSERT_EQUAL(0, mock_mbuf_from_flat_calls);
+    TEST_ASSERT_EQUAL(0, mock_notify_custom_calls);
+
+    advance_ms(99);                                      /* 4999ms */
+    ble_send_keyboard(0, &report, NULL);
+    TEST_ASSERT_EQUAL(1, mock_logw_calls);
+
+    advance_ms(1);                                       /* 5000ms */
+    ble_send_keyboard(0, &report, NULL);
+    TEST_ASSERT_EQUAL(2, mock_logw_calls);
+    TEST_ASSERT_EQUAL(0, s_kb_drop_suppressed);
+}
+
+void test_send_keyboard_no_val_handle_does_not_warn(void)
+{
+    s_conn_handle   = 42;
+    s_kb_val_handle = 0;
+    hid_keyboard_report_t report;
+    memset(&report, 0, sizeof(report));
+    mock_logw_calls = 0;
+
+    TEST_ASSERT_EQUAL(0, ble_send_keyboard(0, &report, NULL));
+    TEST_ASSERT_EQUAL(0, mock_logw_calls);
 }
 
 void test_send_keyboard_no_val_handle_returns_0(void)
@@ -1074,6 +1119,8 @@ int main(void)
     /* Keyboard send paths */
     RUN_TEST(test_send_keyboard_not_connected_returns_0);
     RUN_TEST(test_send_keyboard_no_val_handle_returns_0);
+    RUN_TEST(test_send_keyboard_dropped_while_disconnected_warns_rate_limited);
+    RUN_TEST(test_send_keyboard_no_val_handle_does_not_warn);
     RUN_TEST(test_send_keyboard_mbuf_alloc_fails_returns_neg1);
     RUN_TEST(test_send_keyboard_notify_success_no_free);
     RUN_TEST(test_send_keyboard_notify_fails_does_not_free_mbuf);

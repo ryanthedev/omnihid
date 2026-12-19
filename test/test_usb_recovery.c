@@ -80,6 +80,116 @@ void test_clock_wraparound_does_not_cycle_early(void)
     TEST_ASSERT_EQUAL(USB_RECOVERY_WAIT, usb_recovery_poll(&r, 0x00000100u, false, 1));
 }
 
+/* ==================================================================
+ * Runtime health: a keyboard that freezes after boot.
+ * ================================================================== */
+
+static usb_health_t h;
+
+/* Fail probes until the machine asks for something other than NONE. */
+static usb_health_action_t fail_until_action(void)
+{
+    usb_health_action_t a = USB_HEALTH_NONE;
+    for (int i = 0; i < USB_HEALTH_PROBE_FAILS && a == USB_HEALTH_NONE; i++) {
+        a = usb_health_on_probe(&h, false);
+    }
+    return a;
+}
+
+void test_health_idle_threshold_is_ten_seconds(void)
+{
+    TEST_ASSERT_EQUAL(10000, USB_HEALTH_IDLE_MS);
+    TEST_ASSERT_FALSE(usb_health_is_idle(5000 + USB_HEALTH_IDLE_MS - 1, 5000));
+    TEST_ASSERT_TRUE(usb_health_is_idle(5000 + USB_HEALTH_IDLE_MS, 5000));
+}
+
+void test_health_idle_survives_clock_wraparound(void)
+{
+    TEST_ASSERT_FALSE(usb_health_is_idle(0x00000100u, 0xFFFFFF00u));
+}
+
+void test_health_one_failed_probe_does_nothing(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+}
+
+void test_health_two_failed_probes_cycle_the_port(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, usb_health_on_probe(&h, false));
+}
+
+void test_health_reboots_after_two_cycles_still_failing(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    /* the failure count restarts after a cycle: one failure is not enough */
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+    TEST_ASSERT_EQUAL(USB_HEALTH_REBOOT, usb_health_on_probe(&h, false));
+}
+
+void test_health_ok_probe_resets_failures(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, true));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+}
+
+void test_health_ok_probe_resets_cycle_count(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    usb_health_on_probe(&h, true);   /* recovered */
+    /* a later freeze starts over with a cycle, not a reboot */
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+}
+
+void test_health_new_report_resets_counters(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_TRUE(usb_health_should_probe(&h, 20000, 0));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+    /* a report arrives: the bus is alive */
+    TEST_ASSERT_FALSE(usb_health_should_probe(&h, 21000, 20500));
+    TEST_ASSERT_EQUAL(0, h.fails);
+    TEST_ASSERT_EQUAL(0, h.cycles);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+}
+
+void test_health_same_report_time_keeps_counters(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_TRUE(usb_health_should_probe(&h, 20000, 5000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+    TEST_ASSERT_TRUE(usb_health_should_probe(&h, 25000, 5000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, usb_health_on_probe(&h, false));
+}
+
+void test_health_missing_keyboard_before_any_cycle_is_an_unplug(void)
+{
+    usb_health_init(&h);
+    for (int i = 0; i < 10; i++) {
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_missing(&h));
+    }
+}
+
+void test_health_missing_keyboard_after_a_cycle_counts_as_failure(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    /* the keyboard never came back after the cycle */
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_missing(&h));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, usb_health_on_missing(&h));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_missing(&h));
+    TEST_ASSERT_EQUAL(USB_HEALTH_REBOOT, usb_health_on_missing(&h));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -91,5 +201,16 @@ int main(void)
     RUN_TEST(test_keyboard_plugged_in_late_gets_a_fresh_wait);
     RUN_TEST(test_gives_up_once_after_the_last_attempt_then_stops);
     RUN_TEST(test_clock_wraparound_does_not_cycle_early);
+    RUN_TEST(test_health_idle_threshold_is_ten_seconds);
+    RUN_TEST(test_health_idle_survives_clock_wraparound);
+    RUN_TEST(test_health_one_failed_probe_does_nothing);
+    RUN_TEST(test_health_two_failed_probes_cycle_the_port);
+    RUN_TEST(test_health_reboots_after_two_cycles_still_failing);
+    RUN_TEST(test_health_ok_probe_resets_failures);
+    RUN_TEST(test_health_ok_probe_resets_cycle_count);
+    RUN_TEST(test_health_new_report_resets_counters);
+    RUN_TEST(test_health_same_report_time_keeps_counters);
+    RUN_TEST(test_health_missing_keyboard_before_any_cycle_is_an_unplug);
+    RUN_TEST(test_health_missing_keyboard_after_a_cycle_counts_as_failure);
     return UNITY_END();
 }

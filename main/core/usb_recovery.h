@@ -51,4 +51,62 @@ void usb_recovery_init(usb_recovery_t *r, uint32_t now_ms);
 usb_recovery_action_t usb_recovery_poll(usb_recovery_t *r, uint32_t now_ms,
                                         bool hid_seen, int devices_on_bus);
 
+/* =========================================================================
+ * Runtime health: catch a keyboard that froze AFTER boot.
+ *
+ * The boot policy above stops once a HID device is up. In the field the USB
+ * side has also frozen mid-session: no error, no disconnect, the keyboard
+ * just stops producing reports until the board is power-cycled. A keyboard
+ * that is merely not being typed on looks the same from the report stream,
+ * so once the stream has been idle for USB_HEALTH_IDLE_MS the adapter asks
+ * the keyboard a question over the control pipe (GET_PROTOCOL) and feeds
+ * the answer here:
+ *
+ *   - Any successful probe, or any new USB report: healthy, counters reset.
+ *   - USB_HEALTH_PROBE_FAILS consecutive failed probes: power-cycle the root
+ *     port (USB_HEALTH_CYCLE). The failure count restarts after each cycle.
+ *   - Still failing after USB_HEALTH_MAX_CYCLES cycles: reboot the chip
+ *     (USB_HEALTH_REBOOT), the last resort short of a physical replug.
+ *
+ * The keyboard can also be missing at probe time. Before any cycle that is
+ * an unplug and nothing is judged; after a cycle it means the keyboard did
+ * not come back, and it counts as a failed probe.
+ *
+ * Owned by a single task; no locking.
+ * ========================================================================= */
+#define USB_HEALTH_IDLE_MS       10000
+#define USB_HEALTH_PROBE_FAILS   2
+#define USB_HEALTH_MAX_CYCLES    2
+
+typedef enum {
+    USB_HEALTH_NONE,        /* healthy, or not enough evidence yet */
+    USB_HEALTH_CYCLE,       /* power-cycle the root port now */
+    USB_HEALTH_REBOOT,      /* cycling did not help: restart the chip */
+} usb_health_action_t;
+
+typedef struct {
+    uint8_t  fails;           /* consecutive failed probes since the last cycle */
+    uint8_t  cycles;          /* port cycles since the keyboard was last healthy */
+    uint32_t last_report_ms;  /* report timestamp seen at the previous check */
+} usb_health_t;
+
+void usb_health_init(usb_health_t *h);
+
+/* True once the report stream has been quiet for USB_HEALTH_IDLE_MS. */
+bool usb_health_is_idle(uint32_t now_ms, uint32_t last_report_ms);
+
+/*
+ * Call before probing, with the timestamp of the latest USB input report.
+ * A report newer than the last check proves the bus is alive and resets the
+ * counters. Returns true if the stream is idle and a probe is due.
+ */
+bool usb_health_should_probe(usb_health_t *h, uint32_t now_ms,
+                             uint32_t last_report_ms);
+
+/* Feed one probe result. */
+usb_health_action_t usb_health_on_probe(usb_health_t *h, bool ok);
+
+/* The keyboard to probe is not on the bus (see above). */
+usb_health_action_t usb_health_on_missing(usb_health_t *h);
+
 #endif /* USB_RECOVERY_H */
