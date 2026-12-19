@@ -106,6 +106,16 @@ bool usb_health_should_probe(usb_health_t *h, uint32_t now_ms,
 /* Feed one probe result. */
 usb_health_action_t usb_health_on_probe(usb_health_t *h, bool ok);
 
+/*
+ * Feed one probe result, re-reading the report timestamp AFTER the probe
+ * returned. The probe is a blocking control transfer; if an input report
+ * arrived while it ran, the keyboard is alive whatever the probe said, so
+ * the counters reset and nothing is cycled or rebooted. Otherwise this is
+ * usb_health_on_probe().
+ */
+usb_health_action_t usb_health_on_probe_result(usb_health_t *h, bool ok,
+                                               uint32_t last_report_ms);
+
 /* The keyboard to probe is not on the bus (see above). */
 usb_health_action_t usb_health_on_missing(usb_health_t *h);
 

@@ -250,6 +250,76 @@ void test_empty_and_null_are_other(void)
     TEST_ASSERT_EQUAL(HID_DESC_OTHER, hid_desc_classify(k_mouse, 0, NULL));
 }
 
+/* Push Generic Desktop, switch to a vendor page, Pop back, then a Mouse
+ * collection: the Usage resolves against the restored page. */
+void test_push_pop_restores_usage_page_for_mouse(void)
+{
+    static const uint8_t d[] = {
+        0x05, 0x01,        /* Usage Page (Generic Desktop) */
+        0xA4,              /* Push */
+        0x06, 0x00, 0xFF,  /* Usage Page (Vendor 0xFF00) */
+        0xB4,              /* Pop -> Generic Desktop */
+        0x09, 0x02,        /* Usage (Mouse) */
+        0xA1, 0x01, 0xC0,
+    };
+    uint16_t page = 0;
+    TEST_ASSERT_EQUAL(HID_DESC_MOUSE, hid_desc_classify(d, LEN(d), &page));
+    TEST_ASSERT_EQUAL_HEX16(0x01, page);
+}
+
+void test_push_pop_restores_usage_page_for_keyboard(void)
+{
+    static const uint8_t d[] = {
+        0x05, 0x01, 0xA4, 0x05, 0x0C, 0xB4,
+        0x09, 0x06, 0xA1, 0x01, 0xC0,
+    };
+    TEST_ASSERT_EQUAL(HID_DESC_KEYBOARD, hid_desc_classify(d, LEN(d), NULL));
+}
+
+/* Without the Pop, the same Usage lands on the vendor page. */
+void test_push_then_vendor_page_without_pop_is_other(void)
+{
+    static const uint8_t d[] = {
+        0x05, 0x01, 0xA4, 0x06, 0x00, 0xFF,
+        0x09, 0x02, 0xA1, 0x01, 0xC0,
+    };
+    TEST_ASSERT_EQUAL(HID_DESC_OTHER, hid_desc_classify(d, LEN(d), NULL));
+}
+
+/* Pop restores a vendor page too: a Mouse usage after it is not a mouse. */
+void test_pop_restores_vendor_page(void)
+{
+    static const uint8_t d[] = {
+        0x06, 0x00, 0xFF, 0xA4, 0x05, 0x01, 0xB4,
+        0x09, 0x02, 0xA1, 0x01, 0xC0,
+    };
+    TEST_ASSERT_EQUAL(HID_DESC_OTHER, hid_desc_classify(d, LEN(d), NULL));
+}
+
+/* Nine Pushes overflow the 8-deep stack; the unmatched ninth Pop must not
+ * disturb the page, and the remaining Pops still pair up correctly. */
+void test_push_overflow_keeps_pops_paired(void)
+{
+    static const uint8_t d[] = {
+        0x05, 0x01,                                     /* Generic Desktop */
+        0xA4,                                           /* Push #1 (GD) */
+        0x06, 0x00, 0xFF,                               /* vendor */
+        0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4, /* Push #2..#9 */
+        0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4, /* Pop #9..#2 (vendor) */
+        0xB4,                                           /* Pop #1 -> GD */
+        0x09, 0x02, 0xA1, 0x01, 0xC0,
+    };
+    TEST_ASSERT_EQUAL(HID_DESC_MOUSE, hid_desc_classify(d, LEN(d), NULL));
+}
+
+void test_pop_on_empty_stack_is_ignored(void)
+{
+    static const uint8_t d[] = {
+        0x05, 0x01, 0xB4, 0x09, 0x02, 0xA1, 0x01, 0xC0,
+    };
+    TEST_ASSERT_EQUAL(HID_DESC_MOUSE, hid_desc_classify(d, LEN(d), NULL));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -270,6 +340,12 @@ int main(void)
     RUN_TEST(test_truncated_long_item_header_stops_cleanly);
     RUN_TEST(test_truncated_short_item_data_stops_cleanly);
     RUN_TEST(test_truncated_after_collection_keeps_what_was_seen);
+    RUN_TEST(test_push_pop_restores_usage_page_for_mouse);
+    RUN_TEST(test_push_pop_restores_usage_page_for_keyboard);
+    RUN_TEST(test_push_then_vendor_page_without_pop_is_other);
+    RUN_TEST(test_pop_restores_vendor_page);
+    RUN_TEST(test_push_overflow_keeps_pops_paired);
+    RUN_TEST(test_pop_on_empty_stack_is_ignored);
     RUN_TEST(test_truncated_before_collection_is_other);
     RUN_TEST(test_empty_and_null_are_other);
     return UNITY_END();

@@ -111,14 +111,21 @@ typedef struct {
 } usb_event_t;
 
 /* Sized for a full composite device disconnecting at once (each interface
- * posts one DISCONNECTED) plus its reconnect, with room to spare. */
-#define USB_EVENT_QUEUE_LEN 24
+ * posts one DISCONNECTED) plus its reconnect, a burst of transfer errors and
+ * a health probe, with room to spare. */
+#define USB_EVENT_QUEUE_LEN 32
 
 static QueueHandle_t s_event_queue = NULL;
 
+/* A lifecycle event (CONNECTED / DISCONNECTED / TRANSFER_ERROR) was dropped
+ * on a full queue. Each of those leaves an interface in a state nothing will
+ * fix by itself -- never started, never closed, or silent -- so
+ * usb_event_task power-cycles the root port once the backlog is drained,
+ * which re-enumerates everything from scratch. */
+static volatile bool s_lifecycle_overflow = false;
+
 /* Non-blocking: the senders include the HID driver's own task and, for a
- * close we start ourselves, usb_event_task -- the queue's only reader. A
- * dropped DISCONNECTED would leak the interface, so a drop is an error. */
+ * close we start ourselves, usb_event_task -- the queue's only reader. */
 static void usb_event_post(const usb_event_t *evt)
 {
     if (s_event_queue == NULL) {
@@ -126,7 +133,9 @@ static void usb_event_post(const usb_event_t *evt)
         return;
     }
     if (xQueueSend(s_event_queue, evt, 0) != pdTRUE) {
-        ESP_LOGE(TAG, "USB event queue full, dropping event %d (iface=%u)",
+        s_lifecycle_overflow = true;
+        ESP_LOGE(TAG, "USB event queue full, dropping lifecycle event %d (iface=%u) "
+                      "-- the USB port will be power-cycled to recover",
                  (int)evt->kind, (unsigned)evt->params.iface_num);
     }
 }
@@ -816,7 +825,13 @@ static void usb_on_connected(hid_host_device_handle_t handle)
          * not "unsupported" -- it is exactly what the probe watches for. */
         hid_report_protocol_t proto;
         err = hid_class_request_get_protocol(handle, &proto);
-        if (err == ESP_ERR_INVALID_RESPONSE || err == ESP_ERR_INVALID_SIZE) {
+        if (err == ESP_OK) {
+            s_probe_supported = true;
+            /* A live keyboard after (re)connect: clear failures and cycles
+             * left over from before, so a later deliberate unplug reads as
+             * an unplug and never as "did not come back" -> reboot. */
+            usb_health_on_probe(&s_health, true);
+        } else if (err == ESP_ERR_INVALID_RESPONSE || err == ESP_ERR_INVALID_SIZE) {
             s_probe_supported = false;
             /* Nothing can be judged on this keyboard; start clean so an
              * unplug later is not counted against a past cycle. */
@@ -825,10 +840,8 @@ static void usb_on_connected(hid_host_device_handle_t handle)
                           "probing disabled for it", esp_err_to_name(err));
         } else {
             s_probe_supported = true;
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "GET_PROTOCOL on connect failed: %s "
-                              "(health probing stays on)", esp_err_to_name(err));
-            }
+            ESP_LOGW(TAG, "GET_PROTOCOL on connect failed: %s "
+                          "(health probing stays on)", esp_err_to_name(err));
         }
     }
 }
@@ -895,12 +908,23 @@ static void usb_on_health_probe(void)
     } else {
         hid_report_protocol_t proto;
         esp_err_t err = hid_class_request_get_protocol(s_kb_handle, &proto);
+        /* The probe blocks (up to the control-transfer timeout). Re-read the
+         * report time now: input that arrived meanwhile proves the keyboard
+         * alive, and the policy then resets instead of counting a failure. */
+        uint32_t last_report_ms = s_last_usb_report_ms;
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "USB health probe failed: %s (failures=%u, cycles=%u)",
-                     esp_err_to_name(err), (unsigned)(s_health.fails + 1u),
-                     (unsigned)s_health.cycles);
+            if (last_report_ms != s_health.last_report_ms) {
+                ESP_LOGI(TAG, "USB health probe failed (%s) but input arrived "
+                              "during it -- keyboard is alive",
+                         esp_err_to_name(err));
+            } else {
+                ESP_LOGW(TAG, "USB health probe failed: %s (failures=%u, cycles=%u)",
+                         esp_err_to_name(err), (unsigned)(s_health.fails + 1u),
+                         (unsigned)s_health.cycles);
+            }
         }
-        action = usb_health_on_probe(&s_health, err == ESP_OK);
+        action = usb_health_on_probe_result(&s_health, err == ESP_OK,
+                                            last_report_ms);
     }
 
     switch (action) {
@@ -922,6 +946,26 @@ static void usb_on_health_probe(void)
 }
 
 /* -------------------------------------------------------------------------
+ * Lifecycle overflow: a CONNECTED, DISCONNECTED or TRANSFER_ERROR was lost.
+ *
+ * Handled only once the queue is empty, so every event that did make it in
+ * (in particular the second closes of interfaces already unplugged) is
+ * processed against live handles first. The port cycle then drops every
+ * device and makes it enumerate again, replacing whatever the lost event
+ * would have done.
+ * ------------------------------------------------------------------------- */
+static void usb_check_lifecycle_overflow(void)
+{
+    if (!s_lifecycle_overflow || uxQueueMessagesWaiting(s_event_queue) != 0) {
+        return;
+    }
+    s_lifecycle_overflow = false;
+    ESP_LOGE(TAG, "USB lifecycle event(s) were dropped on a full queue -- "
+                  "power-cycling the USB port to re-enumerate all devices");
+    cycle_root_port();
+}
+
+/* -------------------------------------------------------------------------
  * usb_event_task -- the single owner of interface lifecycle (see top).
  * ------------------------------------------------------------------------- */
 static void usb_event_task(void *arg)
@@ -932,7 +976,11 @@ static void usb_event_task(void *arg)
     usb_health_init(&s_health);
 
     while (true) {
-        if (xQueueReceive(s_event_queue, &evt, portMAX_DELAY) != pdTRUE) {
+        /* Bounded wait so a lifecycle overflow is acted on even if the
+         * backlog drained before the flag was seen. */
+        if (xQueueReceive(s_event_queue, &evt,
+                          pdMS_TO_TICKS(USB_HEALTH_POLL_MS)) != pdTRUE) {
+            usb_check_lifecycle_overflow();
             continue;
         }
 
@@ -950,6 +998,8 @@ static void usb_event_task(void *arg)
             usb_on_health_probe();
             break;
         }
+
+        usb_check_lifecycle_overflow();
     }
 }
 

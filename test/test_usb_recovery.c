@@ -190,6 +190,55 @@ void test_health_missing_keyboard_after_a_cycle_counts_as_failure(void)
     TEST_ASSERT_EQUAL(USB_HEALTH_REBOOT, usb_health_on_missing(&h));
 }
 
+void test_health_report_during_failing_probe_is_not_a_failure(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_TRUE(usb_health_should_probe(&h, 20000, 5000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe_result(&h, false, 5000));
+    TEST_ASSERT_EQUAL(1, h.fails);
+    /* the second probe times out, but a report landed while it blocked */
+    TEST_ASSERT_TRUE(usb_health_should_probe(&h, 25000, 5000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe_result(&h, false, 25100));
+    TEST_ASSERT_EQUAL(0, h.fails);
+    TEST_ASSERT_EQUAL(0, h.cycles);
+}
+
+void test_health_report_during_probe_prevents_reboot(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_TRUE(usb_health_should_probe(&h, 20000, 5000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe(&h, false));
+    /* this failure would reboot, but input arrived mid-probe */
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe_result(&h, false, 60000));
+    TEST_ASSERT_EQUAL(0, h.cycles);
+    /* and the new timestamp is now the baseline for the next check */
+    TEST_ASSERT_FALSE(usb_health_should_probe(&h, 61000, 60000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe_result(&h, false, 60000));
+    TEST_ASSERT_EQUAL(1, h.fails);
+}
+
+void test_health_probe_result_without_new_report_counts_normally(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_TRUE(usb_health_should_probe(&h, 20000, 5000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe_result(&h, false, 5000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, usb_health_on_probe_result(&h, false, 5000));
+}
+
+void test_health_ok_connect_probe_clears_past_cycles(void)
+{
+    /* reconnect after a cycle: the connect-time GET_PROTOCOL succeeded */
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    usb_health_on_probe(&h, true);
+    /* a later deliberate unplug is just an unplug, never a reboot */
+    for (int i = 0; i < 10; i++) {
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_missing(&h));
+    }
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -212,5 +261,9 @@ int main(void)
     RUN_TEST(test_health_same_report_time_keeps_counters);
     RUN_TEST(test_health_missing_keyboard_before_any_cycle_is_an_unplug);
     RUN_TEST(test_health_missing_keyboard_after_a_cycle_counts_as_failure);
+    RUN_TEST(test_health_report_during_failing_probe_is_not_a_failure);
+    RUN_TEST(test_health_report_during_probe_prevents_reboot);
+    RUN_TEST(test_health_probe_result_without_new_report_counts_normally);
+    RUN_TEST(test_health_ok_connect_probe_clears_past_cycles);
     return UNITY_END();
 }

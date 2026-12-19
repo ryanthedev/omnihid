@@ -13,6 +13,9 @@
 #define MAIN_TAG_COLLECTION  0x0A
 #define MAIN_TAG_END_COLL    0x0C
 #define GLOBAL_TAG_USAGE_PG  0x00
+#define GLOBAL_TAG_PUSH      0x0A
+#define GLOBAL_TAG_POP       0x0B
+#define GLOBAL_STACK_DEPTH   8
 #define LOCAL_TAG_USAGE      0x00
 
 static uint32_t item_value(const uint8_t *data, size_t size)
@@ -53,6 +56,11 @@ hid_desc_type_t hid_desc_classify(const uint8_t *desc, size_t len,
     unsigned depth           = 0;      /* collection nesting */
     bool     saw_mouse       = false;
     bool     saw_keyboard    = false;
+    /* Push/Pop save and restore the global state; only Usage Page matters
+     * here. Pushes beyond the stack are counted so their Pops stay paired. */
+    uint32_t page_stack[GLOBAL_STACK_DEPTH];
+    unsigned stack_top       = 0;
+    unsigned stack_overflow  = 0;
 
     size_t pos = 0;
     while (desc != NULL && pos < len) {
@@ -90,6 +98,18 @@ hid_desc_type_t hid_desc_classify(const uint8_t *desc, size_t len,
             if (!have_first_page) {
                 have_first_page = true;
                 first_page = (uint16_t)value;
+            }
+        } else if (type == ITEM_TYPE_GLOBAL && tag == GLOBAL_TAG_PUSH) {
+            if (stack_top < GLOBAL_STACK_DEPTH) {
+                page_stack[stack_top++] = usage_page;
+            } else {
+                stack_overflow++;
+            }
+        } else if (type == ITEM_TYPE_GLOBAL && tag == GLOBAL_TAG_POP) {
+            if (stack_overflow > 0) {
+                stack_overflow--;   /* its state was never saved */
+            } else if (stack_top > 0) {
+                usage_page = page_stack[--stack_top];
             }
         } else if (type == ITEM_TYPE_LOCAL && tag == LOCAL_TAG_USAGE) {
             have_usage     = true;

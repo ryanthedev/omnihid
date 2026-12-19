@@ -84,6 +84,19 @@ usb_health_action_t usb_health_on_probe(usb_health_t *h, bool ok)
     return USB_HEALTH_CYCLE;
 }
 
+usb_health_action_t usb_health_on_probe_result(usb_health_t *h, bool ok,
+                                               uint32_t last_report_ms)
+{
+    if (last_report_ms != h->last_report_ms) {
+        /* A report arrived during the probe: the bus is alive. */
+        h->last_report_ms = last_report_ms;
+        h->fails = 0;
+        h->cycles = 0;
+        return USB_HEALTH_NONE;
+    }
+    return usb_health_on_probe(h, ok);
+}
+
 usb_health_action_t usb_health_on_missing(usb_health_t *h)
 {
     if (h->cycles == 0) {
