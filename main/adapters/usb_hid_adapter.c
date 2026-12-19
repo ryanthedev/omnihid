@@ -40,6 +40,12 @@
  *   HID background task callback (DISCONNECTED) releases held keys/buttons
  *   immediately, then posts to usb_event_task, which closes the handle.
  *
+ * Queue overflow:
+ *   A lifecycle event dropped on a full queue sets s_lifecycle_overflow. Once
+ *   the backlog drains, usb_event_task makes the second close of any
+ *   interface whose DISCONNECTED was dropped, then power-cycles the root port
+ *   so every attached device re-enumerates.
+ *
  * Host channels:
  *   The ESP32-S3's DWC2 controller has 8 host channels and each started
  *   interface holds one. Non-boot ("NONE") interfaces are only started when
@@ -124,6 +130,18 @@ static QueueHandle_t s_event_queue = NULL;
  * which re-enumerates everything from scratch. */
 static volatile bool s_lifecycle_overflow = false;
 
+/* Interfaces whose DISCONNECTED was among the dropped events. The driver
+ * parks such an interface in WAIT_USER_DELETION until our second
+ * hid_host_device_close(); after an unplug its device is already gone, so a
+ * port cycle never touches it again (hid_host.c, hid_host_device_close_impl).
+ * The overflow handler makes those closes itself. Sized like the queue: one
+ * full queue's worth of drops. Guarded by s_lost_close_mux (written by the
+ * HID driver task and usb_event_task, drained by usb_event_task). */
+#define USB_LOST_CLOSE_MAX USB_EVENT_QUEUE_LEN
+static hid_host_device_handle_t s_lost_close[USB_LOST_CLOSE_MAX];
+static size_t s_lost_close_count = 0;
+static portMUX_TYPE s_lost_close_mux = portMUX_INITIALIZER_UNLOCKED;
+
 /* Non-blocking: the senders include the HID driver's own task and, for a
  * close we start ourselves, usb_event_task -- the queue's only reader. */
 static void usb_event_post(const usb_event_t *evt)
@@ -133,6 +151,19 @@ static void usb_event_post(const usb_event_t *evt)
         return;
     }
     if (xQueueSend(s_event_queue, evt, 0) != pdTRUE) {
+        if (evt->kind == USB_EVT_DISCONNECTED) {
+            bool kept = false;
+            taskENTER_CRITICAL(&s_lost_close_mux);
+            if (s_lost_close_count < USB_LOST_CLOSE_MAX) {
+                s_lost_close[s_lost_close_count++] = evt->handle;
+                kept = true;
+            }
+            taskEXIT_CRITICAL(&s_lost_close_mux);
+            if (!kept) {
+                ESP_LOGE(TAG, "lost-close list full: iface %u cannot be freed "
+                              "until reboot", (unsigned)evt->params.iface_num);
+            }
+        }
         s_lifecycle_overflow = true;
         ESP_LOGE(TAG, "USB event queue full, dropping lifecycle event %d (iface=%u) "
                       "-- the USB port will be power-cycled to recover",
@@ -962,6 +993,34 @@ static void usb_check_lifecycle_overflow(void)
     s_lifecycle_overflow = false;
     ESP_LOGE(TAG, "USB lifecycle event(s) were dropped on a full queue -- "
                   "power-cycling the USB port to re-enumerate all devices");
+
+    /* First the second closes the dropped DISCONNECTEDs owed: nothing else
+     * will ever free those interfaces. Each one is in WAIT_USER_DELETION, so
+     * this close only removes it from the driver's list. */
+    while (true) {
+        hid_host_device_handle_t handle = NULL;
+        taskENTER_CRITICAL(&s_lost_close_mux);
+        if (s_lost_close_count > 0) {
+            handle = s_lost_close[--s_lost_close_count];
+        }
+        taskEXIT_CRITICAL(&s_lost_close_mux);
+        if (handle == NULL) {
+            break;
+        }
+        if (handle == s_kb_handle) {
+            s_kb_handle = NULL;
+            s_kb_lost = false;
+        }
+        esp_err_t err = hid_host_device_close(handle);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "close of dropped-DISCONNECTED iface failed: %s",
+                     esp_err_to_name(err));
+        }
+    }
+
+    /* Then the cycle: replaces any dropped CONNECTED (never started) or
+     * TRANSFER_ERROR (silent IN pipe) by dropping and re-enumerating every
+     * device still attached. */
     cycle_root_port();
 }
 
