@@ -46,4 +46,6 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot);
  */
 void ble_hid_adapter_forget_current_target(void);
 
+void ble_hid_adapter_log_diag(void);
+
 #endif /* BLE_HID_ADAPTER_H */

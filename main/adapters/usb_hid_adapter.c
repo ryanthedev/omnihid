@@ -53,6 +53,7 @@
  *   vendor raw HID, consumer control and the like are closed again at once.
  */
 #include "adapters/usb_hid_adapter.h"
+#include <inttypes.h>
 
 #include <string.h>
 #include <stdbool.h>
@@ -67,6 +68,8 @@
 #include "usb/hid_host.h"
 #include "usb/hid_usage_keyboard.h"
 
+/* Parse the USB usage enum before the project's HID_KEY_* macros. */
+#include "adapters/ble_hid_adapter.h"
 #include "core/hid_bridge.h"
 #include "core/hid_event.h"
 #include "core/mouse_settings.h"
@@ -106,6 +109,7 @@ typedef enum {
     USB_EVT_CONNECTED,       /* driver: a new HID interface appeared */
     USB_EVT_DISCONNECTED,    /* interface: first close done, second one due */
     USB_EVT_TRANSFER_ERROR,  /* interface: IN transfer failed, not resubmitted */
+    USB_EVT_DIAG_RECOVER,    /* BOOT button: snapshot before cycling */
     USB_EVT_HEALTH_PROBE,    /* watchdog: report stream idle, check the keyboard */
 } usb_evt_kind_t;
 
@@ -207,7 +211,7 @@ static volatile bool s_probe_pending = false;
 /* Runtime health policy state; owned by usb_event_task. */
 static usb_health_t s_health;
 
-#define USB_HEALTH_POLL_MS 5000
+#define USB_HEALTH_POLL_MS 2000
 
 /* -------------------------------------------------------------------------
  * Mouse sensor-glitch filter (jerk-based spike suppression).
@@ -734,6 +738,51 @@ static void cycle_root_port(void)
     }
 }
 
+/* A pre-cycle report unseen by the watchdog must not clear this cycle. */
+static void cycle_after_fault(void)
+{
+    s_health.last_report_ms = s_last_usb_report_ms;
+    usb_health_record_cycle(&s_health);
+    cycle_root_port();
+}
+
+void usb_hid_adapter_trigger_diag_recover(void)
+{
+    const usb_event_t evt = { .kind = USB_EVT_DIAG_RECOVER };
+    if (!s_event_queue || xQueueSend(s_event_queue, &evt, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGE(TAG, "Cannot queue manual USB recovery");
+    }
+}
+
+static void usb_on_diag_recover(void)
+{
+    ESP_LOGW(TAG, "=== MANUAL DIAGNOSTIC DUMP (BOOT button) ===");
+    uint32_t last = s_last_usb_report_ms;
+    uint64_t uptime = esp_timer_get_time() / 1000;
+    ESP_LOGI(TAG, "uptime_ms=%" PRIu64 " ms_since_last_usb_report=%" PRIu32,
+             uptime, (uint32_t)uptime - last);
+    usb_host_lib_info_t info;
+    esp_err_t err = usb_host_lib_info(&info);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "USB devices on bus=%d", info.num_devices);
+    } else {
+        ESP_LOGE(TAG, "USB bus query failed: %s", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "kb handle=%p lost=%d probe_supported=%d health fails=%u cycles=%u",
+             (void *)s_kb_handle, s_kb_lost, s_probe_supported, s_health.fails, s_health.cycles);
+    ble_hid_adapter_log_diag();
+    if (s_kb_handle && !s_kb_lost) {
+        hid_report_protocol_t proto;
+        err = hid_class_request_get_protocol(s_kb_handle, &proto);
+        ESP_LOGI(TAG, "GET_PROTOCOL=%s protocol=%d", esp_err_to_name(err),
+                 err == ESP_OK ? (int)proto : -1);
+    } else {
+        ESP_LOGW(TAG, "GET_PROTOCOL unavailable: keyboard missing");
+    }
+    ESP_LOGW(TAG, "=== END DIAGNOSTIC DUMP | cycling USB root port ===");
+    cycle_after_fault();
+}
+
 /* Close an interface usb_event_task opened, outside an unplug. The driver
  * calls our DISCONNECTED callback from inside this close (on this task), and
  * that callback queues the second close. */
@@ -917,7 +966,7 @@ static void usb_on_transfer_error(const usb_event_t *evt)
     ESP_LOGE(TAG, "iface %u restart failed (stop=%s start=%s) -- power-cycling the USB port",
              (unsigned)evt->params.iface_num, esp_err_to_name(stop),
              stop == ESP_OK ? esp_err_to_name(start) : "skipped");
-    cycle_root_port();
+    cycle_after_fault();
 }
 
 /* -------------------------------------------------------------------------
@@ -939,6 +988,9 @@ static void usb_on_health_probe(void)
     } else {
         hid_report_protocol_t proto;
         esp_err_t err = hid_class_request_get_protocol(s_kb_handle, &proto);
+        if (s_kb_lost) {
+            return;  /* unplugged while GET_PROTOCOL blocked */
+        }
         /* The probe blocks (up to the control-transfer timeout). Re-read the
          * report time now: input that arrived meanwhile proves the keyboard
          * alive, and the policy then resets instead of counting a failure. */
@@ -1052,6 +1104,9 @@ static void usb_event_task(void *arg)
             break;
         case USB_EVT_TRANSFER_ERROR:
             usb_on_transfer_error(&evt);
+            break;
+        case USB_EVT_DIAG_RECOVER:
+            usb_on_diag_recover();
             break;
         case USB_EVT_HEALTH_PROBE:
             usb_on_health_probe();

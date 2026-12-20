@@ -145,7 +145,17 @@ notches and bounds the carry. The carry cap is what makes a runaway impossible:
 a stream of legitimate detents never leaves more than one notch's worth banked,
 so no single corrupt report can buy seconds of scrolling to pay out afterwards.
 
+## BOOT button recovery
+
+While OmniHID is running, press and release **BOOT** (GPIO 0) in under 1.5 seconds
+to log USB and BLE state and a live keyboard GET_PROTOCOL probe over serial.
+OmniHID then cycles the USB root port so devices re-enumerate. If the keyboard
+stays missing, the watchdog can escalate to a reboot. Hold BOOT for 1.5 seconds
+or longer to restart the board directly.
+
 ## Building and flashing
+
+Use ESP-IDF v5.5.7 for the ESP32-S3.
 
 **This machine's Homebrew Python installs are broken** (`pyexpat` fails to load
 because it links against a `libexpat` older than the symbols it needs, which
@@ -156,18 +166,19 @@ pointed at it:
 
 ```sh
 export PATH=/usr/bin:$PATH
-export IDF_PYTHON_ENV_PATH=~/.espressif/python_env/idf5.3_py3.13_env
+export IDF_PYTHON_ENV_PATH=~/.espressif/python_env/idf5.5_py3.13_env
 source ~/esp/esp-idf/export.sh
+idf.py build
 idf.py -p /dev/cu.wchusbserial5C381872461 flash
 ```
 
 If that environment is ever lost, rebuild it without touching Homebrew:
 
 ```sh
-uv venv --clear --python 3.13 ~/.espressif/python_env/idf5.3_py3.13_env
-uv pip install --python ~/.espressif/python_env/idf5.3_py3.13_env/bin/python \
+uv venv --clear --python 3.13 ~/.espressif/python_env/idf5.5_py3.13_env
+uv pip install --python ~/.espressif/python_env/idf5.5_py3.13_env/bin/python \
   -r ~/esp/esp-idf/tools/requirements/requirements.core.txt \
-  -c ~/.espressif/espidf.constraints.v5.3.txt
+  -c ~/.espressif/espidf.constraints.v5.5.txt
 ```
 
 ## Tests
@@ -197,7 +208,7 @@ deleted to keep the set under 100MB — weeks of normal use, since the board is
 silent while idle.
 
 ```sh
-PY=~/.espressif/python_env/idf5.3_py3.13_env/bin/python
+PY=~/.espressif/python_env/idf5.5_py3.13_env/bin/python
 $PY tools/serial_log.py start
 $PY tools/serial_log.py mark "clicked Connect on the MacBook"
 $PY tools/serial_log.py stop      # before flashing, keyview, or idf.py monitor

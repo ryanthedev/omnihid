@@ -97,8 +97,13 @@ add_executable(test_nvs_bond_manager test_nvs_bond_manager.c)
 target_include_directories(test_nvs_bond_manager PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES})
 target_link_libraries(test_nvs_bond_manager PRIVATE unity)
 
+add_executable(test_boot_button test_boot_button.c)
+target_include_directories(test_boot_button PRIVATE ${CORE_INCLUDES})
+target_link_libraries(test_boot_button PRIVATE unity)
+
 # Convenience target: run all tests
 add_custom_target(run_tests
+    COMMAND test_boot_button
     COMMAND test_target_switcher
     COMMAND test_settings
     COMMAND test_scroll_filter
@@ -107,6 +112,6 @@ add_custom_target(run_tests
     COMMAND test_nvs_bond_manager
     COMMAND test_usb_recovery
     COMMAND test_hid_desc_filter
-    DEPENDS test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter
+    DEPENDS test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter
     COMMENT "Running all omnihid tests"
 )

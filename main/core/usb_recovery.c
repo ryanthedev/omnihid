@@ -63,6 +63,14 @@ bool usb_health_should_probe(usb_health_t *h, uint32_t now_ms,
     return usb_health_is_idle(now_ms, last_report_ms);
 }
 
+void usb_health_record_cycle(usb_health_t *h)
+{
+    if (h->cycles < USB_HEALTH_MAX_CYCLES) {
+        h->cycles++;
+    }
+    h->fails = 0;
+}
+
 usb_health_action_t usb_health_on_probe(usb_health_t *h, bool ok)
 {
     if (ok) {
@@ -79,8 +87,7 @@ usb_health_action_t usb_health_on_probe(usb_health_t *h, bool ok)
     if (h->cycles >= USB_HEALTH_MAX_CYCLES) {
         return USB_HEALTH_REBOOT;
     }
-    h->cycles++;
-    h->fails = 0;
+    usb_health_record_cycle(h);
     return USB_HEALTH_CYCLE;
 }
 

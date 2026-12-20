@@ -39,6 +39,9 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # USB Hub support (required for powered hub between ESP32 and keyboard)
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
 
+# Favor the DWC2 RX FIFO for keyboard and trackball IN traffic
+CONFIG_USB_HOST_HW_BUFFER_BIAS_IN=y
+
 # Logging
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 

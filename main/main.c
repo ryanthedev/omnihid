@@ -18,7 +18,11 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_log.h"
+#include "core/boot_button.h"
 #include "nvs_flash.h"
 
 #include "adapters/ble_hid_adapter.h"
@@ -136,6 +140,27 @@ static void on_diag_changed(bool enabled, void *ctx)
     ESP_LOGW(TAG, "=== DIAGNOSTICS %s ===", enabled ? "ON" : "OFF");
 }
 
+static void boot_button_task(void *arg)
+{
+    boot_button_t button = {0};
+    for (;;) {
+        bool down = gpio_get_level(GPIO_NUM_0) == 0;
+        uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+        switch (boot_button_poll(&button, down, now)) {
+        case BOOT_RECOVER:
+            usb_hid_adapter_trigger_diag_recover();
+            break;
+        case BOOT_RESTART:
+            ESP_LOGW(TAG, "BOOT long press -- restarting");
+            esp_restart();
+            break;
+        case BOOT_NONE:
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
 void app_main(void)
 {
     /* NimBLE logs two INFO lines per notify -- at mouse report rate that is a
@@ -193,6 +218,16 @@ void app_main(void)
 
     /* Step 7: Init USB Host HID adapter */
     usb_hid_adapter_init();
+
+    const gpio_config_t boot = {
+        .pin_bit_mask = 1ULL << GPIO_NUM_0,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&boot));
+    BaseType_t created = xTaskCreatePinnedToCore(boot_button_task, "boot_button",
+                                                3072, NULL, 2, NULL, 1);
+    ESP_ERROR_CHECK(created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 
     ESP_LOGI(TAG, "OmniHID ready — slot %u, BLE advertising + USB Host active",
              active_slot);

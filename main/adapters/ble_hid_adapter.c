@@ -344,6 +344,20 @@ static esp_timer_handle_t s_mouse_flush_timer = NULL;
  * and the drain timer emptying it -- so every access is serialised. */
 static SemaphoreHandle_t s_mouse_lock = NULL;
 
+void ble_hid_adapter_log_diag(void)
+{
+    if (xSemaphoreTake(s_mouse_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGE(TAG, "BLE snapshot unavailable: mouse lock timed out (slot=%u)", s_active_slot);
+        return;
+    }
+    const uint16_t handle = s_conn_handle;
+    const uint16_t interval = s_conn_itvl_ms;
+    const bool backoff = s_tx_backoff;
+    xSemaphoreGive(s_mouse_lock);
+    ESP_LOGI(TAG, "BLE connected=%d conn_handle=%u conn_itvl_ms=%u tx_backoff=%d slot=%u",
+             handle != BLE_HS_CONN_HANDLE_NONE, handle, interval, backoff, s_active_slot);
+}
+
 static inline int32_t clamp_i32(int32_t v, int32_t lim)
 {
     if (v >  lim) return  lim;

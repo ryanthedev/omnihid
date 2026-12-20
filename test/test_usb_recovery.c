@@ -96,9 +96,9 @@ static usb_health_action_t fail_until_action(void)
     return a;
 }
 
-void test_health_idle_threshold_is_ten_seconds(void)
+void test_health_idle_threshold_is_three_seconds(void)
 {
-    TEST_ASSERT_EQUAL(10000, USB_HEALTH_IDLE_MS);
+    TEST_ASSERT_EQUAL(3000, USB_HEALTH_IDLE_MS);
     TEST_ASSERT_FALSE(usb_health_is_idle(5000 + USB_HEALTH_IDLE_MS - 1, 5000));
     TEST_ASSERT_TRUE(usb_health_is_idle(5000 + USB_HEALTH_IDLE_MS, 5000));
 }
@@ -239,9 +239,25 @@ void test_health_ok_connect_probe_clears_past_cycles(void)
     }
 }
 
+void test_external_cycle_escalates_if_keyboard_stays_missing(void)
+{
+    usb_health_init(&h);
+    usb_health_on_probe(&h, false);
+    usb_health_record_cycle(&h);
+    TEST_ASSERT_EQUAL(1, h.cycles);
+    TEST_ASSERT_EQUAL(0, h.fails);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_missing(&h));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, usb_health_on_missing(&h));
+    usb_health_record_cycle(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_MAX_CYCLES, h.cycles);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_missing(&h));
+    TEST_ASSERT_EQUAL(USB_HEALTH_REBOOT, usb_health_on_missing(&h));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_external_cycle_escalates_if_keyboard_stays_missing);
     RUN_TEST(test_keyboard_arriving_finishes_without_a_cycle);
     RUN_TEST(test_hub_without_keyboard_is_given_the_full_wait);
     RUN_TEST(test_hub_without_keyboard_after_the_wait_cycles_the_port);
@@ -250,7 +266,7 @@ int main(void)
     RUN_TEST(test_keyboard_plugged_in_late_gets_a_fresh_wait);
     RUN_TEST(test_gives_up_once_after_the_last_attempt_then_stops);
     RUN_TEST(test_clock_wraparound_does_not_cycle_early);
-    RUN_TEST(test_health_idle_threshold_is_ten_seconds);
+    RUN_TEST(test_health_idle_threshold_is_three_seconds);
     RUN_TEST(test_health_idle_survives_clock_wraparound);
     RUN_TEST(test_health_one_failed_probe_does_nothing);
     RUN_TEST(test_health_two_failed_probes_cycle_the_port);

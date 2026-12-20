@@ -36,4 +36,6 @@
  */
 void usb_hid_adapter_init(void);
 
+void usb_hid_adapter_trigger_diag_recover(void);
+
 #endif /* USB_HID_ADAPTER_H */

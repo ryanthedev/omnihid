@@ -74,7 +74,7 @@ usb_recovery_action_t usb_recovery_poll(usb_recovery_t *r, uint32_t now_ms,
  *
  * Owned by a single task; no locking.
  * ========================================================================= */
-#define USB_HEALTH_IDLE_MS       10000
+#define USB_HEALTH_IDLE_MS       3000
 #define USB_HEALTH_PROBE_FAILS   2
 #define USB_HEALTH_MAX_CYCLES    2
 
@@ -102,6 +102,9 @@ bool usb_health_is_idle(uint32_t now_ms, uint32_t last_report_ms);
  */
 bool usb_health_should_probe(usb_health_t *h, uint32_t now_ms,
                              uint32_t last_report_ms);
+
+/* Account for a runtime cycle, including recovery outside the probe loop. */
+void usb_health_record_cycle(usb_health_t *h);
 
 /* Feed one probe result. */
 usb_health_action_t usb_health_on_probe(usb_health_t *h, bool ok);
