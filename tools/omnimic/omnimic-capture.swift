@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 
 @main
@@ -17,6 +18,12 @@ struct Capture {
                 let now = DispatchTime.now().uptimeNanoseconds
                 if deadline > now { usleep(UInt32((deadline-now)/1000)) }
             }
+        }
+        if options.name == nil {
+            var key = address(kAudioHardwarePropertyDefaultInputDevice)
+            check(AudioObjectAddPropertyListenerBlock(systemID, &key, .global()) { _, _ in
+                exit(0) // Router immediately reopens the new default input.
+            }, "watch default microphone")
         }
         record(uid: device(options.name, input: true))
     }

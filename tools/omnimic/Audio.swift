@@ -124,6 +124,7 @@ private var sum = 0.0
 private var peak = 0.0
 
 func record(uid: String, seconds: Double? = nil) -> Never {
+    if let seconds = seconds { limit = max(1, Int(seconds*48000)) }
     switch AVCaptureDevice.authorizationStatus(for: .audio) {
     case .authorized:
         break
@@ -131,24 +132,18 @@ func record(uid: String, seconds: Double? = nil) -> Never {
         let timeout = DispatchWorkItem { fail("Timed out waiting for microphone permission") }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
         AVCaptureDevice.requestAccess(for: .audio) { granted in
-            guard granted else { fail("Microphone permission denied for this session") }
+            guard granted else { fail("macOS Microphone (TCC) permission denied for this session") }
             timeout.cancel()
             DispatchQueue.main.async { beginRecording(uid: uid, seconds: seconds) }
         }
         dispatchMain()
     default:
-        fail("Microphone access denied or restricted. Check Privacy & Security > Microphone")
+        fail("Microphone (TCC) access denied or restricted. Check Privacy & Security > Microphone")
     }
     beginRecording(uid: uid, seconds: seconds)
 }
 
 private func beginRecording(uid: String, seconds: Double?) -> Never {
-    if let seconds = seconds {
-        limit = max(1, Int(seconds*48000))
-        DispatchQueue.global().asyncAfter(deadline: .now() + seconds + 5) {
-            fail("Recording timed out. Check input and microphone permissions")
-        }
-    }
     var stream = format(1)
     var queue: AudioQueueRef?
     check(AudioQueueNewInput(&stream, { _, q, b, _, _, _ in

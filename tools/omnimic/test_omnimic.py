@@ -1,4 +1,7 @@
 import asyncio
+import os
+import signal
+import json
 import sys
 from unittest.mock import patch
 import math
@@ -27,6 +30,7 @@ class RouterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             link = Path(tmp) / "latest.log"
             tail = m.Tail(link)
+            self.addCleanup(tail.close)
             self.assertIsNone(tail.poll())
             for i in (1, 2):
                 path = Path(tmp) / str(i)
@@ -38,6 +42,83 @@ class RouterTests(unittest.TestCase):
                     f.write("0\n")
                 self.assertEqual(tail.poll(), 0)
                 self.assertIsNone(tail.poll())
+
+    def test_rotation_drains_old_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "latest.log"
+            path.write_text("booting into slot 1\n")
+            tail = m.Tail(path)
+            self.addCleanup(tail.close)
+            self.assertEqual(tail.poll(), 1)
+            with path.open("a") as old:
+                path.unlink()
+                old.write("switching slot 1 -> 0\nbooting into slot 2")
+            path.write_text("starting\n")
+            self.assertEqual(tail.poll(), 0)
+
+    def test_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.chmod(0o755)
+            with patch.multiple(m, DIR=root, CONFIG=root / "config.json"):
+                for slot in ([], {}, {"name": [], "ssh": None}, {"name": "a", "ssh": 1}):
+                    m.CONFIG.write_text(json.dumps({"slots": {"1": slot}}))
+                    with self.assertRaises(ValueError):
+                        m.config()
+                self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+
+    def test_install_waits_for_bootout(self):
+        info = b'{"SPHardwareDataType":[{"machine_name":"Mac Studio"}]}'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "build"), \
+                patch.multiple(m, LINK=Path(tmp)/"link", PLIST=Path(tmp)/"agent.plist"), \
+                patch.object(subprocess, "check_output", return_value=info), \
+                patch.object(subprocess, "run") as run:
+            run.side_effect = [subprocess.CompletedProcess([], code) for code in (0, 0, 0, 1, 0)]
+            m.agent("install")
+            self.assertEqual([call.args[0][1] for call in run.call_args_list],
+                             ["print", "bootout", "print", "print", "bootstrap"])
+            run.side_effect = None
+            run.return_value = subprocess.CompletedProcess([], 0)
+            with patch.object(m.time, "monotonic", side_effect=[0, 5]):
+                with self.assertRaisesRegex(RuntimeError, "timed out unloading"):
+                    m.agent("install")
+            self.assertEqual(run.call_args.args[0][1], "print")
+
+    def test_default_capture_reopens_immediately(self):
+        async def exercise():
+            queue = asyncio.Queue(3)
+            state = m.State(m.DEFAULT)
+            state.slot = 0
+            task = asyncio.create_task(m.capture(state, {0: queue}))
+            try:
+                self.assertEqual(await asyncio.wait_for(queue.get(), 2), b"x"*960)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "ROOT", Path(tmp)):
+            script = Path(tmp) / "build/omnimic-capture"
+            script.parent.mkdir()
+            script.write_text("""#!/bin/sh
+if mkdir "$0.first" 2>/dev/null; then exit 0; fi
+printf '%0960d' 0 | tr 0 x
+exec sleep 10
+""")
+            script.chmod(0o700)
+            asyncio.run(exercise())
+
+    def test_missing_capture(self):
+        async def exercise():
+            queue = asyncio.Queue(3)
+            state = m.State(m.DEFAULT)
+            state.slot = 0
+            task = asyncio.create_task(m.capture(state, {0: queue}))
+            try:
+                self.assertEqual(await asyncio.wait_for(queue.get(), 1), m.SILENCE)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "ROOT", Path(tmp)):
+            asyncio.run(exercise())
 
     def test_gate(self):
         state = m.State(m.DEFAULT)
@@ -67,12 +148,15 @@ class RouterTests(unittest.TestCase):
             path = tmp / "received"
             script = tmp / "ssh.py"
             script.write_text("""
-import sys
+import sys, os
 from pathlib import Path
 path = Path(sys.argv[1])
+path.with_suffix(".pid").write_text(str(os.getpid()))
 print("ready", flush=True)
 with path.open("ab") as f:
     f.write(sys.stdin.buffer.read(960))
+    f.flush()
+    sys.stdin.buffer.read()
 """)
             async def received(size):
                 while not path.exists() or path.stat().st_size < size:
@@ -83,6 +167,8 @@ with path.open("ab") as f:
                 try:
                     await queue.put(b"a"*960)
                     await asyncio.wait_for(received(960), 3)
+                    pid = int(path.with_suffix(".pid").read_text())
+                    os.kill(pid, signal.SIGKILL)
                     state.command("mute")
                     for _ in range(300):
                         if path.stat().st_size >= 1920:
@@ -90,6 +176,7 @@ with path.open("ab") as f:
                         if not queue.full():
                             await queue.put(b"b"*960)
                         await asyncio.sleep(0.02)
+                    self.assertNotEqual(pid, int(path.with_suffix(".pid").read_text()))
                     self.assertEqual(path.read_bytes(), b"a"*960 + m.SILENCE)
                 finally:
                     task.cancel()

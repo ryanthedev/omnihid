@@ -14,9 +14,10 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Optional, TypedDict
+from typing import BinaryIO, Iterator, Optional, TypedDict
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path.home()
@@ -57,13 +58,20 @@ DEFAULT: Config = {
 
 def config() -> Config:
     DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    DIR.chmod(0o700)
     if not CONFIG.exists():
         with CONFIG.open("x") as file:
             json.dump(DEFAULT, file, indent=2)
     cfg = copy.deepcopy(DEFAULT)
-    cfg.update(json.loads(CONFIG.read_text()))
+    data = json.loads(CONFIG.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("slots", {}), dict):
+        raise ValueError("expected a config object with a slots mapping")
+    cfg.update(data)
     names = set()
     for key, slot in cfg["slots"].items():
+        if (not isinstance(slot, dict) or not isinstance(slot.get("name"), str)
+                or "ssh" not in slot or (slot["ssh"] is not None and not isinstance(slot["ssh"], str))):
+            raise ValueError(f"slot {key} requires a string name and string or null ssh")
         if not re.fullmatch("[0-3]", key) or not slot["name"] or slot["name"] in names:
             raise ValueError("invalid or duplicate slot")
         names.add(slot["name"])
@@ -87,28 +95,45 @@ class Tail:
         self.path = path
         self.identity: Optional[tuple[int, int]] = None
         self.offset = 0
+        self.file: Optional[BinaryIO] = None
+
+    def close(self) -> None:
+        if self.file:
+            self.file.close()
+            self.file = None
+
+    def drain(self) -> Optional[int]:
+        if self.file is None:
+            return None
+        if os.fstat(self.file.fileno()).st_size < self.offset:
+            self.offset = 0
+        self.file.seek(self.offset)
+        last = None
+        for line in self.file:
+            if not line.endswith(b"\n"):
+                break
+            self.offset += len(line)
+            slot = parse_slot(line.decode(errors="replace"))
+            if slot is not None:
+                last = slot
+        return last
 
     def poll(self) -> Optional[int]:
         try:
-            file = self.path.open("rb")
+            stat = self.path.stat()
+            if self.file and self.identity == (stat.st_dev, stat.st_ino):
+                return self.drain()
+            new = self.path.open("rb")
         except FileNotFoundError:
-            return None
-        last = None
-        with file:
-            stat = os.fstat(file.fileno())
-            identity = stat.st_dev, stat.st_ino
-            if identity != self.identity or stat.st_size < self.offset:
-                self.identity = identity
-                self.offset = 0
-            file.seek(self.offset)
-            for line in file:
-                if not line.endswith(b"\n"):
-                    break
-                self.offset += len(line)
-                slot = parse_slot(line.decode(errors="replace"))
-                if slot is not None:
-                    last = slot
-        return last
+            return self.drain()
+        old_slot = self.drain()
+        self.close()
+        self.file = new
+        stat = os.fstat(new.fileno())
+        self.identity = stat.st_dev, stat.st_ino
+        self.offset = 0
+        new_slot = self.drain()
+        return old_slot if new_slot is None else new_slot
 
 
 class State:
@@ -232,7 +257,11 @@ async def capture(state: State, queues: dict[int, asyncio.Queue[bytes]],
     try:
         while True:
             if proc is None and loop.time() >= retry:
-                proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE)
+                try:
+                    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE)
+                except FileNotFoundError as exc:
+                    print("capture unavailable:", exc, file=sys.stderr)
+                    retry = loop.time() + 3
             if proc:
                 assert proc.stdout
                 try:
@@ -240,8 +269,15 @@ async def capture(state: State, queues: dict[int, asyncio.Queue[bytes]],
                                                    3 if state.capturing else 35)
                     state.capturing = True
                 except (asyncio.IncompleteReadError, asyncio.TimeoutError) as exc:
-                    print("capture unavailable:", repr(exc), file=sys.stderr)
                     state.capturing = False
+                    if isinstance(exc, asyncio.IncompleteReadError) and not device and not tone:
+                        try:
+                            if await asyncio.wait_for(proc.wait(), 0.5) == 0:
+                                proc = None
+                                continue
+                        except asyncio.TimeoutError:
+                            print("capture hung after EOF", file=sys.stderr)
+                    print("capture unavailable:", repr(exc), file=sys.stderr)
                     await cleanup(proc)
                     proc = None
                     retry = loop.time() + 3
@@ -260,11 +296,14 @@ async def capture(state: State, queues: dict[int, asyncio.Queue[bytes]],
 
 async def follow(state: State) -> None:
     tail = Tail(Path(state.cfg["log_path"]).expanduser())
-    while True:
-        slot = tail.poll()
-        if slot is not None:
-            state.slot = slot
-        await asyncio.sleep(0.05)
+    try:
+        while True:
+            slot = tail.poll()
+            if slot is not None:
+                state.slot = slot
+            await asyncio.sleep(0.05)
+    finally:
+        tail.close()
 
 
 @contextmanager
@@ -404,6 +443,11 @@ def agent(action: str) -> None:
             KeepAlive=True, RunAtLoad=True, StandardErrorPath=str(DIR / "router.log"))))
     if loaded and action in ("stop", "uninstall", "install"):
         subprocess.run(["launchctl", "bootout", service], check=True)
+        deadline = time.monotonic() + 5
+        while subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"timed out unloading {service}")
+            time.sleep(0.1)
     if action == "uninstall":
         PLIST.unlink(missing_ok=True)
         if LINK.is_symlink() and LINK.resolve().name == "omnimic.py":

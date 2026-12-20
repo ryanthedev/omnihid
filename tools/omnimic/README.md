@@ -38,3 +38,13 @@ Lock and mute are in memory and reset on restart. Routing starts silent until
 a slot is known. The last observed slot persists during log rotation or if the
 logger stops. Unknown slots and missing microphones send silence. The router
 retries failed capture and SSH sessions independently.
+
+With the default input, a macOS input change triggers immediate capture
+restart. Failed starts retry every three seconds. Each sink keeps up to six
+10 ms frames of incoming audio, drops the oldest on overflow, and plays
+silence on underrun. The 60 ms limit covers the sink buffer only. SSH and
+CoreAudio can add latency.
+
+The recording probe allows the requested duration plus three seconds,
+including microphone authorization. If the first probe times out, check
+System Settings → Privacy & Security → Microphone on the remote and retry.
