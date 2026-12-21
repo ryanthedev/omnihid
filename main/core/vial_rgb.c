@@ -40,6 +40,11 @@ vial_rgb_state_t vial_rgb_slot_flash_state(uint8_t slot)
     static const uint8_t hues[] = {170, 85, 28, 205};
     return (vial_rgb_state_t){
         .mode = VIALRGB_EFFECT_SOLID_COLOR, .speed = 128,
-        .hue = hues[slot % 4], .sat = 255, .val = 200,
+        .hue = hues[slot % 4], .sat = 255, .val = 255,
     };
+}
+
+vial_rgb_state_t vial_rgb_off_state(void)
+{
+    return (vial_rgb_state_t){.mode = VIALRGB_EFFECT_OFF};
 }

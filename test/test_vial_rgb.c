@@ -47,8 +47,18 @@ static void colors(void)
         TEST_ASSERT_EQUAL_UINT8(128, s.speed);
         TEST_ASSERT_EQUAL_UINT8(hues[i % 4], s.hue);
         TEST_ASSERT_EQUAL_UINT8(255, s.sat);
-        TEST_ASSERT_EQUAL_UINT8(200, s.val);
+        TEST_ASSERT_EQUAL_UINT8(255, s.val);
     }
+}
+
+static void off(void)
+{
+    const vial_rgb_state_t state = vial_rgb_off_state();
+    TEST_ASSERT_EQUAL_UINT16(0, state.mode);
+    TEST_ASSERT_EQUAL_UINT8(0, state.speed);
+    TEST_ASSERT_EQUAL_UINT8(0, state.hue);
+    TEST_ASSERT_EQUAL_UINT8(0, state.sat);
+    TEST_ASSERT_EQUAL_UINT8(0, state.val);
 }
 
 int main(void)
@@ -57,5 +67,6 @@ int main(void)
     RUN_TEST(packets);
     RUN_TEST(replies);
     RUN_TEST(colors);
+    RUN_TEST(off);
     return UNITY_END();
 }

@@ -26,3 +26,4 @@ void vial_rgb_build_get_mode(uint8_t pkt[VIAL_RGB_PACKET_SIZE]);
 bool vial_rgb_parse_get_mode(const uint8_t pkt[VIAL_RGB_PACKET_SIZE], vial_rgb_state_t *out);
 void vial_rgb_build_set_mode(uint8_t pkt[VIAL_RGB_PACKET_SIZE], const vial_rgb_state_t *state);
 vial_rgb_state_t vial_rgb_slot_flash_state(uint8_t slot);
+vial_rgb_state_t vial_rgb_off_state(void);
