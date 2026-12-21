@@ -188,6 +188,9 @@ void setUp(void)
     s_kb_drop_log_ms     = 0;
     s_kb_drop_suppressed = 0;
     mock_logw_calls      = 0;
+    mock_conn_encrypted = 0;
+    mock_security_initiate_calls = 0;
+    mock_terminate_calls = 0;
     mock_conn_find_rc    = 0;
     mock_conn_itvl       = 0;
     mock_lock_at_enable  = -1;
@@ -1059,6 +1062,62 @@ static void connect_event(uint16_t handle)
     our_gap_event(&ev, NULL);
 }
 
+void test_encrypted_connect_skips_security_request(void)
+{
+    mock_conn_encrypted = 1;
+    connect_event(5);
+    TEST_ASSERT_EQUAL_UINT16(5, s_conn_handle);
+    TEST_ASSERT_EQUAL_INT(0, mock_security_initiate_calls);
+}
+
+void test_unencrypted_connect_requests_security(void)
+{
+    connect_event(5);
+    TEST_ASSERT_EQUAL_INT(1, mock_security_initiate_calls);
+}
+
+static void encryption_failure(int status)
+{
+    struct ble_gap_event ev = {
+        .type = BLE_GAP_EVENT_ENC_CHANGE,
+        .enc_change = { .conn_handle = s_conn_handle, .status = status },
+    };
+    our_gap_event(&ev, NULL);
+}
+
+void test_security_timeout_preserves_encrypted_link(void)
+{
+    mock_conn_encrypted = 1;
+    connect_event(5);
+    encryption_failure(BLE_HS_ETIMEOUT);
+    TEST_ASSERT_EQUAL_INT(0, mock_terminate_calls);
+    TEST_ASSERT_EQUAL_INT(1, mock_logw_calls);
+}
+
+void test_security_timeout_terminates_unencrypted_link(void)
+{
+    connect_event(5);
+    encryption_failure(BLE_HS_ETIMEOUT);
+    TEST_ASSERT_EQUAL_INT(1, mock_terminate_calls);
+}
+
+void test_security_timeout_terminates_when_lookup_fails(void)
+{
+    mock_conn_encrypted = 1;
+    connect_event(5);
+    mock_conn_find_rc = 7;
+    encryption_failure(BLE_HS_ETIMEOUT);
+    TEST_ASSERT_EQUAL_INT(1, mock_terminate_calls);
+}
+
+void test_other_encryption_error_terminates_encrypted_link(void)
+{
+    mock_conn_encrypted = 1;
+    connect_event(5);
+    encryption_failure(1);
+    TEST_ASSERT_EQUAL_INT(1, mock_terminate_calls);
+}
+
 /* A link that dropped before CONNECT was handled: advertising stopped when it
  * formed and no DISCONNECT will come for it, so this is the only chance. */
 void test_connect_whose_link_is_gone_restarts_advertising(void)
@@ -1184,6 +1243,12 @@ int main(void)
     RUN_TEST(test_adv_complete_listener_does_not_also_restart);
     RUN_TEST(test_adv_complete_while_rebooting_stays_quiet);
     RUN_TEST(test_adv_complete_while_connected_does_not_advertise);
+    RUN_TEST(test_encrypted_connect_skips_security_request);
+    RUN_TEST(test_unencrypted_connect_requests_security);
+    RUN_TEST(test_security_timeout_preserves_encrypted_link);
+    RUN_TEST(test_security_timeout_terminates_unencrypted_link);
+    RUN_TEST(test_security_timeout_terminates_when_lookup_fails);
+    RUN_TEST(test_other_encryption_error_terminates_encrypted_link);
     RUN_TEST(test_connect_whose_link_is_gone_restarts_advertising);
     RUN_TEST(test_connect_whose_link_is_gone_during_reboot_stays_quiet);
     RUN_TEST(test_connect_adopts_link_and_interval_under_the_lock);

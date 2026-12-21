@@ -686,6 +686,14 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
                  desc.peer_id_addr.val[3], desc.peer_id_addr.val[2],
                  desc.peer_id_addr.val[1], desc.peer_id_addr.val[0]);
 
+        /* A bonded peer can restore encryption before NimBLE delivers CONNECT.
+         * Another security request then leaves a 30-second SM timer running. */
+        if (desc.sec_state.encrypted) {
+            ESP_LOGI(TAG, "GAP CONNECT: conn=%u already encrypted, skipping security request",
+                     s_conn_handle);
+            break;
+        }
+
         /* Logged on success too: a pairing that stalls after this leaves no
          * other trace of whether the board asked for security at all. */
         rc = ble_gap_security_initiate(s_conn_handle);
@@ -709,6 +717,13 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "GAP ENC_CHANGE: conn=%u status=%d",
                  event->enc_change.conn_handle, event->enc_change.status);
         if (event->enc_change.status != 0) {
+            if (event->enc_change.status == BLE_HS_ETIMEOUT &&
+                ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0 &&
+                desc.sec_state.encrypted) {
+                ESP_LOGW(TAG, "GAP ENC_CHANGE: ignoring SM timeout on encrypted conn=%u",
+                         event->enc_change.conn_handle);
+                break;
+            }
             ESP_LOGE(TAG, "encryption failed — disconnecting");
             ble_gap_terminate(event->enc_change.conn_handle,
                               BLE_ERR_REM_USER_CONN_TERM);

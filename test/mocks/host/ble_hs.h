@@ -11,6 +11,7 @@ struct os_mbuf {
 
 #define BLE_HS_CONN_HANDLE_NONE  0xFFFF
 #define BLE_HS_EALREADY          2
+#define BLE_HS_ETIMEOUT          13
 
 /* ble_uuid types */
 typedef struct { uint8_t type; } ble_uuid_t;

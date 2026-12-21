@@ -6,6 +6,7 @@
 
 struct ble_gap_conn_desc {
     struct { uint8_t val[6]; } peer_id_addr;
+    struct { uint8_t encrypted:1; } sec_state;
     uint16_t conn_itvl;   /* connection interval, 1.25ms units */
 };
 
@@ -71,16 +72,28 @@ static inline int ble_gap_adv_stop(void) { mock_adv_stop_calls++; return 0; }
 /* Settable so tests can model a link that dropped before CONNECT was handled. */
 static int      mock_conn_find_rc   __attribute__((unused)) = 0;
 static uint16_t mock_conn_itvl      __attribute__((unused)) = 0;
+static uint8_t mock_conn_encrypted;
+static int mock_security_initiate_calls;
+static int mock_terminate_calls;
 static inline int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *desc) {
     (void)handle;
     if (mock_conn_find_rc != 0) return mock_conn_find_rc;
-    if (desc) { __builtin_memset(desc, 0, sizeof(*desc)); desc->conn_itvl = mock_conn_itvl; }
+    if (desc) {
+        __builtin_memset(desc, 0, sizeof(*desc));
+        desc->conn_itvl = mock_conn_itvl;
+        desc->sec_state.encrypted = mock_conn_encrypted;
+    }
     return 0;
 }
 static inline int ble_gap_terminate(uint16_t handle, int reason) {
+    mock_terminate_calls++;
     (void)handle; (void)reason; return 0;
 }
-static inline int ble_gap_security_initiate(uint16_t handle) { (void)handle; return 0; }
+static inline int ble_gap_security_initiate(uint16_t handle) {
+    (void)handle;
+    mock_security_initiate_calls++;
+    return 0;
+}
 typedef int (*ble_gap_event_fn)(struct ble_gap_event *event, void *arg);
 static inline int ble_gap_event_listener_register(struct ble_gap_event_listener *l,
                                                     ble_gap_event_fn cb, void *arg) {
