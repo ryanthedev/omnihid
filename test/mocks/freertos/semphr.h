@@ -11,6 +11,29 @@
 
 typedef void *SemaphoreHandle_t;
 
+typedef struct {
+    int depth;
+    int max_depth;
+    int unmatched_gives;
+} mock_mutex_t;
+
+static inline int mock_mutex_take(mock_mutex_t *mutex)
+{
+    mutex->depth++;
+    if (mutex->depth > mutex->max_depth) mutex->max_depth = mutex->depth;
+    return 1;
+}
+
+static inline int mock_mutex_give(mock_mutex_t *mutex)
+{
+    if (!mutex->depth) {
+        mutex->unmatched_gives++;
+        return 0;
+    }
+    mutex->depth--;
+    return 1;
+}
+
 #define pdTRUE          1
 #define pdFALSE         0
 #define portMAX_DELAY   ((TickType_t)0xFFFFFFFF)

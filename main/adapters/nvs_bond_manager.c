@@ -536,8 +536,8 @@ esp_err_t nvs_bond_manager_set_slot_mac(uint8_t slot)
     err = esp_base_mac_addr_set(mac);
     if (err != ESP_OK) return err;
 
-    /* IDF caches ESP_MAC_BT separately. Refresh it using the ESP32-S3
-     * offset from IDF's generate_mac(), preserving cold-boot identities. */
+    /* IDF v5.5.7 esp_hw_support/mac_addr.c caches ESP_MAC_BT separately in
+     * s_mac_table. Refresh it with generate_mac()'s S3 offset on slot changes. */
     uint8_t bt_mac[6];
     memcpy(bt_mac, mac, sizeof(bt_mac));
 #if CONFIG_ESP_MAC_UNIVERSAL_MAC_ADDRESSES_FOUR

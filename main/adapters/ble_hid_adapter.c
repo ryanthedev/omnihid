@@ -95,6 +95,7 @@ static SemaphoreHandle_t s_disc_sem;
 static SemaphoreHandle_t s_ready_sem;
 static SemaphoreHandle_t s_lifecycle_lock;
 static SemaphoreHandle_t s_gap_lock;
+static SemaphoreHandle_t s_adv_lock;
 
 static bool quiescing(void)
 {
@@ -132,16 +133,12 @@ static char s_device_name[16];
 /* -------------------------------------------------------------------------
  * start_advertising
  * ------------------------------------------------------------------------- */
-static void start_advertising(void)
+static bool start_advertising_locked(void)
 {
-    int rc;
-
-    if (quiescing()) return;
-    rc = ble_gap_adv_set_fields(&s_adv_fields);
+    int rc = ble_gap_adv_set_fields(&s_adv_fields);
     if (rc != 0) {
         ESP_LOGE(TAG, "ble_gap_adv_set_fields failed: %d", rc);
-        esp_restart();
-        return;
+        return false;
     }
 
     struct ble_gap_adv_params adv_params;
@@ -155,11 +152,28 @@ static void start_advertising(void)
                            &adv_params, conn_gap_event, NULL);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGE(TAG, "ble_gap_adv_start failed: %d", rc);
-        esp_restart();
-        return;
+        return false;
     }
 
     ESP_LOGI(TAG, "advertising as '%s' (slot %u)", s_device_name, s_active_slot);
+    return true;
+}
+
+static void start_advertising(void)
+{
+    xSemaphoreTake(s_adv_lock, portMAX_DELAY);
+    if (!quiescing()) start_advertising_locked();
+    xSemaphoreGive(s_adv_lock);
+}
+
+/* GAP listeners can already hold s_gap_lock. ADV_COMPLETE and HIDD START
+ * run independently, so drain their advertising calls separately. */
+static void drain_gap_callbacks(void)
+{
+    xSemaphoreTake(s_gap_lock, portMAX_DELAY);
+    xSemaphoreGive(s_gap_lock);
+    xSemaphoreTake(s_adv_lock, portMAX_DELAY);
+    xSemaphoreGive(s_adv_lock);
 }
 
 /* -------------------------------------------------------------------------
@@ -960,8 +974,7 @@ void ble_hid_adapter_forget_current_target(void)
     ESP_LOGW(TAG, "forgetting all pairings for target %u — rebooting",
              s_active_slot + 1);
     s_rebooting = true;
-    xSemaphoreTake(s_gap_lock, portMAX_DELAY);
-    xSemaphoreGive(s_gap_lock);
+    drain_gap_callbacks();
 
     ble_gap_adv_stop();
     if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
@@ -1059,9 +1072,13 @@ static bool ble_stack_start(uint8_t active_slot)
         ESP_LOGE(TAG, "HIDD start timed out rc=0");
         return false;
     }
+    xSemaphoreTake(s_adv_lock, portMAX_DELAY);
+    bool switching = s_switching;
     s_starting = false;
     s_switching = false;
-    start_advertising();
+    bool advertised = start_advertising_locked();
+    xSemaphoreGive(s_adv_lock);
+    if (switching && !advertised) return false;
     BLE_CHECK(esp_timer_start_periodic(s_mouse_flush_timer, MOUSE_FLUSH_MS * 1000));
     return true;
 }
@@ -1080,8 +1097,7 @@ static bool switch_slot(uint8_t slot)
 
     /* Wait out in-flight GAP and TX work. New senders recheck the flag
      * inside the mutex, so none can enter NimBLE during teardown. */
-    xSemaphoreTake(s_gap_lock, portMAX_DELAY);
-    xSemaphoreGive(s_gap_lock);
+    drain_gap_callbacks();
     xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
     xSemaphoreTake(s_disc_sem, 0);
     uint16_t conn = s_conn_handle;
@@ -1104,10 +1120,17 @@ static bool switch_slot(uint8_t slot)
         }
     }
 
-    if (nvs_bond_manager_save_bonds(s_active_slot) != ESP_OK) {
-        ESP_LOGE(TAG, "saving bonds for slot %u failed — retrying once", s_active_slot);
+    err = nvs_bond_manager_save_bonds(s_active_slot);
+    if (err == ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "slot %u protected, keeping existing bond backup", s_active_slot);
+    } else if (err != ESP_OK) {
+        ESP_LOGW(TAG, "saving bonds for slot %u failed rc=%d — retrying once", s_active_slot, err);
         vTaskDelay(pdMS_TO_TICKS(50));
-        BLE_CHECK(nvs_bond_manager_save_bonds(s_active_slot));
+        err = nvs_bond_manager_save_bonds(s_active_slot);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "bond save retry failed for slot %u rc=%d, continuing switch",
+                     s_active_slot, err);
+        }
     }
     BLE_CHECK(nvs_bond_manager_set_active_slot(slot));
     if (!ble_stack_stop()) return false;
@@ -1150,10 +1173,11 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
     s_mouse_lock = xSemaphoreCreateMutex();
     s_gap_lock = xSemaphoreCreateMutex();
     s_lifecycle_lock = xSemaphoreCreateMutex();
+    s_adv_lock = xSemaphoreCreateMutex();
     s_disc_sem = xSemaphoreCreateBinary();
     s_host_exited_sem = xSemaphoreCreateBinary();
     s_ready_sem = xSemaphoreCreateBinary();
-    ESP_ERROR_CHECK(s_mouse_lock && s_gap_lock && s_lifecycle_lock &&
+    ESP_ERROR_CHECK(s_mouse_lock && s_gap_lock && s_lifecycle_lock && s_adv_lock &&
                     s_disc_sem && s_host_exited_sem && s_ready_sem ? ESP_OK : ESP_ERR_NO_MEM);
 
     const esp_timer_create_args_t flush_args = {

@@ -6,7 +6,8 @@
 /* Swallow all log calls. The (void)sizeof(printf(...)) trick evaluates
  * the format string and args for type-checking at compile time but
  * generates no code, and works with zero variadic args in C11. */
-#define ESP_LOGE(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+static int mock_loge_calls __attribute__((unused));
+#define ESP_LOGE(tag, ...) do { mock_loge_calls++; if(0) printf(__VA_ARGS__); } while(0)
 /* Warnings are counted so tests can assert a log storm is rate-limited. */
 static int mock_logw_calls __attribute__((unused)) = 0;
 #define ESP_LOGW(tag, ...) do { mock_logw_calls++; if(0) printf(__VA_ARGS__); } while(0)

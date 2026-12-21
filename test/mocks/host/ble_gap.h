@@ -53,7 +53,16 @@ struct ble_gap_event {
 #define BLE_HS_FOREVER             0
 #define BLE_OWN_ADDR_PUBLIC        0
 
-static inline int ble_gap_adv_set_fields(void *fields) { (void)fields; return 0; }
+static int mock_fields_rc __attribute__((unused));
+static int mock_adv_rc __attribute__((unused));
+static const int *mock_adv_lock_depth __attribute__((unused));
+static int mock_unlocked_adv_calls __attribute__((unused));
+static inline int ble_gap_adv_set_fields(void *fields)
+{
+    (void)fields;
+    if (mock_adv_lock_depth && !*mock_adv_lock_depth) mock_unlocked_adv_calls++;
+    return mock_fields_rc;
+}
 
 /* Counted so tests can assert a path did or did not re-advertise. */
 static int mock_adv_start_calls __attribute__((unused)) = 0;
@@ -65,10 +74,11 @@ static inline int ble_gap_adv_start(int own_addr, void *direct_addr, int dur,
                                      struct ble_gap_adv_params *params,
                                      void *cb, void *arg) {
     (void)own_addr; (void)direct_addr; (void)dur; (void)params; (void)cb; (void)arg;
+    if (mock_adv_lock_depth && !*mock_adv_lock_depth) mock_unlocked_adv_calls++;
     mock_params = *params;
     mock_adv_start_calls++;
     mock_adv_cb = cb;
-    return 0;
+    return mock_adv_rc;
 }
 static inline int ble_gap_adv_stop(void) { mock_adv_stop_calls++; return 0; }
 /* Settable so tests can model a link that dropped before CONNECT was handled. */

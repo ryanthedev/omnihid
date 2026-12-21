@@ -194,7 +194,10 @@ void app_main(void)
     }
 
     /* Step 4: Set per-slot MAC address (before any BT init) */
-    ESP_ERROR_CHECK(nvs_bond_manager_set_slot_mac(active_slot));
+    esp_err_t mac_err = nvs_bond_manager_set_slot_mac(active_slot);
+    if (mac_err != ESP_OK) {
+        ESP_LOGE(TAG, "setting slot %u MAC failed: %s", active_slot, esp_err_to_name(mac_err));
+    }
 
     /* Step 5: Create BLE HID adapter for this slot */
     static hid_output_port_t ble_port;

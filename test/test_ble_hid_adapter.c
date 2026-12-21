@@ -22,7 +22,8 @@
 #include <stdio.h>
 
 static char sequence[512];
-static int restarts, notifications;
+static int restarts, notifications, starts_at_disconnect;
+static bool protected_slot, fail_mac, fail_hid_stop, fail_bt_off, fail_bt_init;
 static bool fail_stop, fail_enable, host_timeout, switch_again, disc_signalled;
 static uint8_t saved, persisted, restored, mac_slot;
 static void record(const char *step)
@@ -43,6 +44,7 @@ static inline esp_err_t nvs_bond_manager_save_bonds(uint8_t slot)
     record("save ");
     if (adv_stops_at_save < 0) adv_stops_at_save = mock_adv_stop_calls;
     save_bonds_calls++;
+    if (protected_slot) return ESP_ERR_INVALID_STATE;
     if (save_bonds_fails > 0) { save_bonds_fails--; return ESP_FAIL; }
     return ESP_OK;
 }
@@ -63,7 +65,7 @@ esp_err_t nvs_bond_manager_set_slot_mac(uint8_t slot)
 {
     mac_slot = slot;
     record("mac ");
-    return ESP_OK;
+    return fail_mac ? ESP_FAIL : ESP_OK;
 }
 
 /* Stub for ble_store_config_init (extern in adapter) */
@@ -150,9 +152,10 @@ esp_err_t esp_timer_start_periodic(esp_timer_handle_t timer, uint64_t period_us)
 }
 
 /* Mutex mock -- tests are single-threaded; track depth to prove take/give pair. */
-static int mock_lock_depth = 0;
-static int mock_lock_max_depth = 0;
-static int mutexes[3], mutex_count;
+static mock_mutex_t mutexes[4];
+static int mutex_count;
+#define mock_lock_depth mutexes[0].depth
+#define mock_lock_max_depth mutexes[0].max_depth
 SemaphoreHandle_t xSemaphoreCreateMutex(void) { return &mutexes[mutex_count++]; }
 static bool signals[3];
 static int binary_count;
@@ -169,10 +172,7 @@ int xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
             return signalled;
         }
     }
-    if (sem != &mutexes[0]) return pdTRUE;
-    mock_lock_depth++;
-    if (mock_lock_depth > mock_lock_max_depth) mock_lock_max_depth = mock_lock_depth;
-    return pdTRUE;
+    return mock_mutex_take(sem);
 }
 int xSemaphoreGive(SemaphoreHandle_t sem) {
     for (int i = 0; i < binary_count; ++i) {
@@ -181,8 +181,7 @@ int xSemaphoreGive(SemaphoreHandle_t sem) {
             return pdTRUE;
         }
     }
-    if (sem == &mutexes[0]) mock_lock_depth--;
-    return pdTRUE;
+    return mock_mutex_give(sem);
 }
 
 /* ---- Include the source under test (static functions become visible) ---- */
@@ -231,7 +230,7 @@ esp_err_t esp_hidd_dev_deinit(esp_hidd_dev_t *dev)
 {
     (void)dev;
     record("hid-stop ");
-    return ESP_OK;
+    return fail_hid_stop ? ESP_FAIL : ESP_OK;
 }
 int nimble_port_stop(void)
 {
@@ -242,13 +241,13 @@ int nimble_port_stop(void)
 }
 void nimble_port_freertos_deinit(void) { record("delete "); }
 esp_err_t esp_nimble_deinit(void) { record("deinit "); return ESP_OK; }
-esp_err_t esp_bt_controller_disable(void) { record("bt-off "); return ESP_OK; }
+esp_err_t esp_bt_controller_disable(void) { record("bt-off "); return fail_bt_off ? ESP_FAIL : ESP_OK; }
 esp_err_t esp_bt_controller_deinit(void) { record("bt-deinit "); return ESP_OK; }
 esp_err_t esp_bt_controller_init(esp_bt_controller_config_t *cfg)
 {
     (void)cfg;
     record("bt-init ");
-    return ESP_OK;
+    return fail_bt_init ? ESP_FAIL : ESP_OK;
 }
 esp_err_t esp_bt_controller_enable(int mode)
 {
@@ -324,6 +323,15 @@ void setUp(void)
     mock_conn_find_rc    = 0;
     mock_conn_itvl       = 0;
     mock_lock_at_enable  = -1;
+    memset(mutexes, 0, sizeof(mutexes));
+    mock_fields_rc = mock_adv_rc = mock_loge_calls = 0;
+    starts_at_disconnect = -1;
+    protected_slot = fail_mac = fail_hid_stop = fail_bt_off = fail_bt_init = false;
+    s_gap_lock = &mutexes[1];
+    s_lifecycle_lock = &mutexes[2];
+    s_adv_lock = &mutexes[3];
+    mock_adv_lock_depth = &mutexes[3].depth;
+    mock_unlocked_adv_calls = 0;
     mutex_count = 0;
     s_mouse_lock = &mutexes[0];
     mock_now_us    = 0;
@@ -342,7 +350,17 @@ void setUp(void)
     mock_adv_stop_calls  = 0;
 }
 
-void tearDown(void) { }
+void tearDown(void)
+{
+    TEST_ASSERT_EQUAL_INT(0, mock_unlocked_adv_calls);
+    for (unsigned i = 0; i < sizeof(mutexes) / sizeof(mutexes[0]); i++) {
+        TEST_ASSERT_TRUE(mutexes[i].max_depth <= 1);
+        TEST_ASSERT_EQUAL_INT(0, mutexes[i].unmatched_gives);
+        /* Forget deliberately holds lifecycle ownership through esp_restart. */
+        bool held = s_rebooting && restarts && s_lifecycle_lock == &mutexes[i];
+        TEST_ASSERT_EQUAL_INT(held, mutexes[i].depth);
+    }
+}
 
 /* ---- Helper ---- */
 
@@ -1045,6 +1063,7 @@ static void during_wait(void)
     }
     gap_event(BLE_GAP_EVENT_ENC_CHANGE);
     gap_event(BLE_GAP_EVENT_DISCONNECT);
+    starts_at_disconnect = mock_adv_start_calls;
 }
 
 static void boot_for_switch(void)
@@ -1108,7 +1127,7 @@ void test_requests_during_disconnect_switch_again_to_latest(void)
     TEST_ASSERT_EQUAL_INT(3, mac_slot);
     TEST_ASSERT_EQUAL_INT(2, mock_adv_start_calls);
     TEST_ASSERT_EQUAL_INT(3, binary_count);
-    TEST_ASSERT_EQUAL_INT(3, mutex_count);
+    TEST_ASSERT_EQUAL_INT(4, mutex_count);
 }
 
 void test_host_stop_failure_reboots(void)
@@ -1165,9 +1184,11 @@ void test_disconnect_caused_by_switch_does_not_readvertise(void)
 {
     boot_for_switch();
     set_connected();
-    s_switching = true;
-    gap_event(BLE_GAP_EVENT_DISCONNECT);
-    TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
+    run_switch();
+    TEST_ASSERT_TRUE(disc_signalled);
+    TEST_ASSERT_EQUAL_INT(0, starts_at_disconnect);
+    TEST_ASSERT_EQUAL_INT(1, mock_adv_start_calls);
+    TEST_ASSERT_EQUAL_INT(0, restarts);
 }
 
 void test_encryption_during_switch_does_not_save_again(void)
@@ -1194,9 +1215,93 @@ void test_switch_does_not_loop_on_a_save_that_keeps_failing(void)
     boot_for_switch();
     save_bonds_fails = 10;
     run_switch();
-    TEST_ASSERT_EQUAL_INT(1, restarts);
     TEST_ASSERT_EQUAL_INT(2, save_bonds_calls);
+    TEST_ASSERT_TRUE(mock_loge_calls > 0);
+    TEST_ASSERT_EQUAL_INT(1, persisted);
+    TEST_ASSERT_EQUAL_INT(1, s_active_slot);
+    TEST_ASSERT_EQUAL_INT(1, mock_adv_start_calls);
+    TEST_ASSERT_EQUAL_INT(0, restarts);
 }
+
+void test_switch_away_from_protected_slot(void)
+{
+    boot_for_switch();
+    protected_slot = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, save_bonds_calls);
+    TEST_ASSERT_TRUE(mock_logw_calls > 0);
+    TEST_ASSERT_EQUAL_INT(1, persisted);
+    TEST_ASSERT_EQUAL_INT(1, s_active_slot);
+    TEST_ASSERT_EQUAL_INT(1, mock_adv_start_calls);
+    TEST_ASSERT_EQUAL_INT(0, restarts);
+}
+
+void test_runtime_advertising_errors_keep_usb_alive(void)
+{
+    boot_for_switch();
+    mock_fields_rc = BLE_HS_EBUSY;
+    gap_event(BLE_GAP_EVENT_DISCONNECT);
+    mock_fields_rc = 0;
+    mock_adv_rc = BLE_HS_EBUSY;
+    gap_event(BLE_GAP_EVENT_DISCONNECT);
+    TEST_ASSERT_EQUAL_INT(2, mock_loge_calls);
+    TEST_ASSERT_EQUAL_INT(0, restarts);
+}
+
+void test_switch_fail_hid_stop_reboots(void)
+{
+    boot_for_switch();
+    fail_hid_stop = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_TRUE(mock_loge_calls > 0);
+}
+
+void test_switch_fail_bt_off_reboots(void)
+{
+    boot_for_switch();
+    fail_bt_off = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_TRUE(mock_loge_calls > 0);
+}
+
+void test_switch_fail_bt_init_reboots(void)
+{
+    boot_for_switch();
+    fail_bt_init = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_TRUE(mock_loge_calls > 0);
+}
+
+void test_switch_fail_mac_reboots(void)
+{
+    boot_for_switch();
+    fail_mac = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_TRUE(mock_loge_calls > 0);
+}
+
+void test_switch_mock_fields_rc_reboots(void)
+{
+    boot_for_switch();
+    mock_fields_rc = BLE_HS_EBUSY;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_TRUE(mock_loge_calls > 0);
+}
+
+void test_switch_mock_adv_rc_reboots(void)
+{
+    boot_for_switch();
+    mock_adv_rc = BLE_HS_EBUSY;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_TRUE(mock_loge_calls > 0);
+}
+
 
 /* ==================================================================
  * REPEAT PAIRING -- a peer that forgot us while we kept its keys
@@ -1490,6 +1595,14 @@ int main(void)
     RUN_TEST(test_encryption_during_switch_does_not_save_again);
     RUN_TEST(test_switch_retries_a_failed_save_once);
     RUN_TEST(test_switch_does_not_loop_on_a_save_that_keeps_failing);
+    RUN_TEST(test_switch_away_from_protected_slot);
+    RUN_TEST(test_runtime_advertising_errors_keep_usb_alive);
+    RUN_TEST(test_switch_fail_hid_stop_reboots);
+    RUN_TEST(test_switch_fail_bt_off_reboots);
+    RUN_TEST(test_switch_fail_bt_init_reboots);
+    RUN_TEST(test_switch_fail_mac_reboots);
+    RUN_TEST(test_switch_mock_fields_rc_reboots);
+    RUN_TEST(test_switch_mock_adv_rc_reboots);
 
     RUN_TEST(test_advertising_registers_the_connection_callback);
     RUN_TEST(test_repeat_pairing_deletes_old_bond_and_retries);
