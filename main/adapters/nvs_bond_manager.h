@@ -4,7 +4,7 @@
  * Implements the KoStard single-connection-switching pattern:
  * each BLE target slot has its own NVS bond backup namespace and MAC address.
  * On boot, the active slot's bonds are restored into NimBLE's live namespace.
- * On target switch, the current bonds are saved and the device reboots with
+ * On target switch, the current bonds are saved and BLE restarts with
  * the new slot's identity.
  *
  * NVS layout:
@@ -44,8 +44,8 @@ esp_err_t nvs_bond_manager_set_active_slot(uint8_t slot);
  * Must be called BEFORE nimble_port_init / esp_nimble_init.
  *
  * A failed restore is retried once. If it fails again the slot's backup is
- * protected for the rest of this boot: save_bonds refuses it, so an incomplete
- * live store can never overwrite the good copy. clear_bonds lifts that.
+ * protected until a successful restore or clear_bonds for that slot.
+ * save_bonds refuses to overwrite the backup with an incomplete store.
  */
 esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot);
 
@@ -53,7 +53,7 @@ esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot);
  * Save current bonds: copies "nimble_bond" -> "ble_bond_<slot>".
  * Safe to call even if nimble_bond is empty (new/unpaired slot).
  * Returns ESP_ERR_INVALID_STATE, without writing, for a slot whose restore
- * failed this boot (see restore_bonds).
+ * most recently failed (see restore_bonds).
  */
 esp_err_t nvs_bond_manager_save_bonds(uint8_t slot);
 

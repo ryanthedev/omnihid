@@ -318,6 +318,15 @@ void nvs_release_iterator(nvs_iterator_t it) { (void)it; mock_iterating = 0; }
 
 /* ---- Mock esp_mac.h ---- */
 #define ESP_MAC_BASE 0
+#define ESP_MAC_BT 1
+#define CONFIG_ESP_MAC_UNIVERSAL_MAC_ADDRESSES_FOUR 1
+static uint8_t bt_mac[6];
+esp_err_t esp_iface_mac_addr_set(const uint8_t *mac, int type)
+{
+    if (type != ESP_MAC_BT) return ESP_FAIL;
+    memcpy(bt_mac, mac, sizeof(bt_mac));
+    return ESP_OK;
+}
 
 static uint8_t mock_base_mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xF0};
 static int mock_read_mac_return = 0;
@@ -699,6 +708,26 @@ void test_failed_restore_blocks_saving_over_that_backup(void)
     TEST_ASSERT_EQUAL_INT(writes, mock_set_blob_calls);
 }
 
+void test_later_restore_unprotects_only_matching_slot(void)
+{
+    mock_entries = 8;
+    mock_get_blob_fail_at = 2;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(0));
+    mock_get_blob_fail_at = -1;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(1));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, nvs_bond_manager_save_bonds(0));
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_restore_bonds(0));
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_save_bonds(0));
+}
+
+void test_slot_change_refreshes_cached_bt_mac(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_set_slot_mac(3));
+    TEST_ASSERT_EQUAL_HEX8(0xF5, bt_mac[5]);
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_set_slot_mac(0));
+    TEST_ASSERT_EQUAL_HEX8(0xF2, bt_mac[5]);
+}
+
 void test_failed_restore_does_not_block_other_slots(void)
 {
     mock_entries = 8;
@@ -915,6 +944,8 @@ int main(void)
     RUN_TEST(test_a_failed_read_while_comparing_falls_through_to_the_copy);
     RUN_TEST(test_comparing_never_writes_while_iterating);
 
+    RUN_TEST(test_later_restore_unprotects_only_matching_slot);
+    RUN_TEST(test_slot_change_refreshes_cached_bt_mac);
     /* set_slot_mac */
     RUN_TEST(test_set_slot_mac_modifies_low_nibble);
     RUN_TEST(test_set_slot_mac_slot_0);

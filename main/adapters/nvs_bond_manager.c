@@ -29,7 +29,7 @@
 /* A slot whose restore failed this boot. Its live store is then incomplete, and
  * the next save -- on any connect -- would replace the good backup with it.
  * The keys are lost at that save, not at the failed restore, so the save is
- * refused instead. -1: none. Cleared by a deliberate clear_bonds. */
+ * refused instead. -1: none. Cleared by a successful restore or deliberate clear_bonds. */
 static int s_protected_slot = -1;
 
 static const char *slot_ns_name(uint8_t slot)
@@ -507,8 +507,10 @@ esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot)
     if (err != ESP_OK) {
         s_protected_slot = slot;
         ESP_LOGE(TAG, "restore of slot %u failed twice — its backup is kept as is "
-                 "and will not be saved over until reboot. If this repeats, "
+                 "and will not be saved over until a successful restore. If this repeats, "
                  "forget the target (settings mode, Backspace twice).", slot);
+    } else if (s_protected_slot == slot) {
+        s_protected_slot = -1;
     }
     return err;
 }
@@ -516,7 +518,7 @@ esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot)
 esp_err_t nvs_bond_manager_save_bonds(uint8_t slot)
 {
     if (slot == s_protected_slot) {
-        ESP_LOGE(TAG, "not saving bonds for slot %u: this boot's restore failed, "
+        ESP_LOGE(TAG, "not saving bonds for slot %u: last restore failed, "
                  "and saving would replace its backup with an incomplete copy", slot);
         return ESP_ERR_INVALID_STATE;
     }
@@ -532,6 +534,18 @@ esp_err_t nvs_bond_manager_set_slot_mac(uint8_t slot)
 
     mac[5] = (mac[5] & 0xF0) | (slot & 0x0F);
     err = esp_base_mac_addr_set(mac);
+    if (err != ESP_OK) return err;
+
+    /* IDF caches ESP_MAC_BT separately. Refresh it using the ESP32-S3
+     * offset from IDF's generate_mac(), preserving cold-boot identities. */
+    uint8_t bt_mac[6];
+    memcpy(bt_mac, mac, sizeof(bt_mac));
+#if CONFIG_ESP_MAC_UNIVERSAL_MAC_ADDRESSES_FOUR
+    bt_mac[5] += 2;
+#else
+    bt_mac[5] += 1;
+#endif
+    err = esp_iface_mac_addr_set(bt_mac, ESP_MAC_BT);
 
     ESP_LOGI(TAG, "slot %u MAC: %02x:%02x:%02x:%02x:%02x:%02x",
              slot, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);

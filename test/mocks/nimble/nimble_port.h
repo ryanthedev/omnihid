@@ -2,6 +2,8 @@
 #ifndef MOCK_NIMBLE_PORT_H
 #define MOCK_NIMBLE_PORT_H
 #include "esp_err.h"
-static inline esp_err_t esp_nimble_init(void) { return ESP_OK; }
+esp_err_t esp_nimble_init(void);
 static inline void nimble_port_run(void) { }
+int nimble_port_stop(void);
+esp_err_t esp_nimble_deinit(void);
 #endif

@@ -60,10 +60,12 @@ static int mock_adv_start_calls __attribute__((unused)) = 0;
 static int mock_adv_stop_calls  __attribute__((unused)) = 0;
 static void *mock_adv_cb         __attribute__((unused)) = 0;
 
+static struct ble_gap_adv_params mock_params __attribute__((unused));
 static inline int ble_gap_adv_start(int own_addr, void *direct_addr, int dur,
                                      struct ble_gap_adv_params *params,
                                      void *cb, void *arg) {
     (void)own_addr; (void)direct_addr; (void)dur; (void)params; (void)cb; (void)arg;
+    mock_params = *params;
     mock_adv_start_calls++;
     mock_adv_cb = cb;
     return 0;
@@ -72,9 +74,9 @@ static inline int ble_gap_adv_stop(void) { mock_adv_stop_calls++; return 0; }
 /* Settable so tests can model a link that dropped before CONNECT was handled. */
 static int      mock_conn_find_rc   __attribute__((unused)) = 0;
 static uint16_t mock_conn_itvl      __attribute__((unused)) = 0;
-static uint8_t mock_conn_encrypted;
-static int mock_security_initiate_calls;
-static int mock_terminate_calls;
+static uint8_t mock_conn_encrypted __attribute__((unused));
+static int mock_security_initiate_calls __attribute__((unused));
+static int mock_terminate_calls __attribute__((unused));
 static inline int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *desc) {
     (void)handle;
     if (mock_conn_find_rc != 0) return mock_conn_find_rc;
@@ -100,4 +102,5 @@ static inline int ble_gap_event_listener_register(struct ble_gap_event_listener 
     (void)l; (void)cb; (void)arg; return 0;
 }
 
+int ble_gap_event_listener_unregister(struct ble_gap_event_listener *l);
 #endif

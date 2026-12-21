@@ -65,3 +65,7 @@ CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=32
 # A task that stops feeding the watchdog is a hung board: panic and reboot
 # (with a backtrace) instead of sitting frozen with a dead keyboard.
 CONFIG_ESP_TASK_WDT_PANIC=y
+
+# Slot switch latency and boot diagnostics
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y

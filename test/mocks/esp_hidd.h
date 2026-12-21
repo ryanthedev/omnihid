@@ -38,4 +38,5 @@ static inline esp_err_t esp_hidd_dev_init(esp_hid_device_config_t *cfg, int tran
                                            esp_hidd_dev_t **dev) {
     (void)cfg; (void)transport; (void)cb; (void)dev; return ESP_OK;
 }
+esp_err_t esp_hidd_dev_deinit(esp_hidd_dev_t *dev);
 #endif

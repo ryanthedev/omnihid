@@ -7,6 +7,8 @@
 typedef struct { int dummy; } esp_bt_controller_config_t;
 #define BT_CONTROLLER_INIT_CONFIG_DEFAULT() { .dummy = 0 }
 static inline esp_err_t esp_bt_controller_mem_release(int mode) { (void)mode; return ESP_OK; }
-static inline esp_err_t esp_bt_controller_init(esp_bt_controller_config_t *cfg) { (void)cfg; return ESP_OK; }
-static inline esp_err_t esp_bt_controller_enable(int mode) { (void)mode; return ESP_OK; }
+esp_err_t esp_bt_controller_init(esp_bt_controller_config_t *cfg);
+esp_err_t esp_bt_controller_enable(int mode);
+esp_err_t esp_bt_controller_disable(void);
+esp_err_t esp_bt_controller_deinit(void);
 #endif

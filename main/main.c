@@ -10,9 +10,8 @@
  *   6. Init HID bridge with BLE output port and active slot
  *   7. Init USB Host HID adapter (background tasks for USB input)
  *
- * Target switching (LAlt+1-4) triggers a reboot: the BLE adapter saves bonds,
- * persists the new slot index, and calls esp_restart(). On next boot, this
- * sequence runs with the new slot's identity (MAC, bonds, device name).
+ * Target switching (LAlt+1-4) keeps USB Host running. A worker saves bonds,
+ * persists the new slot and restarts BLE with its MAC, bonds and name.
  */
 #include <stdio.h>
 
@@ -195,7 +194,7 @@ void app_main(void)
     }
 
     /* Step 4: Set per-slot MAC address (before any BT init) */
-    nvs_bond_manager_set_slot_mac(active_slot);
+    ESP_ERROR_CHECK(nvs_bond_manager_set_slot_mac(active_slot));
 
     /* Step 5: Create BLE HID adapter for this slot */
     static hid_output_port_t ble_port;

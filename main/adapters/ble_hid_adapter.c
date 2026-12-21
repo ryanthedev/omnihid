@@ -2,15 +2,8 @@
  * ble_hid_adapter.c -- BLE HID output adapter, single-connection switching.
  *
  * Implements the KoStard pattern: one BLE connection at a time, with per-slot
- * MAC addresses and NVS bond backups. Target switching triggers a full chip
- * reboot to change BLE identity (MAC must be set before NimBLE init).
- *
- * On target switch (LAlt+1-4):
- *   1. Bridge sends zero-reports to release held keys
- *   2. This adapter disconnects the active peer
- *   3. Saves current bonds to per-slot NVS backup
- *   4. Persists new slot index
- *   5. Reboots (esp_restart)
+ * MAC addresses and NVS bond backups. The switch worker restarts only BLE.
+ * USB Host stays up and can queue a newer slot throughout the switch.
  *
  * On boot (main.c handles steps 1-3 before calling create):
  *   1. Reads active slot from NVS
@@ -25,6 +18,7 @@
 #include "adapters/nvs_bond_manager.h"
 
 #include <string.h>
+#include <stdatomic.h>
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_bt.h"
@@ -86,16 +80,35 @@ static esp_hidd_dev_t *s_hid_dev = NULL;
 /* Single connection handle — only one BLE peer at a time. Written on the
  * NimBLE host task (GAP events), read from the USB HID task and the mouse
  * drain timer, so every read must go to memory. */
-static volatile uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static _Atomic uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
-/* Active slot index — set during create, used for on_target_switch */
-static uint8_t s_active_slot = 0;
+/* USB publishes the latest request. Only the worker changes the active
+ * identity after boot. Notifications are wakeups, never a queue of slots. */
+static _Atomic uint8_t s_active_slot;
+static _Atomic uint8_t s_pending_slot;
+static atomic_bool s_switching;
+static atomic_bool s_rebooting;
+static atomic_bool s_starting;
+static TaskHandle_t s_switch_task;
+static SemaphoreHandle_t s_host_exited_sem;
+static SemaphoreHandle_t s_disc_sem;
+static SemaphoreHandle_t s_ready_sem;
+static SemaphoreHandle_t s_lifecycle_lock;
+static SemaphoreHandle_t s_gap_lock;
 
-/* Set while a target switch or a forget tears the link down for a reboot. The
- * disconnect it causes must not re-advertise, and an encryption that races in
- * must not save. Without it the switch re-advertised, the computer reconnected
- * inside the save, and the slot's backup came out with 1 of its 8 keys. */
-static volatile bool s_rebooting = false;
+static bool quiescing(void)
+{
+    return s_switching || s_rebooting;
+}
+
+/* Propagate the first failing IDF or NimBLE call to the restart boundary. */
+#define BLE_CHECK(call) do {                           \
+    int step_rc = (call);                              \
+    if (step_rc != 0) {                                \
+        ESP_LOGE(TAG, #call " failed rc=%d", step_rc); \
+        return false;                                  \
+    }                                                  \
+} while (0)
 
 /* Characteristic value handles for targeted notifications */
 static uint16_t s_kb_val_handle          = 0;
@@ -123,9 +136,11 @@ static void start_advertising(void)
 {
     int rc;
 
+    if (quiescing()) return;
     rc = ble_gap_adv_set_fields(&s_adv_fields);
     if (rc != 0) {
         ESP_LOGE(TAG, "ble_gap_adv_set_fields failed: %d", rc);
+        esp_restart();
         return;
     }
 
@@ -133,13 +148,14 @@ static void start_advertising(void)
     memset(&adv_params, 0, sizeof(adv_params));
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    adv_params.itvl_min  = BLE_GAP_ADV_ITVL_MS(30);
-    adv_params.itvl_max  = BLE_GAP_ADV_ITVL_MS(50);
+    adv_params.itvl_min  = BLE_GAP_ADV_ITVL_MS(20);
+    adv_params.itvl_max  = BLE_GAP_ADV_ITVL_MS(20);
 
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
                            &adv_params, conn_gap_event, NULL);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGE(TAG, "ble_gap_adv_start failed: %d", rc);
+        esp_restart();
         return;
     }
 
@@ -214,7 +230,13 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
     case ESP_HIDD_START_EVENT:
         ESP_LOGI(TAG, "HIDD started (kb=%u mouse=%u), advertising",
                  s_kb_val_handle, s_mouse_val_handle);
-        start_advertising();
+        /* Initial sync wakes the owner. Later syncs (host reset) must
+         * resume advertising too. */
+        if (s_starting) {
+            xSemaphoreGive(s_ready_sem);
+        } else {
+            start_advertising();
+        }
         break;
 
     case ESP_HIDD_CONNECT_EVENT:
@@ -472,10 +494,11 @@ static void mouse_flush_locked(bool force)
 static void mouse_flush_timer_cb(void *arg)
 {
     (void)arg;
-    if (s_mouse_lock == NULL || xSemaphoreTake(s_mouse_lock, 0) != pdTRUE) {
+    if (quiescing() || s_pending_slot != s_active_slot ||
+        s_mouse_lock == NULL || xSemaphoreTake(s_mouse_lock, 0) != pdTRUE) {
         return;   /* producer holds it -- it will flush anyway */
     }
-    mouse_flush_locked(false);
+    if (!quiescing()) mouse_flush_locked(false);
     xSemaphoreGive(s_mouse_lock);
 }
 
@@ -491,14 +514,12 @@ static int ble_send_mouse(uint8_t target, const hid_mouse_report_t *report,
     (void)target;
     (void)ctx;
 
-    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_mouse_val_handle == 0) {
-        return 0;
-    }
-
-    if (s_mouse_lock == NULL) {
-        return 0;
-    }
+    if (quiescing() || s_pending_slot != s_active_slot || s_mouse_lock == NULL) return 0;
     xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
+    if (quiescing() || s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_mouse_val_handle == 0) {
+        xSemaphoreGive(s_mouse_lock);
+        return 0;
+    }
 
     /* A zero report with zero buttons is the bridge releasing the old target
      * on a switch -- it must land as an actual packet, not merge into nothing. */
@@ -548,7 +569,7 @@ static bool publish_pnp_id(uint16_t vid, uint16_t pid, uint16_t version)
         s_pnp_id[i] = (char)v[i];
     }
     s_pnp_id[7] = 0;
-    ble_svc_dis_pnp_id_set(s_pnp_id);
+    BLE_CHECK(ble_svc_dis_pnp_id_set(s_pnp_id));
     return true;
 }
 
@@ -571,6 +592,9 @@ static int conn_gap_event(struct ble_gap_event *event, void *arg)
     struct ble_gap_conn_desc desc;
     int rc;
     (void)arg;
+    if (quiescing()) {
+        return event->type == BLE_GAP_EVENT_REPEAT_PAIRING ? BLE_GAP_REPEAT_PAIRING_IGNORE : 0;
+    }
 
     switch (event->type) {
     case BLE_GAP_EVENT_REPEAT_PAIRING:
@@ -609,7 +633,7 @@ static int conn_gap_event(struct ble_gap_event *event, void *arg)
          * ble_gap_slave_extract_cb), so a restart from the listener would be
          * wiped out by that reset. This callback runs after it. */
         ESP_LOGW(TAG, "GAP ADV_COMPLETE: reason=%d", event->adv_complete.reason);
-        if (!s_rebooting && s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        if (!quiescing() && s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
             start_advertising();
         }
         return 0;
@@ -629,7 +653,7 @@ static int conn_gap_event(struct ble_gap_event *event, void *arg)
 /* -------------------------------------------------------------------------
  * our_gap_event -- single-connection GAP event handling.
  * ------------------------------------------------------------------------- */
-static int our_gap_event(struct ble_gap_event *event, void *arg)
+static int handle_gap_event(struct ble_gap_event *event)
 {
     struct ble_gap_conn_desc desc;
     int rc;
@@ -648,7 +672,7 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
              * and no DISCONNECT will follow for a connection we never
              * adopted, so nothing else would ever restart it. */
             ESP_LOGE(TAG, "GAP CONNECT: conn_find failed rc=%d, re-advertising", rc);
-            if (!s_rebooting && s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+            if (!quiescing() && s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
                 start_advertising();
             }
             break;
@@ -744,7 +768,7 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
          * bond" signal here, and a redundant copy is cheap next to losing a
          * pairing. It runs on the NimBLE host task, which ble_store_config
          * already uses for its own NVS writes. */
-        if (s_rebooting) {
+        if (quiescing()) {
             break;   /* the switch or wipe owns the bond store now */
         }
         nvs_bond_manager_save_bonds(s_active_slot);
@@ -762,14 +786,12 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
             s_sent_buttons = 0;
             s_tx_backoff   = false;
             xSemaphoreGive(s_mouse_lock);
+            if (s_switching) xSemaphoreGive(s_disc_sem);
         }
-        if (!s_rebooting) {
+        if (!quiescing()) {
             start_advertising();
         }
         break;
-
-    case BLE_GAP_EVENT_NOTIFY_TX:
-        break;   /* one per report sent -- logging it floods the UART */
 
     case BLE_GAP_EVENT_SUBSCRIBE:
         /* The handle is the evidence a host's HID driver attached: it
@@ -794,6 +816,23 @@ static int our_gap_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
+/* Drain an encryption save or advertising restart already underway before
+ * stopping the radio. Never hold this mutex while waiting for disconnect. */
+static int our_gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    /* Notifications can call back synchronously from inside a send with
+     * s_mouse_lock held. They have no state to update. */
+    if (event->type == BLE_GAP_EVENT_NOTIFY_TX) return 0;
+    xSemaphoreTake(s_gap_lock, portMAX_DELAY);
+    int rc = 0;
+    if (!quiescing() || event->type == BLE_GAP_EVENT_DISCONNECT) {
+        rc = handle_gap_event(event);
+    }
+    xSemaphoreGive(s_gap_lock);
+    return rc;
+}
+
 /* -------------------------------------------------------------------------
  * NimBLE host task
  * ------------------------------------------------------------------------- */
@@ -801,7 +840,8 @@ static void nimble_host_task(void *param)
 {
     ESP_LOGI(TAG, "NimBLE host task started");
     nimble_port_run();
-    nimble_port_freertos_deinit();
+    xSemaphoreGive(s_host_exited_sem);
+    vTaskSuspend(NULL);
 }
 
 /* -------------------------------------------------------------------------
@@ -831,12 +871,8 @@ static void kb_drop_warn(void)
     s_kb_drop_suppressed = 0;
 }
 
-static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report,
-                             void *ctx)
+static int send_keyboard_locked(const hid_keyboard_report_t *report)
 {
-    (void)target;
-    (void)ctx;
-
     if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
         kb_drop_warn();
         return 0;
@@ -863,42 +899,52 @@ static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report
 }
 
 
-/* -------------------------------------------------------------------------
- * ble_on_target_switch -- save bonds and reboot into new slot identity.
- *
- * Called by the bridge after zero-reports have been sent.
- * This function does not return — it reboots the chip.
- *
- * The radio goes quiet before the save, the same way a forget does: stop
- * advertising, and keep the disconnect from restarting it. Otherwise the
- * computer reconnects within milliseconds and NimBLE works the bond store
- * while this task copies it.
- * ------------------------------------------------------------------------- */
+static int ble_send_keyboard(uint8_t target, const hid_keyboard_report_t *report,
+                             void *ctx)
+{
+    (void)target;
+    (void)ctx;
+    if (quiescing() || s_pending_slot != s_active_slot) return 0;
+    xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
+    int rc = quiescing() ? 0 : send_keyboard_locked(report);
+    xSemaphoreGive(s_mouse_lock);
+    return rc;
+}
+
 static void ble_on_target_switch(uint8_t old_target, uint8_t new_target, void *ctx)
 {
+    (void)old_target;
     (void)ctx;
-    ESP_LOGI(TAG, "switching slot %u -> %u — saving bonds and rebooting",
-             old_target, new_target);
-    s_rebooting = true;
+    s_pending_slot = new_target;
+    xTaskNotifyGive(s_switch_task);
+}
 
-    ble_gap_adv_stop();
-    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-        ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-        vTaskDelay(pdMS_TO_TICKS(100));
+static bool ble_stack_stop(void)
+{
+    xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    mouse_pending_reset();
+    s_pend_buttons = s_sent_buttons = 0;
+    s_last_tx_ms = 0;
+    s_tx_backoff = false;
+    s_kb_val_handle = s_mouse_val_handle = s_pending_rpt_val_handle = 0;
+    s_hidd_register_cb = NULL;
+    xSemaphoreGive(s_mouse_lock);
+
+    BLE_CHECK(ble_gap_event_listener_unregister(&s_gap_listener));
+    BLE_CHECK(esp_hidd_dev_deinit(s_hid_dev));
+    s_hid_dev = NULL;
+
+    BLE_CHECK(nimble_port_stop());
+    if (xSemaphoreTake(s_host_exited_sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ESP_LOGE(TAG, "NimBLE host exit timed out rc=0");
+        return false;
     }
-
-    /* A failed save is a pairing this target loses on the reboot, since the
-     * next slot's restore overwrites the live store. One retry, after the
-     * failure is already logged key by key. */
-    if (nvs_bond_manager_save_bonds(old_target) != ESP_OK) {
-        ESP_LOGE(TAG, "saving bonds for slot %u failed — retrying once", old_target);
-        vTaskDelay(pdMS_TO_TICKS(50));
-        nvs_bond_manager_save_bonds(old_target);
-    }
-    nvs_bond_manager_set_active_slot(new_target);
-
-    vTaskDelay(pdMS_TO_TICKS(50));
-    esp_restart();
+    nimble_port_freertos_deinit();
+    BLE_CHECK(esp_nimble_deinit());
+    BLE_CHECK(esp_bt_controller_disable());
+    BLE_CHECK(esp_bt_controller_deinit());
+    return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -910,9 +956,12 @@ static void ble_on_target_switch(uint8_t old_target, uint8_t new_target, void *c
  * ------------------------------------------------------------------------- */
 void ble_hid_adapter_forget_current_target(void)
 {
+    xSemaphoreTake(s_lifecycle_lock, portMAX_DELAY);
     ESP_LOGW(TAG, "forgetting all pairings for target %u — rebooting",
              s_active_slot + 1);
     s_rebooting = true;
+    xSemaphoreTake(s_gap_lock, portMAX_DELAY);
+    xSemaphoreGive(s_gap_lock);
 
     ble_gap_adv_stop();
     if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
@@ -926,13 +975,7 @@ void ble_hid_adapter_forget_current_target(void)
     esp_restart();
 }
 
-/* -------------------------------------------------------------------------
- * ble_hid_adapter_create -- initialize BLE HID for a single-connection slot.
- *
- * Caller must have already called nvs_bond_manager_restore_bonds() and
- * nvs_bond_manager_set_slot_mac() before this function.
- * ------------------------------------------------------------------------- */
-hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
+static bool ble_stack_start(uint8_t active_slot)
 {
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     s_active_slot = active_slot;
@@ -940,18 +983,15 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
     /* Per-slot device name: "OmniHID 1" through "OmniHID 4" */
     snprintf(s_device_name, sizeof(s_device_name), "OmniHID %u", active_slot + 1);
 
-    /* Step 1: Release Classic BT memory */
-    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
-
-    /* Step 2: Init and enable BT controller in BLE mode */
+    /* Init and enable BT controller in BLE mode */
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
-    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
+    BLE_CHECK(esp_bt_controller_init(&bt_cfg));
+    BLE_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
 
-    /* Step 3: Init NimBLE host */
-    ESP_ERROR_CHECK(esp_nimble_init());
+    /* Init NimBLE host */
+    BLE_CHECK(esp_nimble_init());
 
-    /* Step 4: Configure advertisement fields with per-slot name */
+    /* Configure advertisement fields with per-slot name */
     static ble_uuid16_t s_hid_uuid16 = BLE_UUID16_INIT(0x1812);
     memset(&s_adv_fields, 0, sizeof(s_adv_fields));
     s_adv_fields.flags                 = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
@@ -965,10 +1005,10 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
     s_adv_fields.uuids16_is_complete   = 1;
     s_adv_fields.appearance            = 0x03C1;
     s_adv_fields.appearance_is_present = 1;
-    ble_svc_gap_device_name_set(s_device_name);
-    ble_svc_gap_device_appearance_set(0x03C1);
+    BLE_CHECK(ble_svc_gap_device_name_set(s_device_name));
+    BLE_CHECK(ble_svc_gap_device_appearance_set(0x03C1));
 
-    /* Step 5: Security parameters -- Just Works Secure Connections */
+    /* Security parameters -- Just Works Secure Connections */
     ble_hs_cfg.sm_io_cap         = BLE_SM_IO_CAP_NO_IO;
     ble_hs_cfg.sm_bonding        = 1;
     ble_hs_cfg.sm_mitm           = 0;
@@ -976,7 +1016,7 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
     ble_hs_cfg.sm_our_key_dist   = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
-    /* Step 6: HIDD configuration and init */
+    /* HIDD configuration and init */
     static esp_hid_raw_report_map_t s_report_maps[] = {
         {
             .data = s_hid_report_map,
@@ -996,43 +1036,138 @@ hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
     };
     s_hid_config.device_name = s_device_name;
 
-    ESP_ERROR_CHECK(esp_hidd_dev_init(&s_hid_config, ESP_HID_TRANSPORT_BLE,
+    BLE_CHECK(esp_hidd_dev_init(&s_hid_config, ESP_HID_TRANSPORT_BLE,
                                      hidd_event_callback, &s_hid_dev));
 
     /* After esp_hidd_dev_init, which points DIS at its own malformed copy. */
-    publish_pnp_id(s_hid_config.vendor_id, s_hid_config.product_id,
-                   s_hid_config.version);
+    if (!publish_pnp_id(s_hid_config.vendor_id, s_hid_config.product_id,
+                        s_hid_config.version)) return false;
 
-    /* Step 7: Init NimBLE bond storage */
+    /* Init NimBLE bond storage */
     ble_store_config_init();
 
-    /* Step 8: Chain our GATTS register callback behind HIDD's */
+    /* Chain our GATTS register callback behind HIDD's */
     s_hidd_register_cb = ble_hs_cfg.gatts_register_cb;
     ble_hs_cfg.gatts_register_cb = our_gatts_register_cb;
 
-    /* Step 9: Register GAP event listener */
-    ble_gap_event_listener_register(&s_gap_listener, our_gap_event, NULL);
+    /* Register GAP event listener */
+    BLE_CHECK(ble_gap_event_listener_register(&s_gap_listener, our_gap_event, NULL));
 
-    /* Step 10: The mouse lock, BEFORE the host task exists. GAP events take
-     * it from the moment NimBLE runs, and a peer that reconnects at once can
-     * deliver CONNECT before this function would otherwise have reached it. */
+    s_starting = true;
+    BLE_CHECK(esp_nimble_enable(nimble_host_task));
+    if (xSemaphoreTake(s_ready_sem, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGE(TAG, "HIDD start timed out rc=0");
+        return false;
+    }
+    s_starting = false;
+    s_switching = false;
+    start_advertising();
+    BLE_CHECK(esp_timer_start_periodic(s_mouse_flush_timer, MOUSE_FLUSH_MS * 1000));
+    return true;
+}
+
+static bool switch_slot(uint8_t slot)
+{
+    int64_t start = esp_timer_get_time();
+    ESP_LOGI(TAG, "switching slot %u -> %u — saving bonds and restarting BLE",
+             s_active_slot, slot);
+    s_switching = true;
+    esp_err_t err = esp_timer_stop(s_mouse_flush_timer);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "esp_timer_stop failed rc=%d", err);
+        return false;
+    }
+
+    /* Wait out in-flight GAP and TX work. New senders recheck the flag
+     * inside the mutex, so none can enter NimBLE during teardown. */
+    xSemaphoreTake(s_gap_lock, portMAX_DELAY);
+    xSemaphoreGive(s_gap_lock);
+    xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
+    xSemaphoreTake(s_disc_sem, 0);
+    uint16_t conn = s_conn_handle;
+    xSemaphoreGive(s_mouse_lock);
+
+    int rc = ble_gap_adv_stop();
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGE(TAG, "ble_gap_adv_stop failed rc=%d", rc);
+        return false;
+    }
+    if (conn != BLE_HS_CONN_HANDLE_NONE) {
+        rc = ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+        if (rc != 0 && rc != BLE_HS_ENOTCONN && rc != BLE_HS_EALREADY) {
+            ESP_LOGE(TAG, "ble_gap_terminate failed rc=%d", rc);
+            return false;
+        }
+        if (rc != BLE_HS_ENOTCONN &&
+            xSemaphoreTake(s_disc_sem, pdMS_TO_TICKS(150)) != pdTRUE) {
+            ESP_LOGW(TAG, "disconnect timed out, proceeding to host stop");
+        }
+    }
+
+    if (nvs_bond_manager_save_bonds(s_active_slot) != ESP_OK) {
+        ESP_LOGE(TAG, "saving bonds for slot %u failed — retrying once", s_active_slot);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        BLE_CHECK(nvs_bond_manager_save_bonds(s_active_slot));
+    }
+    BLE_CHECK(nvs_bond_manager_set_active_slot(slot));
+    if (!ble_stack_stop()) return false;
+    BLE_CHECK(nvs_bond_manager_restore_bonds(slot));
+    BLE_CHECK(nvs_bond_manager_set_slot_mac(slot));
+    if (!ble_stack_start(slot)) return false;
+
+    ESP_LOGI(TAG, "slot %u switch complete in %lld ms, free heap=%lu",
+             slot, (long long)((esp_timer_get_time() - start) / 1000),
+             (unsigned long)esp_get_free_heap_size());
+    return true;
+}
+
+static void process_pending_switches(void)
+{
+    xSemaphoreTake(s_lifecycle_lock, portMAX_DELAY);
+    uint8_t slot;
+    while ((slot = s_pending_slot) != s_active_slot) {
+        if (!switch_slot(slot)) {
+            esp_restart();
+            break;
+        }
+    }
+    xSemaphoreGive(s_lifecycle_lock);
+}
+
+static void ble_switch_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        process_pending_switches();
+    }
+}
+
+hid_output_port_t ble_hid_adapter_create(uint8_t active_slot)
+{
+    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
+    s_pending_slot = active_slot;
     s_mouse_lock = xSemaphoreCreateMutex();
-    ESP_ERROR_CHECK(s_mouse_lock != NULL ? ESP_OK : ESP_ERR_NO_MEM);
-
-    /* Step 11: Start NimBLE host task */
-    ESP_ERROR_CHECK(esp_nimble_enable(nimble_host_task));
-
-    /* Step 12: Start the mouse drain timer. Input reports stop arriving the
-     * moment the hand stops, so without a tick the last accumulated movement
-     * would sit unsent until the next time the mouse moves. */
+    s_gap_lock = xSemaphoreCreateMutex();
+    s_lifecycle_lock = xSemaphoreCreateMutex();
+    s_disc_sem = xSemaphoreCreateBinary();
+    s_host_exited_sem = xSemaphoreCreateBinary();
+    s_ready_sem = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(s_mouse_lock && s_gap_lock && s_lifecycle_lock &&
+                    s_disc_sem && s_host_exited_sem && s_ready_sem ? ESP_OK : ESP_ERR_NO_MEM);
 
     const esp_timer_create_args_t flush_args = {
         .callback = mouse_flush_timer_cb,
         .name     = "mouse_flush",
     };
     ESP_ERROR_CHECK(esp_timer_create(&flush_args, &s_mouse_flush_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(s_mouse_flush_timer,
-                                             MOUSE_FLUSH_MS * 1000));
+    /* Run below the host on its core so the host reaches vTaskSuspend
+     * after signalling exit before this task can delete it. */
+    BaseType_t created = xTaskCreatePinnedToCore(ble_switch_task, "ble_switch", 8192,
+                                                 NULL, 5, &s_switch_task,
+                                                 CONFIG_BT_NIMBLE_PINNED_TO_CORE);
+    ESP_ERROR_CHECK(created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    if (!ble_stack_start(active_slot)) esp_restart();
 
     ESP_LOGI(TAG, "BLE HID adapter initialized (single-connection, slot %u)",
              s_active_slot);

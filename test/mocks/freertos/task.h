@@ -2,5 +2,15 @@
 #ifndef MOCK_FREERTOS_TASK_H
 #define MOCK_FREERTOS_TASK_H
 #include "FreeRTOS.h"
-static inline void vTaskDelay(TickType_t ticks) { (void)ticks; }
+void vTaskDelay(TickType_t ticks);
+typedef void *TaskHandle_t;
+typedef int BaseType_t;
+#define CONFIG_BT_NIMBLE_PINNED_TO_CORE 0
+#define pdPASS 1
+BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name,
+                                   unsigned stack, void *arg, unsigned priority,
+                                   TaskHandle_t *out, int core);
+void xTaskNotifyGive(TaskHandle_t task);
+uint32_t ulTaskNotifyTake(int clear, TickType_t timeout);
+void vTaskSuspend(TaskHandle_t task);
 #endif

@@ -54,4 +54,5 @@ static inline int ble_att_svr_read_local(uint16_t handle, struct os_mbuf **om) {
     (void)handle; (void)om; return -1;
 }
 
+#define BLE_HS_ENOTCONN 7
 #endif

@@ -10,7 +10,7 @@ These chords are handled by the device and never reach the computer.
 
 | Chord | Action |
 |---|---|
-| `LAlt` + `1` … `4` | Switch to target 1-4 (reboots into that slot's BLE identity) |
+| `LAlt` + `1` … `4` | Switch to target 1-4 (restarts BLE while USB Host stays connected) |
 | `LAlt` + `S` | Enter / leave settings mode |
 
 ### Settings mode

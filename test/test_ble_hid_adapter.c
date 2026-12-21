@@ -17,8 +17,18 @@
 #include "esp_err.h"
 #include "host/ble_hs.h"
 #include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
+
+static char sequence[512];
+static int restarts, notifications;
+static bool fail_stop, fail_enable, host_timeout, switch_again, disc_signalled;
+static uint8_t saved, persisted, restored, mac_slot;
+static void record(const char *step)
+{
+    strncat(sequence, step, sizeof(sequence) - strlen(sequence) - 1);
+}
 
 /* Inline stubs for nvs_bond_manager functions used by ble_hid_adapter.c */
 static int     save_bonds_calls  = 0;
@@ -29,14 +39,32 @@ static int     clear_bonds_calls = 0;
 static uint8_t clear_bonds_slot  = 0xFF;
 static inline esp_err_t nvs_bond_manager_save_bonds(uint8_t slot)
 {
-    (void)slot;
+    saved = slot;
+    record("save ");
     if (adv_stops_at_save < 0) adv_stops_at_save = mock_adv_stop_calls;
     save_bonds_calls++;
     if (save_bonds_fails > 0) { save_bonds_fails--; return ESP_FAIL; }
     return ESP_OK;
 }
 static inline esp_err_t nvs_bond_manager_clear_bonds(uint8_t slot) { clear_bonds_calls++; clear_bonds_slot = slot; return ESP_OK; }
-static inline esp_err_t nvs_bond_manager_set_active_slot(uint8_t slot) { (void)slot; return ESP_OK; }
+static inline esp_err_t nvs_bond_manager_set_active_slot(uint8_t slot)
+{
+    persisted = slot;
+    record("persist ");
+    return ESP_OK;
+}
+esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot)
+{
+    restored = slot;
+    record("restore ");
+    return ESP_OK;
+}
+esp_err_t nvs_bond_manager_set_slot_mac(uint8_t slot)
+{
+    mac_slot = slot;
+    record("mac ");
+    return ESP_OK;
+}
 
 /* Stub for ble_store_config_init (extern in adapter) */
 void ble_store_config_init(void) { }
@@ -116,6 +144,7 @@ esp_err_t esp_timer_create(const esp_timer_create_args_t *args,
 }
 esp_err_t esp_timer_start_periodic(esp_timer_handle_t timer, uint64_t period_us)
 {
+    record("timer-start");
     (void)timer; (void)period_us;
     return ESP_OK;
 }
@@ -123,15 +152,38 @@ esp_err_t esp_timer_start_periodic(esp_timer_handle_t timer, uint64_t period_us)
 /* Mutex mock -- tests are single-threaded; track depth to prove take/give pair. */
 static int mock_lock_depth = 0;
 static int mock_lock_max_depth = 0;
-SemaphoreHandle_t xSemaphoreCreateMutex(void) { return (SemaphoreHandle_t)1; }
+static int mutexes[3], mutex_count;
+SemaphoreHandle_t xSemaphoreCreateMutex(void) { return &mutexes[mutex_count++]; }
+static bool signals[3];
+static int binary_count;
+static void during_wait(void);
+SemaphoreHandle_t xSemaphoreCreateBinary(void) { return &signals[binary_count++]; }
 int xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
 {
-    (void)sem; (void)ticks;
+    for (int i = 0; i < binary_count; ++i) {
+        if (sem == &signals[i]) {
+            if (ticks == 150) during_wait();
+            bool signalled = signals[i];
+            if (ticks == 150) disc_signalled = signalled;
+            signals[i] = false;
+            return signalled;
+        }
+    }
+    if (sem != &mutexes[0]) return pdTRUE;
     mock_lock_depth++;
     if (mock_lock_depth > mock_lock_max_depth) mock_lock_max_depth = mock_lock_depth;
     return pdTRUE;
 }
-int xSemaphoreGive(SemaphoreHandle_t sem) { (void)sem; mock_lock_depth--; return pdTRUE; }
+int xSemaphoreGive(SemaphoreHandle_t sem) {
+    for (int i = 0; i < binary_count; ++i) {
+        if (sem == &signals[i]) {
+            signals[i] = true;
+            return pdTRUE;
+        }
+    }
+    if (sem == &mutexes[0]) mock_lock_depth--;
+    return pdTRUE;
+}
 
 /* ---- Include the source under test (static functions become visible) ---- */
 #pragma GCC diagnostic push
@@ -140,12 +192,81 @@ int xSemaphoreGive(SemaphoreHandle_t sem) { (void)sem; mock_lock_depth--; return
 #include "adapters/ble_hid_adapter.c"
 #pragma GCC diagnostic pop
 
+static void (*host_fn)(void *);
+static void (*worker_fn)(void *);
+void esp_restart(void) { restarts++; }
+void vTaskDelay(TickType_t ticks) { (void)ticks; record("delay "); }
+uint32_t esp_get_free_heap_size(void) { return 123456; }
+BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name,
+                                   unsigned stack, void *arg, unsigned priority,
+                                   TaskHandle_t *out, int core)
+{
+    (void)core; (void)name; (void)stack; (void)arg; (void)priority;
+    worker_fn = fn;
+    *out = &worker_fn;
+    return pdPASS;
+}
+void xTaskNotifyGive(TaskHandle_t task) { if (task == &worker_fn) notifications++; }
+uint32_t ulTaskNotifyTake(int clear, TickType_t timeout)
+{
+    (void)clear; (void)timeout;
+    int count = notifications;
+    notifications = 0;
+    return count;
+}
+void vTaskSuspend(TaskHandle_t task) { (void)task; record("suspend "); }
+esp_err_t esp_timer_stop(esp_timer_handle_t timer)
+{
+    (void)timer;
+    record("timer-stop ");
+    return ESP_OK;
+}
+int ble_gap_event_listener_unregister(struct ble_gap_event_listener *l)
+{
+    (void)l;
+    record("unregister ");
+    return 0;
+}
+esp_err_t esp_hidd_dev_deinit(esp_hidd_dev_t *dev)
+{
+    (void)dev;
+    record("hid-stop ");
+    return ESP_OK;
+}
+int nimble_port_stop(void)
+{
+    record("stop ");
+    if (fail_stop) return ESP_FAIL;
+    if (!host_timeout) host_fn(NULL);
+    return 0;
+}
+void nimble_port_freertos_deinit(void) { record("delete "); }
+esp_err_t esp_nimble_deinit(void) { record("deinit "); return ESP_OK; }
+esp_err_t esp_bt_controller_disable(void) { record("bt-off "); return ESP_OK; }
+esp_err_t esp_bt_controller_deinit(void) { record("bt-deinit "); return ESP_OK; }
+esp_err_t esp_bt_controller_init(esp_bt_controller_config_t *cfg)
+{
+    (void)cfg;
+    record("bt-init ");
+    return ESP_OK;
+}
+esp_err_t esp_bt_controller_enable(int mode)
+{
+    (void)mode;
+    record("bt-on ");
+    return ESP_OK;
+}
+esp_err_t esp_nimble_init(void) { record("init "); return ESP_OK; }
+
 /* Records whether the mouse lock existed when the host task was started --
  * GAP events take it from the first moment NimBLE runs. */
 static int mock_lock_at_enable = -1;
 esp_err_t esp_nimble_enable(void (*fn)(void *))
 {
-    (void)fn;
+    record("enable ");
+    if (fail_enable) return ESP_FAIL;
+    host_fn = fn;
+    hidd_event_callback(NULL, NULL, ESP_HIDD_START_EVENT, NULL);
     mock_lock_at_enable = (s_mouse_lock != NULL);
     return ESP_OK;
 }
@@ -157,6 +278,15 @@ esp_err_t esp_nimble_enable(void (*fn)(void *))
 
 void setUp(void)
 {
+    binary_count = notifications = restarts = 0;
+    memset(signals, 0, sizeof(signals));
+    fail_stop = fail_enable = host_timeout = switch_again = disc_signalled = false;
+    s_starting = false;
+    ble_hs_cfg.gatts_register_cb = NULL;
+    saved = persisted = restored = mac_slot = 255;
+    sequence[0] = 0;
+    s_switching = false;
+    s_pending_slot = 0;
     /* Reset mock state */
     mock_mbuf_from_flat_return = NULL;
     mock_mbuf_from_flat_calls  = 0;
@@ -194,7 +324,8 @@ void setUp(void)
     mock_conn_find_rc    = 0;
     mock_conn_itvl       = 0;
     mock_lock_at_enable  = -1;
-    s_mouse_lock   = (SemaphoreHandle_t)1;
+    mutex_count = 0;
+    s_mouse_lock = &mutexes[0];
     mock_now_us    = 0;
     mock_lock_depth = 0;
     mock_lock_max_depth = 0;
@@ -866,6 +997,7 @@ void test_forget_wipes_only_the_booted_slot(void)
     s_active_slot = 2;
     set_connected();
     ble_hid_adapter_forget_current_target();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
     TEST_ASSERT_EQUAL_INT(1, clear_bonds_calls);
     TEST_ASSERT_EQUAL_UINT8(2, clear_bonds_slot);
     TEST_ASSERT_EQUAL_INT(1, mock_adv_stop_calls);
@@ -904,43 +1036,165 @@ void test_encryption_during_forget_does_not_save_old_keys(void)
  * TARGET SWITCH -- the radio goes quiet before the bond save
  * ================================================================== */
 
+static void during_wait(void)
+{
+    record("disconnect ");
+    if (switch_again) {
+        ble_on_target_switch(1, 2, NULL);
+        ble_on_target_switch(2, 3, NULL);
+    }
+    gap_event(BLE_GAP_EVENT_ENC_CHANGE);
+    gap_event(BLE_GAP_EVENT_DISCONNECT);
+}
+
+static void boot_for_switch(void)
+{
+    ble_hid_adapter_create(0);
+    sequence[0] = 0;
+    mock_adv_start_calls = 0;
+}
+
+void test_usb_callback_only_queues_latest_slot(void)
+{
+    boot_for_switch();
+    set_connected();
+    ble_on_target_switch(0, 1, NULL);
+    ble_on_target_switch(1, 3, NULL);
+    TEST_ASSERT_EQUAL_INT(0, save_bonds_calls);
+    TEST_ASSERT_EQUAL_INT(0, mock_adv_stop_calls);
+    TEST_ASSERT_EQUAL_INT(0, mock_terminate_calls);
+    TEST_ASSERT_EQUAL_INT(2, notifications);
+    TEST_ASSERT_TRUE(worker_fn == ble_switch_task);
+    TEST_ASSERT_EQUAL_STRING("", sequence);
+    process_pending_switches();
+    TEST_ASSERT_EQUAL_STRING("timer-stop disconnect save persist unregister hid-stop "
+                             "stop suspend delete deinit bt-off bt-deinit restore mac "
+                             "bt-init bt-on init enable timer-start", sequence);
+    TEST_ASSERT_EQUAL_INT(0, restarts);
+    TEST_ASSERT_TRUE(disc_signalled);
+    TEST_ASSERT_EQUAL_INT(1, mock_terminate_calls);
+    TEST_ASSERT_EQUAL_INT(0, saved);
+    TEST_ASSERT_EQUAL_INT(3, persisted);
+    TEST_ASSERT_EQUAL_INT(3, restored);
+    TEST_ASSERT_EQUAL_INT(3, mac_slot);
+    TEST_ASSERT_EQUAL_INT(3, s_active_slot);
+    TEST_ASSERT_EQUAL_INT(1, mock_adv_start_calls);
+    TEST_ASSERT_EQUAL_STRING("OmniHID 4", s_device_name);
+    TEST_ASSERT_EQUAL_INT(20, mock_params.itvl_min);
+    TEST_ASSERT_EQUAL_INT(20, mock_params.itvl_max);
+    TEST_ASSERT_EQUAL_INT(0, s_kb_val_handle);
+    TEST_ASSERT_EQUAL_INT(0, s_mouse_val_handle);
+    TEST_ASSERT_FALSE(s_switching);
+}
+
+static void run_switch(void)
+{
+    ble_on_target_switch(0, 1, NULL);
+    process_pending_switches();
+}
+
+void test_requests_during_disconnect_switch_again_to_latest(void)
+{
+    boot_for_switch();
+    set_connected();
+    switch_again = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(0, restarts);
+    TEST_ASSERT_EQUAL_INT(2, save_bonds_calls);
+    TEST_ASSERT_EQUAL_INT(1, saved);
+    TEST_ASSERT_EQUAL_INT(3, s_active_slot);
+    TEST_ASSERT_EQUAL_INT(3, restored);
+    TEST_ASSERT_EQUAL_INT(3, persisted);
+    TEST_ASSERT_EQUAL_INT(3, mac_slot);
+    TEST_ASSERT_EQUAL_INT(2, mock_adv_start_calls);
+    TEST_ASSERT_EQUAL_INT(3, binary_count);
+    TEST_ASSERT_EQUAL_INT(3, mutex_count);
+}
+
+void test_host_stop_failure_reboots(void)
+{
+    boot_for_switch();
+    fail_stop = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_NULL(strstr(sequence, "delete"));
+}
+
+void test_host_timeout_reboots(void)
+{
+    boot_for_switch();
+    host_timeout = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_NULL(strstr(sequence, "delete"));
+}
+
+void test_enable_failure_reboots(void)
+{
+    boot_for_switch();
+    fail_enable = true;
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
+    TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
+}
+
+void test_switch_quiesces_reports(void)
+{
+    set_connected();
+    s_switching = true;
+    s_pend_x = 10;
+    ble_send_keyboard(0, &(hid_keyboard_report_t){0}, NULL);
+    ble_send_mouse(0, &(hid_mouse_report_t){.x = 10}, NULL);
+    mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL_INT(10, s_pend_x);
+    TEST_ASSERT_EQUAL_INT(0, mock_mbuf_from_flat_calls);
+}
+
 void test_switch_stops_advertising_before_saving(void)
 {
+    boot_for_switch();
     /* The bug: the switch's disconnect re-advertised, the computer reconnected
      * inside the save, and slot 0's backup kept 1 of its 8 keys. */
     set_connected();
-    ble_on_target_switch(0, 1, NULL);
+    run_switch();
     TEST_ASSERT_EQUAL_INT(1, save_bonds_calls);
     TEST_ASSERT_EQUAL_INT(1, adv_stops_at_save);
 }
 
 void test_disconnect_caused_by_switch_does_not_readvertise(void)
 {
+    boot_for_switch();
     set_connected();
-    ble_on_target_switch(0, 1, NULL);
+    s_switching = true;
     gap_event(BLE_GAP_EVENT_DISCONNECT);
     TEST_ASSERT_EQUAL_INT(0, mock_adv_start_calls);
 }
 
 void test_encryption_during_switch_does_not_save_again(void)
 {
+    boot_for_switch();
     set_connected();
-    ble_on_target_switch(0, 1, NULL);
-    gap_event(BLE_GAP_EVENT_ENC_CHANGE);   /* status 0: success */
+    run_switch();
+    TEST_ASSERT_NOT_NULL(strstr(sequence, "disconnect "));
     TEST_ASSERT_EQUAL_INT(1, save_bonds_calls);   /* only the switch's own */
 }
 
 void test_switch_retries_a_failed_save_once(void)
 {
+    boot_for_switch();
     save_bonds_fails = 1;
-    ble_on_target_switch(0, 1, NULL);
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(0, restarts);
+    TEST_ASSERT_EQUAL_INT(1, s_active_slot);
     TEST_ASSERT_EQUAL_INT(2, save_bonds_calls);
 }
 
 void test_switch_does_not_loop_on_a_save_that_keeps_failing(void)
 {
+    boot_for_switch();
     save_bonds_fails = 10;
-    ble_on_target_switch(0, 1, NULL);
+    run_switch();
+    TEST_ASSERT_EQUAL_INT(1, restarts);
     TEST_ASSERT_EQUAL_INT(2, save_bonds_calls);
 }
 
@@ -1224,6 +1478,12 @@ int main(void)
     RUN_TEST(test_ordinary_disconnect_still_readvertises);
     RUN_TEST(test_encryption_during_forget_does_not_save_old_keys);
 
+    RUN_TEST(test_usb_callback_only_queues_latest_slot);
+    RUN_TEST(test_requests_during_disconnect_switch_again_to_latest);
+    RUN_TEST(test_host_stop_failure_reboots);
+    RUN_TEST(test_host_timeout_reboots);
+    RUN_TEST(test_enable_failure_reboots);
+    RUN_TEST(test_switch_quiesces_reports);
     /* Target switch */
     RUN_TEST(test_switch_stops_advertising_before_saving);
     RUN_TEST(test_disconnect_caused_by_switch_does_not_readvertise);

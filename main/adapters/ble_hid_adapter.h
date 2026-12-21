@@ -3,8 +3,8 @@
  *
  * Single-connection BLE HID peripheral using the KoStard switching pattern.
  * Each target slot has a unique MAC address and device name ("OmniHID 1"-"OmniHID 4").
- * Only one BLE connection is active at a time. Target switching triggers a
- * full chip reboot to change BLE identity.
+ * Only one BLE connection is active at a time. Target switching restarts
+ * BLE with the new identity while USB Host continues running.
  *
  * Pre-requisites (caller must do before ble_hid_adapter_create):
  *   1. nvs_flash_init()
@@ -32,13 +32,13 @@
  *              ("OmniHID 1" through "OmniHID 4"). MAC and bonds must already
  *              be configured via nvs_bond_manager before this call.
  *
- * The returned port's on_target_switch callback saves bonds, persists the
- * new slot, and reboots the chip. It does not return.
+ * The returned port's on_target_switch callback queues the latest slot
+ * and returns immediately. A worker saves bonds and restarts BLE.
  */
 hid_output_port_t ble_hid_adapter_create(uint8_t active_slot);
 
 /*
- * Forget every pairing of the booted target and reboot into it clean.
+ * Forget every pairing of the active target and reboot into it clean.
  *
  * Stops advertising, drops the link, erases the slot's bond backup and the
  * live NimBLE store, then reboots. The next computer to connect pairs from
