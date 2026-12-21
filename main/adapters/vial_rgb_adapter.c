@@ -2,7 +2,6 @@
 #include "core/vial_rgb.h"
 
 #include <stdatomic.h>
-#include <string.h>
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -107,6 +106,10 @@ static void attach(uint8_t addr, uint8_t iface)
         ESP_LOGW(TAG, "invalid Raw HID endpoints addr=%u iface=%u", addr, iface);
         return;
     }
+    /* Keep both pipes until DEV_GONE. Reclaiming starts the host at DATA0
+     * while the RP2040 keyboard retains its previous data toggles. */
+    if (!checked("claim", usb_host_interface_claim(s_client, s_dev, s_iface, 0))) return;
+    s_claimed = true;
     s_attached = true;
     ESP_LOGI(TAG, "attached addr=%u iface=%u ep_out=0x%02x ep_in=0x%02x",
              addr, iface, s_out, s_in);
@@ -120,10 +123,9 @@ static bool transfer(uint8_t ep, unsigned timeout_ms)
     usb_transfer_t *t = s_transfer;
     t->device_handle = s_dev;
     t->bEndpointAddress = ep;
-    t->num_bytes = ep ? VIAL_RGB_PACKET_SIZE : sizeof(usb_setup_packet_t);
+    t->num_bytes = VIAL_RGB_PACKET_SIZE;
     t->callback = transfer_done;
-    esp_err_t err = ep ? usb_host_transfer_submit(t) : usb_host_transfer_submit_control(s_client, t);
-    if (!checked("submit", err)) return false;
+    if (!checked("submit", usb_host_transfer_submit(t))) return false;
     s_busy = true;
     TickType_t start = xTaskGetTickCount();
     TickType_t limit = pdMS_TO_TICKS(timeout_ms);
@@ -134,9 +136,6 @@ static bool transfer(uint8_t ep, unsigned timeout_ms)
     }
     if (s_busy) {
         if (s_attached) ESP_LOGW(TAG, "timeout ep=0x%02x", ep);
-        /* EP0 is shared and managed by USBH. Wait for its callback in the
-         * task loop after releasing the interrupt pipes. */
-        if (!ep) return false;
         for (int attempt = 0; attempt < 10 && s_busy; attempt++) {
             checked("halt", usb_host_endpoint_halt(s_dev, ep));
             checked("flush", usb_host_endpoint_flush(s_dev, ep));
@@ -153,30 +152,12 @@ static bool transfer(uint8_t ep, unsigned timeout_ms)
     if (!s_attached) return false;
     if (t->status != USB_TRANSFER_STATUS_COMPLETED || t->actual_num_bytes != t->num_bytes) {
         ESP_LOGW(TAG, "ep=0x%02x status=%d bytes=%d", ep, t->status, t->actual_num_bytes);
-        if (ep && t->status != USB_TRANSFER_STATUS_COMPLETED) {
+        if (t->status != USB_TRANSFER_STATUS_COMPLETED) {
             checked("clear", usb_host_endpoint_clear(s_dev, ep));
         }
         return false;
     }
     return true;
-}
-
-/* Newly claimed HCD pipes start at DATA0. CLEAR_FEATURE(ENDPOINT_HALT)
- * synchronizes the keyboard even when the endpoint wasn't stalled. */
-static bool reset_toggle(uint8_t ep)
-{
-    const usb_setup_packet_t setup = {
-        .bmRequestType = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_STANDARD |
-                         USB_BM_REQUEST_TYPE_RECIP_ENDPOINT,
-        .bRequest = USB_B_REQUEST_CLEAR_FEATURE,
-        .wValue = 0,
-        .wIndex = ep,
-        .wLength = 0,
-    };
-    memcpy(s_transfer->data_buffer, &setup, sizeof setup);
-    if (transfer(0, 250)) return true;
-    ESP_LOGW(TAG, "toggle reset failed ep=0x%02x", ep);
-    return false;
 }
 
 static bool set_mode(const vial_rgb_state_t *state, TickType_t *sent_at)
@@ -185,7 +166,7 @@ static bool set_mode(const vial_rgb_state_t *state, TickType_t *sent_at)
     if (!transfer(s_out, 250)) return false;
     if (sent_at) *sent_at = xTaskGetTickCount();
     /* Some keyboards don't echo SET. OUT completion determines success. */
-    transfer(s_in, 80);
+    transfer(s_in, 250);
     return s_attached && !s_busy;
 }
 
@@ -218,11 +199,6 @@ static bool restore_baseline(void)
 
 static bool flash(int slot)
 {
-    /* IDF allocates both DWC2 channels at claim time. Release between
-     * flashes so no channel is reserved while the keyboard is idle. */
-    if (!checked("claim", usb_host_interface_claim(s_client, s_dev, s_iface, 0))) return false;
-    s_claimed = true;
-    if (!reset_toggle(s_out) || !reset_toggle(s_in)) return false;
     if (!s_saved) {
         vial_rgb_build_get_mode(s_transfer->data_buffer);
         if (!transfer(s_out, 250) || !transfer(s_in, 250)) return false;
@@ -240,9 +216,9 @@ static bool flash(int slot)
     bool shown;
     do {
         const vial_rgb_state_t color = vial_rgb_slot_flash_state(slot);
-        shown = show_phase(&color, 150);
-        if (shown && s_slot < 0) shown = show_phase(&off, 70);
-        if (shown && s_slot < 0) shown = show_phase(&color, 150);
+        shown = show_phase(&color, 1200);
+        if (shown && s_slot < 0) shown = show_phase(&off, 250);
+        if (shown && s_slot < 0) shown = show_phase(&color, 1200);
         if (!shown) break;
         slot = atomic_exchange(&s_slot, -1);
     } while (slot >= 0 && s_attached);
@@ -283,18 +259,18 @@ static void vial_rgb_task(void *arg)
             }
             continue;
         }
-        if (s_claimed) {
-            if (!checked("release", usb_host_interface_release(client, s_dev, s_iface))) {
-                pump(pdMS_TO_TICKS(50));
-                continue;
-            }
-            s_claimed = false;
-        }
         if (s_busy) {
             pump(portMAX_DELAY);
             continue;
         }
         if (s_dev && !s_attached) {
+            if (s_claimed) {
+                if (!checked("release", usb_host_interface_release(client, s_dev, s_iface))) {
+                    pump(pdMS_TO_TICKS(50));
+                    continue;
+                }
+                s_claimed = false;
+            }
             if (!checked("close", usb_host_device_close(client, s_dev))) {
                 pump(pdMS_TO_TICKS(50));
                 continue;

@@ -40,7 +40,7 @@ static void replies(void)
 
 static void colors(void)
 {
-    const uint8_t hues[] = {170, 85, 28, 205};
+    const uint8_t hues[] = {170, 85, 128, 205};
     for (int i = 0; i <= 255; i++) {
         vial_rgb_state_t s = vial_rgb_slot_flash_state(i);
         TEST_ASSERT_EQUAL_UINT16(2, s.mode);
