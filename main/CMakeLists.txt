@@ -8,6 +8,8 @@ idf_component_register(
           "core/diag.c"
           "core/usb_recovery.c"
           "core/hid_desc_filter.c"
+          "core/vial_rgb.c"
+          "adapters/vial_rgb_adapter.c"
           "adapters/ble_hid_adapter.c"
           "adapters/nvs_bond_manager.c"
           "adapters/usb_hid_adapter.c"

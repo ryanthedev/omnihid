@@ -24,6 +24,10 @@
 #include "ports/hid_output_port.h"
 #include <stdint.h>
 
+/* Register before creating the adapter. Runs on the BLE host task. */
+typedef void (*ble_ready_cb_t)(uint8_t slot, void *ctx);
+void ble_hid_adapter_set_ready_cb(ble_ready_cb_t cb, void *ctx);
+
 /*
  * Initialize the BLE HID adapter for a specific slot and return a filled
  * output port struct.

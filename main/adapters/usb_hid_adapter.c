@@ -53,6 +53,8 @@
  *   vendor raw HID, consumer control and the like are closed again at once.
  */
 #include "adapters/usb_hid_adapter.h"
+#include "adapters/vial_rgb_adapter.h"
+#include "core/vial_rgb.h"
 #include <inttypes.h>
 
 #include <string.h>
@@ -786,7 +788,7 @@ static void usb_on_diag_recover(void)
 /* Close an interface usb_event_task opened, outside an unplug. The driver
  * calls our DISCONNECTED callback from inside this close (on this task), and
  * that callback queues the second close. */
-static void usb_self_close(hid_host_device_handle_t handle)
+static bool usb_self_close(hid_host_device_handle_t handle)
 {
     s_self_close_handle = handle;
     esp_err_t err = hid_host_device_close(handle);
@@ -794,6 +796,7 @@ static void usb_self_close(hid_host_device_handle_t handle)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "hid_host_device_close failed: %s", esp_err_to_name(err));
     }
+    return err == ESP_OK;
 }
 
 /* -------------------------------------------------------------------------
@@ -843,7 +846,9 @@ static void usb_on_connected(hid_host_device_handle_t handle)
                 ESP_LOGI(TAG, "iface %u: skipped (usage_page=0x%04x, not mouse/keyboard) "
                               "-- closing to free its host channel",
                          (unsigned)params.iface_num, (unsigned)usage_page);
-                usb_self_close(handle);
+                if (usb_self_close(handle) && usage_page == VIAL_RGB_USAGE_PAGE) {
+                    vial_rgb_adapter_attach(params.addr, params.iface_num);
+                }
                 return;
             }
             ESP_LOGI(TAG, "iface %u: report descriptor is %s (usage_page=0x%04x)",

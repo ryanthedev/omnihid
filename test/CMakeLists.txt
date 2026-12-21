@@ -101,8 +101,14 @@ add_executable(test_boot_button test_boot_button.c)
 target_include_directories(test_boot_button PRIVATE ${CORE_INCLUDES})
 target_link_libraries(test_boot_button PRIVATE unity)
 
+add_executable(test_vial_rgb test_vial_rgb.c "${MAIN_DIR}/core/vial_rgb.c")
+target_include_directories(test_vial_rgb PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_vial_rgb PRIVATE -pedantic)
+target_link_libraries(test_vial_rgb PRIVATE unity)
+
 # Convenience target: run all tests
 add_custom_target(run_tests
+    COMMAND test_vial_rgb
     COMMAND test_boot_button
     COMMAND test_target_switcher
     COMMAND test_settings
@@ -112,6 +118,6 @@ add_custom_target(run_tests
     COMMAND test_nvs_bond_manager
     COMMAND test_usb_recovery
     COMMAND test_hid_desc_filter
-    DEPENDS test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter
+    DEPENDS test_vial_rgb test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter
     COMMENT "Running all omnihid tests"
 )

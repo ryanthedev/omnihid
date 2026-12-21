@@ -97,6 +97,15 @@ static SemaphoreHandle_t s_lifecycle_lock;
 static SemaphoreHandle_t s_gap_lock;
 static SemaphoreHandle_t s_adv_lock;
 
+static ble_ready_cb_t s_ready_cb;
+static void *s_ready_ctx;
+
+void ble_hid_adapter_set_ready_cb(ble_ready_cb_t cb, void *ctx)
+{
+    s_ready_cb = cb;
+    s_ready_ctx = ctx;
+}
+
 static bool quiescing(void)
 {
     return s_switching || s_rebooting;
@@ -818,6 +827,10 @@ static int handle_gap_event(struct ble_gap_event *event)
                  event->subscribe.reason,
                  event->subscribe.attr_handle == s_kb_val_handle    ? " (keyboard)" :
                  event->subscribe.attr_handle == s_mouse_val_handle ? " (mouse)" : "");
+        if (s_ready_cb && !quiescing() && event->subscribe.attr_handle == s_kb_val_handle &&
+            event->subscribe.cur_notify == 1 && !event->subscribe.prev_notify) {
+            s_ready_cb(s_active_slot, s_ready_ctx);
+        }
         break;
 
     default:

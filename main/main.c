@@ -27,6 +27,7 @@
 #include "adapters/ble_hid_adapter.h"
 #include "adapters/nvs_bond_manager.h"
 #include "adapters/usb_hid_adapter.h"
+#include "adapters/vial_rgb_adapter.h"
 #include "core/hid_bridge.h"
 #include "core/mouse_settings.h"
 #include "core/settings_mode.h"
@@ -160,6 +161,12 @@ static void boot_button_task(void *arg)
     }
 }
 
+static void on_keyboard_ready(uint8_t slot, void *ctx)
+{
+    (void)ctx;
+    vial_rgb_adapter_flash_slot(slot);
+}
+
 void app_main(void)
 {
     /* NimBLE logs two INFO lines per notify -- at mouse report rate that is a
@@ -201,6 +208,7 @@ void app_main(void)
 
     /* Step 5: Create BLE HID adapter for this slot */
     static hid_output_port_t ble_port;
+    ble_hid_adapter_set_ready_cb(on_keyboard_ready, NULL);
     ble_port = ble_hid_adapter_create(active_slot);
 
     /* Step 6: Init bridge with BLE output and active slot */
@@ -220,6 +228,7 @@ void app_main(void)
 
     /* Step 7: Init USB Host HID adapter */
     usb_hid_adapter_init();
+    vial_rgb_adapter_init();
 
     const gpio_config_t boot = {
         .pin_bit_mask = 1ULL << GPIO_NUM_0,

@@ -1530,9 +1530,43 @@ void test_conn_update_and_disconnect_take_the_lock(void)
     TEST_ASSERT_EQUAL_INT(0, mock_lock_depth);
 }
 
+static void record_ready(uint8_t slot, void *ctx)
+{
+    unsigned *calls = ctx;
+    TEST_ASSERT_EQUAL_UINT8(2, slot);
+    (*calls)++;
+}
+
+static void test_ready_subscription(void)
+{
+    unsigned calls = 0;
+    ble_hid_adapter_set_ready_cb(record_ready, &calls);
+    s_active_slot = 2;
+    s_kb_val_handle = 11;
+    s_mouse_val_handle = 12;
+    struct ble_gap_event ev = {.type = BLE_GAP_EVENT_SUBSCRIBE};
+    ev.subscribe.attr_handle = 12;
+    ev.subscribe.cur_notify = 1;
+    our_gap_event(&ev, NULL);
+    TEST_ASSERT_EQUAL_UINT(0, calls);
+    ev.subscribe.attr_handle = 11;
+    our_gap_event(&ev, NULL);
+    TEST_ASSERT_EQUAL_UINT(1, calls);
+    ev.subscribe.prev_notify = 1;
+    ev.subscribe.cur_notify = 0;
+    our_gap_event(&ev, NULL);
+    ev.subscribe.prev_notify = 0;
+    ev.subscribe.cur_notify = 1;
+    s_switching = true;
+    our_gap_event(&ev, NULL);
+    TEST_ASSERT_EQUAL_UINT(1, calls);
+    ble_hid_adapter_set_ready_cb(NULL, NULL);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_ready_subscription);
 
     /* Keyboard send paths */
     RUN_TEST(test_send_keyboard_not_connected_returns_0);
