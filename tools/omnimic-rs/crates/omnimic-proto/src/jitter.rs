@@ -5,6 +5,7 @@ const F: u64 = FRAME as u64;
 const FADE: usize = 96;
 // One extra slot for partial consumption at the head.
 const SLOTS: usize = 13;
+const CEILING: u64 = 12 * F;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Silent,
@@ -29,6 +30,11 @@ pub struct JitterBuffer {
     filtered: f64,
     last_arrival: Option<(u64, u64)>,
     stable: usize,
+    /// Concealing a hole that has audio queued beyond it: the timeline keeps moving instead
+    /// of holding position to prefill.
+    gliding: bool,
+    /// Callbacks spent silent while holding audio, bounded by the ceiling.
+    waited: u64,
     initial: usize,
     target: usize,
     last: i16,
@@ -69,6 +75,8 @@ impl JitterBuffer {
             filtered: 0.,
             last_arrival: None,
             stable: 0,
+            gliding: false,
+            waited: 0,
             initial,
             target: initial,
             last: 0,
@@ -90,8 +98,20 @@ impl JitterBuffer {
     pub fn state(&self) -> State {
         self.state
     }
+    /// Audio actually held at or after the playout position; missing frames do not count.
     pub fn depth_samples(&self) -> u64 {
+        self.buffered().map(|t| t + F - t.max(self.head)).sum()
+    }
+    /// Playout latency: the timeline distance to the newest frame, including missing frames.
+    fn span(&self) -> u64 {
         self.end.saturating_sub(self.head)
+    }
+    /// Start times of frames holding unplayed audio, in no particular order.
+    fn buffered(&self) -> impl Iterator<Item = u64> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|s| s.start)
+            .filter(|t| t + F > self.head)
     }
     pub fn target_frames(&self) -> usize {
         self.target
@@ -116,6 +136,8 @@ impl JitterBuffer {
         self.filtered = 0.;
         self.ppm = 0.;
         self.stable = 0;
+        self.gliding = false;
+        self.waited = 0;
         self.target = self.initial;
         self.jitter_us = 0.;
         self.state = if active {
@@ -151,6 +173,81 @@ impl JitterBuffer {
         let slot = &self.slots[Self::index(t - offset as u64)];
         (slot.start == Some(t - offset as u64)).then(|| slot.data[offset])
     }
+    /// Sample at `t` plus the fractional playout phase.
+    fn interpolated(&self, t: u64) -> Option<i16> {
+        let a = self.sample(t)?;
+        let b = self.sample(t + 1).unwrap_or(a);
+        Some((a as f64 + (b as f64 - a as f64) * self.phase).round() as i16)
+    }
+    /// Fade from the last output. `blend == 0` means a source is already armed and nothing
+    /// has been rendered since, so that source still continues the output.
+    fn arm_fade(&mut self) {
+        if self.blend != 0 {
+            self.tail.fill(self.last);
+            self.blend = 0;
+        }
+    }
+    /// Fade from the audio that was due next, continuing any fade already in progress.
+    fn arm_crossfade(&mut self) {
+        if self.blend == 0 {
+            return;
+        }
+        let mut due = self.last;
+        for i in 0..FADE {
+            due = self.interpolated(self.head + i as u64).unwrap_or(due);
+            // Reads stay ahead of writes because `blend` is at least one.
+            self.tail[i] = self.faded(self.blend + i, due);
+        }
+        self.blend = 0;
+    }
+    fn conceal(&mut self) {
+        self.state = State::Conceal;
+        self.stable = 0;
+        self.waited = 0;
+        self.underruns += 1;
+        self.target = (self.target + 1).min(8);
+    }
+    /// Move the playout position past missing frames to the oldest buffered audio.
+    fn skip_gap(&mut self) {
+        if let Some(t) = self.buffered().min()
+            && t > self.head
+        {
+            self.head = t;
+            self.phase = 0.;
+        }
+    }
+    /// Restore the latency ceiling, always leaving `head` on buffered audio.
+    fn trim(&mut self) {
+        if self.state != State::Playing {
+            self.skip_gap();
+            if self.span() <= CEILING {
+                return;
+            }
+        }
+        let landing = self.end - self.target as u64 * F;
+        let oldest = self.end - CEILING;
+        let kept = self
+            .buffered()
+            .filter(|t| (oldest..=landing).contains(t))
+            .max();
+        if let Some(t) = kept {
+            self.head = t;
+            return;
+        }
+        // Nothing is old enough to preserve the target latency, so prefill again.
+        self.head = landing;
+        self.skip_gap();
+        if self.state == State::Playing {
+            self.conceal();
+        }
+        self.gliding = false;
+    }
+    /// Playback may start once the target is really buffered. Under sustained loss that can
+    /// never happen, so the wait is also bounded by the latency ceiling.
+    fn ready(&self) -> bool {
+        let depth = self.depth_samples();
+        depth >= self.target as u64 * F || (depth > 0 && self.waited * F >= CEILING)
+    }
     /// Accept authenticated audio from either path. Arrival time is monotonic microseconds.
     pub fn push(&mut self, g: u32, t: u64, data: &[i16; FRAME], us: u64) -> bool {
         let Some(end) = t.checked_add(F) else {
@@ -170,7 +267,7 @@ impl JitterBuffer {
             return false;
         }
         if t < self.head {
-            if self.started || self.end - t > 12 * F {
+            if self.started || self.end - t > CEILING {
                 self.late += 1;
                 return false;
             }
@@ -184,53 +281,90 @@ impl JitterBuffer {
             self.reordered += 1
         }
         self.observe(t, us);
+        let before = self.depth_samples();
         self.end = self.end.max(end);
-        if self.depth_samples() > 12 * F {
-            for i in 0..FADE {
-                self.tail[i] = self.sample(self.head + i as u64).unwrap_or(self.last);
-            }
-            self.blend = 0;
-            self.overflows += 1;
-            self.head = self.end - self.target as u64 * F;
+        let over = self.span() > CEILING;
+        // Capture before the new frame can reuse the slot at the old head. Outside Playing
+        // the buffered audio was never due, so the output continues from what was rendered.
+        if over && self.state == State::Playing {
+            self.arm_crossfade();
         }
         self.slots[idx].start = Some(t);
         self.slots[idx].data.copy_from_slice(data);
+        if over {
+            self.trim();
+            // Skipping a gap discards nothing; only lost audio is an overflow.
+            if self.depth_samples() < before + F {
+                self.overflows += 1;
+            }
+        }
         self.received += 1;
         true
     }
-    fn mix(&mut self, x: i16) -> i16 {
-        self.last = if self.blend < FADE {
-            let i = self.blend;
-            self.blend += 1;
+    /// `x` crossfaded with the fade source at position `i`.
+    fn faded(&self, i: usize, x: i16) -> i16 {
+        if i < FADE {
             let a = self.tail[i] as f64;
             (a + (x as f64 - a) * self.fade[i]).round() as i16
         } else {
             x
-        };
+        }
+    }
+    fn mix(&mut self, x: i16) -> i16 {
+        self.last = self.faded(self.blend, x);
+        self.blend = (self.blend + 1).min(FADE);
         self.last
     }
     /// Render one 10 ms callback. No heap operations or synchronization.
     pub fn render(&mut self, out: &mut [i16; FRAME]) {
-        if self.active
-            && self.state != State::Playing
-            && self.depth_samples() >= self.target as u64 * F
-        {
+        if self.active && self.state != State::Playing && !self.gliding && self.ready() {
+            self.skip_gap();
             self.state = State::Playing;
             self.started = true;
-            if self.blend == FADE {
-                self.tail.fill(0);
-                self.blend = 0;
-            }
+            self.waited = 0;
+            self.arm_fade();
         }
-        if self.state != State::Playing {
+        if self.state == State::Playing {
+            self.control();
+        } else if !self.gliding {
             for x in out {
                 *x = self.mix(0)
             }
             if self.state == State::Conceal {
                 self.concealed_samples += F;
             }
+            if self.depth_samples() > 0 {
+                self.waited += 1;
+            }
             return;
         }
+        let step = 1. + self.ppm / 1e6;
+        for x in out {
+            let due = self.interpolated(self.head);
+            if due.is_some() && self.state == State::Conceal {
+                self.state = State::Playing;
+                self.gliding = false;
+                self.arm_fade();
+            } else if due.is_none() {
+                if self.state == State::Playing {
+                    self.conceal();
+                    self.gliding = self.depth_samples() > 0;
+                    self.arm_fade();
+                }
+                self.concealed_samples += 1;
+            }
+            *x = self.mix(due.unwrap_or(0));
+            // With nothing queued, hold position so that late audio is still playable.
+            if due.is_some() || self.gliding {
+                self.phase += step;
+                let consumed = self.phase as u64;
+                self.phase -= consumed as f64;
+                self.head = self.head.saturating_add(consumed);
+            }
+        }
+    }
+    /// Per-callback target decay and drift correction, frozen outside Playing.
+    fn control(&mut self) {
         if self.desired() < self.target {
             self.stable += 1;
             if self.stable >= 1000 {
@@ -238,36 +372,8 @@ impl JitterBuffer {
                 self.stable = 0;
             }
         }
-        let err = self.depth_samples() as f64 / 48. - self.target as f64 * 10.;
+        let err = self.span() as f64 / 48. - self.target as f64 * 10.;
         self.filtered += (err - self.filtered) / 100.;
         self.ppm = (40. * self.filtered).clamp(-300., 300.);
-        let step = 1. + self.ppm / 1e6;
-        for x in out {
-            let value = if let Some(a) = self.sample(self.head) {
-                if self.state == State::Conceal {
-                    self.state = State::Playing;
-                    self.tail.fill(0);
-                    self.blend = 0;
-                }
-                let b = self.sample(self.head + 1).unwrap_or(a);
-                (a as f64 + (b as f64 - a as f64) * self.phase).round() as i16
-            } else {
-                if self.state == State::Playing {
-                    self.state = State::Conceal;
-                    self.stable = 0;
-                    self.underruns += 1;
-                    self.target = (self.target + 1).min(8);
-                    self.tail.fill(self.last);
-                    self.blend = 0;
-                }
-                self.concealed_samples += 1;
-                0
-            };
-            *x = self.mix(value);
-            self.phase += step;
-            let consumed = self.phase as u64;
-            self.phase -= consumed as f64;
-            self.head = self.head.saturating_add(consumed);
-        }
     }
 }

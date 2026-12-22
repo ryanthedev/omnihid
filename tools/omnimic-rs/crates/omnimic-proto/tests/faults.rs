@@ -278,21 +278,24 @@ fn exact_control_lengths_and_direction() {
 #[test]
 fn trim_overlap_and_target() {
     let mut b = JitterBuffer::new(LAN);
-    for i in 0..13 {
+    let mut out = [0; FRAME];
+    for i in 0..14 {
         b.push(
             1,
             i * 480,
             &[if i < 10 { 1000 } else { -1000 }; FRAME],
             i * 10000,
         );
+        if i == 2 {
+            b.render(&mut out);
+        }
     }
     assert_eq!(b.overflows, 1);
     assert_eq!(b.depth_samples(), 1440);
-    let mut out = [0; FRAME];
     b.render(&mut out);
     assert_eq!((out[0], out[95]), (1000, -1000));
     assert!(out[..96].windows(2).all(|p| p[0] >= p[1]));
-    for i in 13..1011 {
+    for i in 14..1011 {
         b.push(1, i * 480, &[1; FRAME], i * 10000);
         b.render(&mut out);
     }
@@ -337,4 +340,199 @@ fn bounded_frames() {
     buf.extend_from_slice(&(bad.len() as u32).to_be_bytes());
     buf.extend_from_slice(bad);
     assert!(!format!("{:?}", read_frame(&buf[..]).unwrap_err()).contains("sensitive"));
+}
+/// Fill, start playback, then return with `n` frames rendered.
+fn playing(value: i16, n: u64) -> JitterBuffer {
+    let mut b = JitterBuffer::new(LAN);
+    for i in 0..n + 2 {
+        b.push(1, i * 480, &[value; FRAME], i * 10000);
+        if i >= 2 {
+            b.render(&mut [0; FRAME]);
+        }
+    }
+    assert_eq!(b.state(), State::Playing);
+    b
+}
+#[test]
+fn trim_before_playback_fades_from_last_output() {
+    // Prefill: nothing was ever rendered, so the discarded audio must not be heard.
+    let mut b = JitterBuffer::new(LAN);
+    for i in 0..13 {
+        b.push(1, i * 480, &[1000; FRAME], i * 10000);
+    }
+    assert_eq!(b.overflows, 1);
+    let mut out = [0; FRAME];
+    b.render(&mut out);
+    assert_eq!((out[0], out[95]), (0, 1000));
+    assert!(out[..96].windows(2).all(|p| p[0] <= p[1]));
+
+    // Conceal: the last output was silence, even though a burst is then trimmed twice.
+    let mut b = playing(1000, 10);
+    for _ in 0..5 {
+        b.render(&mut out);
+    }
+    assert_eq!((b.state(), out), (State::Conceal, [0; FRAME]));
+    for i in 12..40 {
+        b.push(1, i * 480, &[-1000; FRAME], 400_000);
+    }
+    assert!(b.overflows >= 2);
+    b.render(&mut out);
+    assert_eq!((out[0], out[95]), (0, -1000));
+    assert!(out[..96].windows(2).all(|p| p[0] >= p[1]));
+}
+#[test]
+fn repeated_trims_keep_first_tail() {
+    let mut b = playing(1000, 10);
+    // Frames 12.. were never rendered; only the first trim sees audio due next.
+    for i in 12..60 {
+        b.push(1, i * 480, &[-1000; FRAME], 120_000);
+    }
+    assert!(b.overflows >= 2);
+    let mut out = [0; FRAME];
+    b.render(&mut out);
+    assert_eq!((out[0], out[95]), (1000, -1000));
+    assert!(out[..96].windows(2).all(|p| p[0] >= p[1]));
+}
+#[test]
+fn recovery_during_fade_is_continuous() {
+    let mut b = JitterBuffer::new(LAN);
+    let mut out = [0; FRAME];
+    let (mut next, mut prev, mut straddled) = (0, 0, 0);
+    for round in 0..10 {
+        // Excess depth speeds playout by up to 300 ppm. After ~350 callbacks the queue runs
+        // dry about 50 samples before a callback ends, so the next burst lands mid-fade.
+        for tick in 0..400 {
+            let frames = match tick {
+                // Alternate bursts at the ceiling with ones that are trimmed.
+                0 => 12 + 2 * (round % 2),
+                1..350 => 1,
+                _ => 0,
+            };
+            for _ in 0..frames {
+                b.push(1, next * 480, &[10000; FRAME], next * 10000);
+                next += 1;
+            }
+            b.render(&mut out);
+            for x in out {
+                // A 96-sample raised cosine over 10000 steps by at most ~166.
+                assert!((i32::from(x) - prev).abs() < 200, "click in round {round}");
+                prev = i32::from(x);
+            }
+            if b.state() == State::Conceal {
+                straddled += usize::from((2000..8000).contains(&prev));
+                break;
+            }
+        }
+    }
+    assert!(straddled > 0 && b.overflows > 0);
+}
+#[test]
+fn dropped_gap_rebuffers_real_audio() {
+    // Frames lost in flight, not queued: 5 stays inside the ceiling, 13 and 100 exceed it.
+    for gap in [5, 13, 100] {
+        let mut b = playing(1000, 20);
+        let mut out = [0; FRAME];
+        let resume = 22 + gap;
+        for _ in 22..resume {
+            b.render(&mut out);
+        }
+        assert_eq!(b.state(), State::Conceal);
+        assert_eq!((b.depth_samples(), b.underruns), (0, 1));
+        let target = b.target_frames() as u64;
+        for n in 1..=20 {
+            let i = resume + n - 1;
+            b.push(1, i * 480, &[700; FRAME], i * 10000);
+            if n <= target {
+                assert_eq!(b.depth_samples(), n * 480, "gap {gap}");
+            }
+            b.render(&mut out);
+            if n < target {
+                assert_eq!((b.state(), out), (State::Conceal, [0; FRAME]));
+            } else {
+                assert_eq!(b.state(), State::Playing);
+                assert_eq!(out[0], if n == target { 0 } else { 700 });
+                assert_eq!(out[96..], [700; FRAME - 96]);
+            }
+        }
+        assert_eq!((b.underruns, b.overflows), (1, 0), "gap {gap}");
+        assert_eq!(b.target_frames() as u64, target);
+    }
+}
+#[test]
+fn gap_past_ceiling_while_playing_rebuffers() {
+    let mut b = playing(1000, 10);
+    let mut out = [0; FRAME];
+    // The timeline jumps while two frames are still queued.
+    b.push(1, 60 * 480, &[-1000; FRAME], 120_000);
+    assert_eq!((b.state(), b.depth_samples()), (State::Conceal, 480));
+    b.render(&mut out);
+    assert_eq!((out[0], out[95]), (1000, 0));
+    assert!(out.iter().all(|x| *x >= 0));
+    // The jump itself reads as jitter, so the target is now at its maximum.
+    assert_eq!(b.target_frames(), 8);
+    for i in 61..68 {
+        assert_eq!(b.state(), State::Conceal);
+        b.push(1, i * 480, &[-1000; FRAME], 130_000);
+    }
+    b.render(&mut out);
+    assert_eq!((b.state(), out[0], out[95]), (State::Playing, 0, -1000));
+    assert_eq!((b.underruns, b.overflows), (1, 1));
+}
+#[test]
+fn trim_skips_missing_landing_slot() {
+    let mut b = playing(1000, 10);
+    // Frame 22 breaches the ceiling, and a three-frame trim would land on missing frame 20.
+    for i in (12..23).filter(|i| *i != 20) {
+        assert_eq!(b.overflows, 0);
+        b.push(1, i * 480, &[1000; FRAME], i * 10000);
+    }
+    assert_eq!((b.overflows, b.target_frames()), (1, 3));
+    // Frames 19, 21 and 22 are kept.
+    assert_eq!(b.depth_samples(), 3 * 480);
+    let mut out = [0; FRAME];
+    b.render(&mut out);
+    assert_eq!((b.state(), b.underruns), (State::Playing, 0));
+    assert_eq!(out, [1000; FRAME]);
+}
+#[test]
+fn isolated_hole_keeps_the_timeline() {
+    let mut b = playing(1000, 10);
+    let mut out = [0; FRAME];
+    let mut silent = 0;
+    for i in 12..40 {
+        if i != 20 {
+            b.push(1, i * 480, &[1000; FRAME], i * 10000);
+        }
+        b.render(&mut out);
+        silent += out.iter().filter(|x| **x == 0).count();
+    }
+    // Exactly the lost frame is concealed; audio queued behind it is not held back.
+    assert_eq!((b.underruns, b.concealed_samples), (1, 480));
+    assert!(silent <= 480);
+    assert_eq!(b.state(), State::Playing);
+}
+#[test]
+fn heavy_loss_never_starves_playback() {
+    // Two of three frames lost. Occupancy cannot reach the overlay target of five within
+    // the twelve-frame ceiling, and later cannot reach the maximum target of eight.
+    for path in [LAN, OVERLAY] {
+        let mut b = JitterBuffer::new(path);
+        let mut out = [0; FRAME];
+        let mut heard = 0;
+        for i in 0..3000 {
+            if i % 3 == 0 {
+                b.push(1, i * 480, &[800; FRAME], i * 10000);
+            }
+            b.render(&mut out);
+            if i == 30 {
+                assert!(b.underruns > 0, "playback never started");
+            }
+            if i >= 2000 {
+                heard += out.iter().filter(|x| **x != 0).count();
+            }
+        }
+        assert_eq!(b.target_frames(), 8);
+        // Essentially every one of the ~333 delivered frames is played.
+        assert!(heard >= 330 * 480, "{heard}");
+    }
 }
