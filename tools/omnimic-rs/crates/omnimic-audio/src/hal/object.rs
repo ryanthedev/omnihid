@@ -1,0 +1,305 @@
+//! Typed access to `AudioObject` properties and listeners.
+use crate::backend::{BackendError, event};
+use objc2_core_audio::*;
+use objc2_core_audio_types::AudioStreamBasicDescription;
+use objc2_core_foundation::{CFRetained, CFString};
+use std::{
+    ffi::c_void,
+    mem::{MaybeUninit, size_of},
+    ptr::{NonNull, null},
+    sync::atomic::{AtomicU32, Ordering},
+    thread::Thread,
+};
+
+/// `kAudioObjectSystemObject`, which the bindings type as a C `int`.
+pub(super) const SYSTEM: AudioObjectID = kAudioObjectSystemObject.unsigned_abs();
+
+#[allow(non_upper_case_globals)] // CoreAudio constant names
+pub(super) fn check(status: i32) -> Result<(), BackendError> {
+    match status {
+        0 => Ok(()),
+        kAudioHardwareBadObjectError | kAudioHardwareBadDeviceError => Err(BackendError::Lost),
+        code => Err(BackendError::Os(code)),
+    }
+}
+
+pub(super) fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress {
+        mSelector: selector,
+        mScope: scope,
+        mElement: kAudioObjectPropertyElementMain,
+    }
+}
+pub(super) fn global(selector: u32) -> AudioObjectPropertyAddress {
+    address(selector, kAudioObjectPropertyScopeGlobal)
+}
+
+/// Types the HAL fills in as plain bytes.
+///
+/// # Safety
+/// Every bit pattern must be a valid value.
+pub(super) unsafe trait Pod: Copy {}
+// SAFETY: these are integers, floats, or C structs made only of them.
+unsafe impl Pod for u32 {}
+// SAFETY: as above.
+unsafe impl Pod for f64 {}
+// SAFETY: as above.
+unsafe impl Pod for AudioStreamBasicDescription {}
+
+fn data_size<T>() -> u32 {
+    u32::try_from(size_of::<T>()).expect("property types are small")
+}
+
+pub(super) fn has(id: AudioObjectID, mut address: AudioObjectPropertyAddress) -> bool {
+    // SAFETY: `address` outlives the call.
+    unsafe { AudioObjectHasProperty(id, NonNull::from(&mut address)) }
+}
+
+/// Read a fixed-size property, with an optional pointer-sized qualifier.
+fn read<T>(
+    id: AudioObjectID,
+    mut address: AudioObjectPropertyAddress,
+    qualifier: Option<&*const CFString>,
+) -> Result<MaybeUninit<T>, BackendError> {
+    let mut value = MaybeUninit::<T>::zeroed();
+    let mut size = data_size::<T>();
+    let (qualifier_size, qualifier) = qualifier.map_or((0, null()), |q| {
+        (
+            data_size::<*const CFString>(),
+            std::ptr::from_ref(q).cast::<c_void>(),
+        )
+    });
+    // SAFETY: every pointer outlives the call and the sizes match the pointees.
+    check(unsafe {
+        AudioObjectGetPropertyData(
+            id,
+            NonNull::from(&mut address),
+            qualifier_size,
+            qualifier,
+            NonNull::from(&mut size),
+            NonNull::from(&mut value).cast(),
+        )
+    })?;
+    if size == data_size::<T>() {
+        Ok(value)
+    } else {
+        Err(BackendError::Os(kAudioHardwareBadPropertySizeError))
+    }
+}
+
+pub(super) fn get<T: Pod>(
+    id: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) -> Result<T, BackendError> {
+    // SAFETY: fully written by the HAL, and `Pod` admits any bit pattern.
+    read(id, address, None).map(|v| unsafe { v.assume_init() })
+}
+
+pub(super) fn get_string(
+    id: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) -> Result<String, BackendError> {
+    // SAFETY: a nullable pointer; the zeroed initial value is `None`.
+    let raw = read::<Option<NonNull<CFString>>>(id, address, None)
+        .map(|v| unsafe { v.assume_init() })?
+        .ok_or(BackendError::Os(kAudioHardwareUnspecifiedError))?;
+    // SAFETY: the HAL returns CFString properties with a +1 retain for the caller.
+    Ok(unsafe { CFRetained::from_raw(raw) }.to_string())
+}
+
+/// Translate a persistent UID. Returns `None` when no such device is present.
+pub(super) fn translate_uid(uid: &str) -> Result<Option<AudioObjectID>, BackendError> {
+    let uid = CFString::from_str(uid);
+    let qualifier: *const CFString = &raw const *uid;
+    let address = global(kAudioHardwarePropertyTranslateUIDToDevice);
+    let id = read::<u32>(SYSTEM, address, Some(&qualifier))?;
+    // SAFETY: fully written by the HAL.
+    let id = unsafe { id.assume_init() };
+    Ok((id != kAudioObjectUnknown).then_some(id))
+}
+
+/// Read a variable-size property into 8-byte aligned storage.
+pub(super) fn get_blob(
+    id: AudioObjectID,
+    mut address: AudioObjectPropertyAddress,
+) -> Result<(Vec<u64>, usize), BackendError> {
+    let mut size = 0;
+    // SAFETY: both pointers outlive the call.
+    check(unsafe {
+        AudioObjectGetPropertyDataSize(
+            id,
+            NonNull::from(&mut address),
+            0,
+            null(),
+            NonNull::from(&mut size),
+        )
+    })?;
+    let mut data = vec![0_u64; (size as usize).div_ceil(8).max(2)];
+    // SAFETY: `data` holds at least `size` writable bytes.
+    check(unsafe {
+        AudioObjectGetPropertyData(
+            id,
+            NonNull::from(&mut address),
+            0,
+            null(),
+            NonNull::from(&mut size),
+            NonNull::from(data.as_mut_slice()).cast(),
+        )
+    })?;
+    Ok((data, size as usize))
+}
+
+pub(super) fn get_ids(
+    id: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) -> Result<Vec<AudioObjectID>, BackendError> {
+    let (data, size) = get_blob(id, address)?;
+    Ok(data
+        .iter()
+        .flat_map(|word| {
+            let bytes = word.to_ne_bytes();
+            let [a, b, c, d, e, f, g, h] = bytes;
+            [
+                u32::from_ne_bytes([a, b, c, d]),
+                u32::from_ne_bytes([e, f, g, h]),
+            ]
+        })
+        .take(size / size_of::<AudioObjectID>())
+        .collect())
+}
+
+pub(super) fn set<T: Pod>(
+    id: AudioObjectID,
+    mut address: AudioObjectPropertyAddress,
+    mut value: T,
+) -> Result<(), BackendError> {
+    // SAFETY: every pointer outlives the call and the size matches `value`.
+    check(unsafe {
+        AudioObjectSetPropertyData(
+            id,
+            NonNull::from(&mut address),
+            0,
+            null(),
+            data_size::<T>(),
+            NonNull::from(&mut value).cast(),
+        )
+    })
+}
+
+/// Written by listeners and drained by the supervisor thread.
+pub(super) struct Notifier {
+    pub events: AtomicU32,
+    pub owner: Thread,
+}
+
+pub(super) fn event_bit(selector: u32) -> u32 {
+    #[allow(non_upper_case_globals)] // CoreAudio constant names
+    match selector {
+        kAudioHardwarePropertyDevices => event::DEVICES,
+        kAudioHardwarePropertyDefaultInputDevice => event::DEFAULT_INPUT,
+        kAudioHardwarePropertyServiceRestarted => event::SERVICE_RESTARTED,
+        kAudioDevicePropertyDeviceIsAlive => event::DEVICE_ALIVE,
+        kAudioDevicePropertyNominalSampleRate => event::NOMINAL_RATE,
+        kAudioDevicePropertyStreamConfiguration => event::STREAM_CONFIG,
+        kAudioDeviceProcessorOverload => event::OVERLOAD,
+        _ => 0,
+    }
+}
+
+unsafe extern "C-unwind" fn on_change(
+    _: AudioObjectID,
+    count: u32,
+    addresses: NonNull<AudioObjectPropertyAddress>,
+    client: *mut c_void,
+) -> i32 {
+    // SAFETY: `client` is the `&'static Notifier` given at registration.
+    let notifier = unsafe { &*client.cast::<Notifier>().cast_const() };
+    // SAFETY: the HAL passes `count` valid addresses.
+    let changed = unsafe { std::slice::from_raw_parts(addresses.as_ptr(), count as usize) };
+    let bits = changed
+        .iter()
+        .fold(0, |bits, a| bits | event_bit(a.mSelector));
+    if bits != 0 {
+        notifier.events.fetch_or(bits, Ordering::Release);
+        notifier.owner.unpark();
+    }
+    0
+}
+
+/// One listener registration, removed on drop.
+pub(super) struct Listener {
+    id: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+    /// `'static` because the HAL may still deliver a queued notification after
+    /// removal returns.
+    notifier: &'static Notifier,
+}
+impl Listener {
+    pub fn new(
+        id: AudioObjectID,
+        mut address: AudioObjectPropertyAddress,
+        notifier: &'static Notifier,
+    ) -> Result<Self, BackendError> {
+        // SAFETY: `on_change` only reads `notifier`, which lives forever.
+        check(unsafe {
+            AudioObjectAddPropertyListener(
+                id,
+                NonNull::from(&mut address),
+                Some(on_change),
+                std::ptr::from_ref(notifier).cast_mut().cast(),
+            )
+        })?;
+        Ok(Self {
+            id,
+            address,
+            notifier,
+        })
+    }
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // SAFETY: matches the arguments used at registration. Failure means the
+        // object is gone, and its listeners with it.
+        unsafe {
+            AudioObjectRemovePropertyListener(
+                self.id,
+                NonNull::from(&mut self.address),
+                Some(on_change),
+                std::ptr::from_ref(self.notifier).cast_mut().cast(),
+            )
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_only_sets_bits_and_unparks() {
+        let notifier = Notifier {
+            events: AtomicU32::new(0),
+            owner: std::thread::current(),
+        };
+        let mut changed = [
+            global(kAudioHardwarePropertyDevices),
+            global(kAudioDeviceProcessorOverload),
+            global(kAudioObjectPropertyName),
+        ];
+        let client = std::ptr::from_ref(&notifier).cast_mut().cast();
+        // SAFETY: the arguments describe live locals.
+        let status = unsafe { on_change(SYSTEM, 3, NonNull::from(&mut changed[0]), client) };
+        assert_eq!(status, 0);
+        // Returns at once because the token was made available.
+        std::thread::park();
+        assert_eq!(
+            notifier.events.load(Ordering::Acquire),
+            event::DEVICES | event::OVERLOAD
+        );
+    }
+    #[test]
+    fn missing_objects_report_lost() {
+        assert_eq!(check(kAudioHardwareBadDeviceError), Err(BackendError::Lost));
+        assert_eq!(check(-50), Err(BackendError::Os(-50)));
+    }
+}

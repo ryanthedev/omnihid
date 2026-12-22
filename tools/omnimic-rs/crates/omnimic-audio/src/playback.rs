@@ -1,0 +1,157 @@
+//! Speaker/BlackHole render callback body and its sample source.
+use crate::{
+    backend::{AudioBackend, BackendError, Direction, PullSource},
+    supervisor::{ResolveError, resolve_output},
+};
+use omnimic_dsp::{BLOCK, meter::Meter};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+/// One `AudioBuffer` viewed as interleaved samples.
+pub struct BufferMut<'a> {
+    pub data: &'a mut [f32],
+    pub channels: usize,
+}
+
+#[derive(Default)]
+pub struct PlaybackShared {
+    callbacks: AtomicU64,
+    samples: AtomicU64,
+    meter: Meter,
+}
+impl PlaybackShared {
+    pub fn callbacks(&self) -> u64 {
+        self.callbacks.load(Ordering::Acquire)
+    }
+    /// Mono samples rendered into the device.
+    pub fn samples(&self) -> u64 {
+        self.samples.load(Ordering::Relaxed)
+    }
+    /// Tier 1 selftest tap: the level actually written to the device.
+    pub fn meter(&self) -> &Meter {
+        &self.meter
+    }
+}
+
+/// Callback-owned render state. It never allocates, locks or blocks.
+pub struct PlaybackIo {
+    source: Box<dyn PullSource>,
+    shared: Arc<PlaybackShared>,
+    mono: [f32; BLOCK],
+}
+impl PlaybackIo {
+    pub fn new(source: Box<dyn PullSource>) -> (Box<Self>, Arc<PlaybackShared>) {
+        let shared = Arc::new(PlaybackShared::default());
+        let io = Self {
+            source,
+            shared: Arc::clone(&shared),
+            mono: [0.; BLOCK],
+        };
+        (Box::new(io), shared)
+    }
+    /// Copy mono to every channel of every buffer.
+    pub fn render(&mut self, buffers: &mut [BufferMut<'_>]) {
+        let frames = |b: &BufferMut<'_>| b.data.len().checked_div(b.channels).unwrap_or(0);
+        let total = buffers.iter().map(frames).max().unwrap_or(0);
+        for buffer in &mut *buffers {
+            buffer.data.fill(0.);
+        }
+        let mut done = 0;
+        while done < total {
+            let mono = &mut self.mono[..(total - done).min(BLOCK)];
+            self.source.pull(mono);
+            for sample in &mut *mono {
+                if !sample.is_finite() {
+                    *sample = 0.;
+                }
+            }
+            self.shared.meter.update(mono, false);
+            for buffer in buffers.iter_mut().filter(|b| b.channels > 0) {
+                let output = buffer.data.chunks_exact_mut(buffer.channels).skip(done);
+                for (output, &sample) in output.zip(&*mono) {
+                    output.fill(sample);
+                }
+            }
+            done += mono.len();
+            self.shared
+                .samples
+                .fetch_add(mono.len() as u64, Ordering::Relaxed);
+        }
+        self.shared.callbacks.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// A sample ring that renders silence, and counts it, when empty.
+pub struct RingSource {
+    consumer: Consumer<f32>,
+    underrun_samples: Arc<AtomicU64>,
+}
+pub fn ring_source(capacity: usize) -> (Producer<f32>, RingSource, Arc<AtomicU64>) {
+    let (producer, consumer) = RingBuffer::new(capacity);
+    let underrun_samples = Arc::new(AtomicU64::new(0));
+    let source = RingSource {
+        consumer,
+        underrun_samples: Arc::clone(&underrun_samples),
+    };
+    (producer, source, underrun_samples)
+}
+impl PullSource for RingSource {
+    fn pull(&mut self, out: &mut [f32]) {
+        let mut missing = 0;
+        for sample in out {
+            *sample = self.consumer.pop().unwrap_or_else(|_| {
+                missing += 1;
+                0.
+            });
+        }
+        if missing > 0 {
+            self.underrun_samples.fetch_add(missing, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SinkError {
+    Resolve(ResolveError),
+    Backend(BackendError),
+}
+impl fmt::Display for SinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Resolve(e) => e.fmt(f),
+            Self::Backend(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for SinkError {}
+
+/// Open the configured output. A missing device is an error, never the default output.
+/// Failures return the callback state for a retry.
+pub fn open_sink<B: AudioBackend>(
+    backend: &mut B,
+    device: &str,
+    io: Box<PlaybackIo>,
+) -> Result<B::Playback, (SinkError, Box<PlaybackIo>)> {
+    let target = match resolve_output(backend, device) {
+        Ok(target) => target,
+        Err(e) => return Err((SinkError::Resolve(e), io)),
+    };
+    let mut format = backend.check_format(target.id, Direction::Output);
+    if matches!(format, Err(BackendError::Rate(_))) {
+        format = backend
+            .set_nominal_rate(target.id, 48_000.)
+            .and_then(|()| backend.check_format(target.id, Direction::Output));
+    }
+    if let Err(e) = format {
+        return Err((SinkError::Backend(e), io));
+    }
+    backend
+        .open_playback(target.id, io)
+        .map_err(|(e, io)| (SinkError::Backend(e), io))
+}
