@@ -1,0 +1,19 @@
+[package]
+name = "omnimic"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+omnimic-dsp.workspace = true
+omnimic-proto.workspace = true
+omnimic-audio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+libc.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

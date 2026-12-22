@@ -1,0 +1,189 @@
+use crate::{
+    config::Config,
+    slot_fsm::{SlotFsm, SlotState},
+    state::{self, Routing},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    fs::{self, Permissions},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub fn bind(path: &Path) -> io::Result<UnixListener> {
+    let server = UnixListener::bind(path)?;
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    Ok(server)
+}
+fn read_line(stream: &UnixStream) -> io::Result<String> {
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut line = String::new();
+    BufReader::new(stream.take(65536)).read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing newline or oversized message",
+        ));
+    }
+    Ok(line)
+}
+pub fn request(path: &Path, cmd: &str) -> io::Result<Value> {
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    let mut stream = UnixStream::from(std::os::fd::OwnedFd::from(socket));
+    writeln!(stream, "{cmd}")?;
+    Ok(serde_json::from_str(&read_line(&stream)?)?)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
+    #[serde(alias = "command")]
+    cmd: String,
+    #[serde(default, deserialize_with = "target")]
+    target: Option<String>,
+}
+fn target<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Target {
+        Name(String),
+        Id(u8),
+    }
+    match Target::deserialize(input)? {
+        Target::Name(name) => Ok(Some(name)),
+        Target::Id(n @ 0..=3) => Ok(Some(n.to_string())),
+        Target::Id(_) => Err(serde::de::Error::custom("slot outside 0..3")),
+    }
+}
+impl Command {
+    fn parse(line: &str) -> Result<Self, String> {
+        if line.starts_with('{') {
+            return serde_json::from_str(line).map_err(|e| e.to_string());
+        }
+        let (cmd, target) = match line.split_once(' ') {
+            Some((c, t)) => (c, Some(t.into())),
+            None => (line, None),
+        };
+        Ok(Self {
+            cmd: cmd.into(),
+            target,
+        })
+    }
+}
+
+pub struct Control {
+    config: Config,
+    state_path: PathBuf,
+    boot: String,
+    fsm: SlotFsm,
+    pub routing: std::sync::Arc<Routing>,
+}
+impl Control {
+    pub fn new(config: Config, state_path: PathBuf) -> io::Result<Self> {
+        let boot = state::boot_id()?;
+        let muted = state::restore(&state_path, &boot, config.privacy.reboot_mute_policy)?;
+        state::save(&state_path, &boot, muted)?;
+        Ok(Self {
+            config,
+            state_path,
+            boot,
+            fsm: SlotFsm::default(),
+            routing: std::sync::Arc::new(Routing::new(muted)),
+        })
+    }
+    pub fn feed(&mut self, line: &str, now: Instant) {
+        let before = self.fsm.state;
+        self.fsm.feed(line, now);
+        if self.fsm.state != before {
+            let s = self.routing.load();
+            self.publish(s.locked_slot, s.muted, true);
+        }
+    }
+    fn publish(&self, locked: Option<u8>, muted: bool, transition: bool) {
+        use SlotState::*;
+        let slot = match self.fsm.state {
+            Active(id) => Some(id),
+            _ => None,
+        };
+        self.routing.publish(
+            slot,
+            locked,
+            muted,
+            matches!(self.fsm.state, Switching { .. } | Rebooting),
+            transition,
+        );
+    }
+    pub fn status(&self) -> Value {
+        use SlotState::*;
+        let state = match self.fsm.state {
+            Active(id) => json!({"state":"active","slot":id}),
+            Unknown => json!({"state":"unknown"}),
+            Rebooting => json!({"state":"rebooting"}),
+            Switching { from, to, .. } => json!({"state":"switching","from":from,"to":to}),
+        };
+        let s = self.routing.load();
+        json!({
+        "slot":s.observed_slot,
+        "locked":s.locked_slot,
+        "active":s.locked_slot.or(s.observed_slot),
+        "muted":s.muted,
+        "connected":[],
+        "capturing":false,
+        "route_gen":s.route_gen,
+        "effective_target":s.effective_target,
+        "slot_state":state,
+        "ble_connected":self.fsm.ble_connected,
+        "capture":{"running":false,"input_device":self.config.input_device},
+        "remotes":{}
+        })
+    }
+    pub(crate) fn command(&mut self, line: &str) -> Result<Value, String> {
+        let Command { cmd, target } = Command::parse(line.trim())?;
+        let s = self.routing.load();
+        match (cmd.as_str(), target) {
+            ("lock", Some(name)) => {
+                let id = self
+                    .config
+                    .slots
+                    .iter()
+                    .find(|(k, v)| **k == name || v.name == name)
+                    .and_then(|(k, _)| k.parse().ok())
+                    .ok_or("unknown slot")?;
+                self.publish(Some(id), s.muted, false);
+            }
+            ("unlock", None) => self.publish(None, s.muted, false),
+            ("mute" | "unmute" | "toggle-mute", None) => {
+                let muted = match cmd.as_str() {
+                    "toggle-mute" => !s.muted,
+                    "mute" => true,
+                    _ => false,
+                };
+                if muted {
+                    self.publish(s.locked_slot, true, false);
+                }
+                state::save(&self.state_path, &self.boot, muted).map_err(|e| e.to_string())?;
+                if !muted {
+                    self.publish(s.locked_slot, false, false);
+                }
+            }
+            ("status" | "diag", None) => {}
+            _ => return Err("unknown command or invalid arguments".into()),
+        }
+        Ok(self.status())
+    }
+    pub fn serve_one(&mut self, server: &UnixListener) -> io::Result<()> {
+        let (mut client, _) = server.accept()?;
+        client.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let result = read_line(&client)
+            .map_err(|e| e.to_string())
+            .and_then(|line| self.command(&line));
+        let reply = result.unwrap_or_else(|error| json!({"error":error}));
+        writeln!(client, "{reply}")
+    }
+}

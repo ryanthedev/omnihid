@@ -1,0 +1,18 @@
+[package]
+name = "omnimic-audio"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+omnimic-dsp.workspace = true
+rtrb.workspace = true
+mach2.workspace = true
+libc.workspace = true
+objc2-core-audio.workspace = true
+objc2-core-audio-types.workspace = true
+objc2-core-foundation.workspace = true
+objc2-av-foundation.workspace = true
+block2.workspace = true
+
+[dev-dependencies]
+assert_no_alloc.workspace = true
