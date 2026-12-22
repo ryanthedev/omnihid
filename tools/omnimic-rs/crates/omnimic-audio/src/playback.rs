@@ -132,14 +132,16 @@ impl fmt::Display for SinkError {
 impl std::error::Error for SinkError {}
 
 /// Open the output with this UID. A missing device is an error: neither the default
-/// output nor a device that happens to be named like the UID replaces it.
+/// output nor a device that happens to be named like the UID replaces it. Nor does a
+/// device that took over the ID while this waited for a rate change.
 /// Failures return the callback state for a retry.
 pub fn open_sink<B: AudioBackend>(
     backend: &mut B,
     uid: &str,
     io: Box<PlaybackIo>,
 ) -> Result<B::Playback, (SinkError, Box<PlaybackIo>)> {
-    let target = match resolve_output(backend, &DeviceSelector::Uid(uid.into())) {
+    let wanted = DeviceSelector::Uid(uid.into());
+    let target = match resolve_output(backend, &wanted) {
         Ok(target) => target,
         Err(e) => return Err((SinkError::Resolve(e), io)),
     };
@@ -151,6 +153,12 @@ pub fn open_sink<B: AudioBackend>(
     }
     if let Err(e) = format {
         return Err((SinkError::Backend(e), io));
+    }
+    // The checks above only used the ID, which can change hands while they block.
+    match resolve_output(backend, &wanted) {
+        Ok(found) if found.id == target.id && found.transport == target.transport => {}
+        Ok(_) => return Err((SinkError::Backend(BackendError::Lost), io)),
+        Err(e) => return Err((SinkError::Resolve(e), io)),
     }
     backend
         .open_playback(target.id, io)

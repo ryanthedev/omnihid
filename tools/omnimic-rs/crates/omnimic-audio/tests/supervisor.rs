@@ -387,6 +387,59 @@ fn sink_never_uses_the_default_output() {
 }
 
 #[test]
+fn sink_rechecks_the_device_after_a_rate_change() {
+    const UID: &str = "BlackHole2ch_UID";
+    let missing = SinkError::Resolve(ResolveError::Missing(uid(UID)));
+    let lost = SinkError::Backend(BackendError::Lost);
+    let no_channels = SinkError::Resolve(ResolveError::NoChannels(UID.into()));
+    let cases: [(Change, SinkError, Option<u32>); 5] = [
+        // The speakers took over the ID, and BlackHole is gone or was renumbered.
+        (|s| drop(s.devices.remove(0)), missing.clone(), None),
+        (|s| s.devices[0].id = 3, lost.clone(), Some(3)),
+        // Only the identity changed.
+        (|s| s.devices[0].uid = "other".into(), missing, None),
+        (|s| s.devices[0].transport = Transport::Usb, lost, Some(9)),
+        (|s| s.devices[0].output_channels = 0, no_channels, None),
+    ];
+    for (n, (change, expected, retried)) in cases.into_iter().enumerate() {
+        let mut hole = FakeBackend::device(9, UID, Transport::Virtual);
+        hole.sample_rate = 44_100.;
+        let speakers = FakeBackend::device(1, "speakers", Transport::BuiltIn);
+        let mut backend = FakeBackend::new(vec![hole, speakers], None);
+        backend.with(|s| {
+            s.after_rate_write = Some(Box::new(move |s| {
+                change(s);
+                if !s.devices.iter().any(|d| d.id == 9) {
+                    s.devices.last_mut().expect("speakers").id = 9;
+                }
+            }));
+        });
+        let (_tx, source, _) = ring_source(16);
+        let (io, _) = PlaybackIo::new(Box::new(source));
+        let Err((error, io)) = open_sink(&mut backend, UID, io) else {
+            panic!("case {n}: opened without checking");
+        };
+        assert_eq!(error, expected, "case {n}");
+        assert_eq!(backend.with(|s| s.rate_writes.clone()), [(9, 48_000.)]);
+        assert!(backend.with(|s| s.opened.is_empty()));
+        // A retry opens the device that has the UID now, if there is one.
+        let retry = open_sink(&mut backend, UID, io);
+        assert_eq!(retry.is_ok(), retried.is_some(), "case {n}");
+        let opened: Vec<u32> = retried.into_iter().collect();
+        assert_eq!(backend.with(|s| s.opened.clone()), opened);
+    }
+
+    // An undisturbed rate change still opens the sink.
+    let mut hole = FakeBackend::device(9, UID, Transport::Virtual);
+    hole.sample_rate = 44_100.;
+    let mut backend = FakeBackend::new(vec![hole], None);
+    let (_tx, source, _) = ring_source(16);
+    let (io, _) = PlaybackIo::new(Box::new(source));
+    assert!(open_sink(&mut backend, UID, io).is_ok());
+    assert_eq!(backend.with(|s| s.opened.clone()), [9]);
+}
+
+#[test]
 fn uid_and_name_selectors_never_match_each_other() {
     let mut impostor = FakeBackend::device(1, "impostor", Transport::Usb);
     impostor.name = "mic-uid".into();
