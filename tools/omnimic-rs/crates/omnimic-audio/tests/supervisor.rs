@@ -10,6 +10,19 @@ use std::sync::Arc;
 
 const MS: u64 = 1_000_000;
 
+fn uid(uid: &str) -> DeviceSelector {
+    DeviceSelector::Uid(uid.into())
+}
+fn name(name: &str) -> DeviceSelector {
+    DeviceSelector::Name(name.into())
+}
+fn pin(input: DeviceSelector) -> CaptureConfig {
+    CaptureConfig {
+        input: Some(input),
+        ..CaptureConfig::default()
+    }
+}
+
 struct Rig {
     backend: FakeBackend,
     clock: FakeClock,
@@ -73,8 +86,26 @@ impl Rig {
         }
         panic!("never reached {wanted:?}: {:?}", self.supervisor.state());
     }
+    /// Replay a loop until the supervisor reports one more frozen buffer.
+    fn freeze(&mut self) {
+        let loops: Vec<f32> = (0..1440).map(|_| self.noise()).collect();
+        let resets = self.supervisor.stats().frozen_resets;
+        for block in loops.chunks(BLOCK).cycle().take(200) {
+            self.cycle_with(block);
+            if self.supervisor.stats().frozen_resets > resets {
+                return;
+            }
+        }
+        panic!("loop never detected");
+    }
+    fn opened(&self) -> Vec<DeviceId> {
+        self.backend.with(|s| s.opened.clone())
+    }
+    fn rate_writes(&self) -> Vec<(DeviceId, f64)> {
+        self.backend.with(|s| s.rate_writes.clone())
+    }
     fn events(&self, bits: u32) {
-        self.backend.with(|s| s.events |= bits);
+        self.backend.notify(bits);
     }
 }
 
@@ -257,7 +288,7 @@ fn denied_or_refused_inputs_are_never_opened() {
         assert!(rig.backend.with(|s| s.opened.is_empty()));
     }
     for transport in [Transport::Virtual, Transport::Aggregate] {
-        for input in [None, Some("loop".to_owned())] {
+        for input in [None, Some(uid("loop")), Some(name("loop"))] {
             let device = FakeBackend::device(3, "loop", transport);
             let mut config = CaptureConfig {
                 input,
@@ -298,11 +329,7 @@ fn default_input_changes_only_move_the_default_route() {
         FakeBackend::device(2, "b", Transport::BuiltIn),
     ];
     let mut follow = Rig::new(devices.clone(), CaptureConfig::default());
-    let pinned = CaptureConfig {
-        input: Some("a".into()),
-        ..CaptureConfig::default()
-    };
-    let mut pinned = Rig::new(devices, pinned);
+    let mut pinned = Rig::new(devices, pin(uid("a")));
     for (rig, opened) in [(&mut follow, vec![1, 2]), (&mut pinned, vec![1])] {
         rig.run_to(State::Running);
         rig.backend.with(|s| s.default_input = Some(2));
@@ -316,20 +343,18 @@ fn default_input_changes_only_move_the_default_route() {
 
 #[test]
 fn configured_input_never_falls_back() {
-    let config = CaptureConfig {
-        input: Some("missing".into()),
-        ..CaptureConfig::default()
-    };
     let mic = FakeBackend::device(1, "mic", Transport::Usb);
-    let mut rig = Rig::new(vec![mic.clone(), mic], config);
-    assert_eq!(rig.supervisor.tick(), State::Fault(Fault::Lost));
-    let mut twins = rig.backend.with(|s| s.devices.clone());
+    for input in [uid("missing"), name("missing")] {
+        let mut rig = Rig::new(vec![mic.clone()], pin(input));
+        assert_eq!(rig.supervisor.tick(), State::Fault(Fault::Lost));
+    }
+    let mut twins = vec![mic.clone(), mic];
     for (n, twin) in twins.iter_mut().enumerate() {
         twin.uid = format!("uid{n}");
     }
     let backend = FakeBackend::new(twins, None);
     assert_eq!(
-        resolve_output(&backend, "mic"),
+        resolve_output(&backend, &name("mic")),
         Err(ResolveError::Ambiguous("mic".into()))
     );
 }
@@ -343,8 +368,14 @@ fn sink_never_uses_the_default_output() {
     let Err((error, io)) = open_sink(&mut backend, "BlackHole2ch_UID", io) else {
         panic!("opened a fallback device");
     };
-    let missing = ResolveError::Missing("BlackHole2ch_UID".into());
-    assert_eq!(error, SinkError::Resolve(missing));
+    let missing = SinkError::Resolve(ResolveError::Missing(uid("BlackHole2ch_UID")));
+    assert_eq!(error, missing);
+    // Neither does a device merely named like the UID.
+    backend.with(|s| s.devices[0].name = "BlackHole2ch_UID".into());
+    let Err((error, io)) = open_sink(&mut backend, "BlackHole2ch_UID", io) else {
+        panic!("opened a device by name");
+    };
+    assert_eq!(error, missing);
     assert!(backend.with(|s| s.opened.is_empty()));
     backend.with(|s| {
         let hole = FakeBackend::device(9, "BlackHole2ch_UID", Transport::Virtual);
@@ -353,4 +384,271 @@ fn sink_never_uses_the_default_output() {
     assert!(open_sink(&mut backend, "BlackHole2ch_UID", io).is_ok());
     assert_eq!(backend.with(|s| s.opened.clone()), [9]);
     backend.close_playback(());
+}
+
+#[test]
+fn uid_and_name_selectors_never_match_each_other() {
+    let mut impostor = FakeBackend::device(1, "impostor", Transport::Usb);
+    impostor.name = "mic-uid".into();
+    let mut rig = Rig::new(vec![impostor.clone()], pin(uid("mic-uid")));
+    for _ in 0..300 {
+        rig.cycle(BLOCK);
+    }
+    assert_eq!(rig.supervisor.stats().last_fault, Some(Fault::Lost));
+    assert!(rig.opened().is_empty());
+
+    let mut mic = FakeBackend::device(2, "mic-uid", Transport::Usb);
+    mic.name = "Mic".into();
+    let backend = FakeBackend::new(vec![impostor, mic], None);
+    let find = |selector| resolve_output(&backend, &selector).map(|d| d.id);
+    assert_eq!(find(uid("mic-uid")), Ok(2));
+    assert_eq!(find(name("mic-uid")), Ok(1));
+    assert_eq!(find(name("Mic")), Ok(2));
+    assert_eq!(find(uid("Mic")), Err(ResolveError::Missing(uid("Mic"))));
+}
+
+type Change = fn(&mut FakeState);
+
+/// Apply `change` right after resolution, or while startup waits for a rate change.
+fn start_during(change: Change, while_preparing: bool, config: CaptureConfig) -> Rig {
+    let devices = vec![
+        FakeBackend::device(1, "a", Transport::Usb),
+        FakeBackend::device(2, "b", Transport::BuiltIn),
+    ];
+    let mut rig = Rig::new(devices, config);
+    assert_eq!(rig.supervisor.tick(), State::Starting);
+    rig.backend.with(|s| {
+        if while_preparing {
+            s.devices[0].sample_rate = 44_100.;
+            s.after_rate_write = Some(Box::new(change));
+        } else {
+            change(s);
+        }
+    });
+    // No event arrives: startup must check for itself.
+    rig.supervisor.tick();
+    assert!(rig.opened().is_empty(), "opened without checking");
+    let writes = if while_preparing { 1 } else { 0 };
+    assert_eq!(rig.rate_writes().len(), writes);
+    rig
+}
+
+#[test]
+fn startup_rechecks_what_was_resolved() {
+    for preparing in [false, true] {
+        let start = |change: Change| start_during(change, preparing, CaptureConfig::default());
+
+        // The default moved: follow it without calling that a fault.
+        let mut rig = start(|s| s.default_input = Some(2));
+        assert_eq!(rig.supervisor.state(), State::Resolving);
+        rig.run_to(State::Running);
+        assert_eq!(rig.opened(), [2]);
+        assert_eq!(rig.supervisor.stats().faults, 0);
+
+        // The ID now belongs to a loopback device, or the device became one.
+        let rig = start(|s| s.devices[0] = FakeBackend::device(1, "loop", Transport::Virtual));
+        assert_eq!(rig.supervisor.state(), State::Fault(Fault::Refused));
+        let rig = start(|s| s.devices[0].transport = Transport::Aggregate);
+        assert_eq!(rig.supervisor.state(), State::Fault(Fault::Refused));
+
+        // The ID now belongs to another allowed microphone, or changed transport.
+        let reused: [Change; 2] = [
+            |s| s.devices[0].uid = "c".into(),
+            |s| s.devices[0].transport = Transport::Bluetooth,
+        ];
+        for change in reused {
+            let mut rig = start(change);
+            assert_eq!(rig.supervisor.state(), State::Resolving);
+            rig.run_to(State::Running);
+            let current = rig.backend.with(|s| s.devices[0].clone());
+            assert_eq!(rig.supervisor.device(), Some(&current));
+        }
+
+        let rig = start(|s| s.authorization = MicAuthorization::Denied);
+        assert_eq!(rig.supervisor.state(), State::Fault(Fault::TccDenied));
+
+        let rig = start(|s| s.default_input = None);
+        assert_eq!(rig.supervisor.state(), State::Fault(Fault::Lost));
+
+        // A pinned device came back under another ID, and its old ID was reused.
+        let renumber: Change = |s| {
+            s.devices[0].id = 3;
+            s.devices[1].id = 1;
+        };
+        let mut rig = start_during(renumber, preparing, pin(uid("a")));
+        assert_eq!(rig.supervisor.state(), State::Resolving);
+        rig.run_to(State::Running);
+        assert_eq!(rig.opened(), [3]);
+
+        let gone: Change = |s| drop(s.devices.remove(0));
+        let rig = start_during(gone, preparing, pin(uid("a")));
+        assert_eq!(rig.supervisor.state(), State::Fault(Fault::Lost));
+    }
+}
+
+#[test]
+fn fixed_rate_device_recovers_from_repeated_freezes() {
+    let mut rig = Rig::usb();
+    rig.backend.with(|s| s.rate_settable = false);
+    rig.run_to(State::Running);
+    for _ in 0..3 {
+        rig.freeze();
+    }
+    rig.run_to(State::Running);
+    assert_eq!(rig.supervisor.stats().last_fault, Some(Fault::Frozen));
+    assert_eq!(rig.opened().len(), 4);
+    // Only the bounce was tried. There was no change to undo.
+    assert_eq!(rig.rate_writes(), [(7, 44_100.); 2]);
+    let error = rig.supervisor.stats().last_error.clone();
+    assert!(error.is_some_and(|e| e.contains("rate bounce failed")));
+
+    // Thirty healthy seconds clear the ladder, so the next freeze starts at the bottom.
+    for _ in 0..3_010 {
+        rig.cycle(BLOCK);
+    }
+    rig.freeze();
+    rig.run_to(State::Running);
+    assert_eq!(rig.rate_writes().len(), 2);
+}
+
+#[test]
+fn rejected_bounce_still_checks_the_actual_format() {
+    // The device reports failure, but its rate changes anyway.
+    let mut rig = Rig::usb();
+    rig.run_to(State::Running);
+    rig.freeze();
+    rig.run_to(State::Running);
+    rig.backend.with(|s| {
+        s.rate_settable = false;
+        s.after_rate_write = Some(Box::new(|s| {
+            s.devices[0].sample_rate = 44_100.;
+            s.rate_settable = true;
+        }));
+    });
+    rig.freeze();
+    rig.run_to(State::Running);
+    assert_eq!(rig.rate_writes(), [(7, 44_100.), (7, 48_000.)]);
+    assert_eq!(rig.supervisor.stats().faults, 2);
+
+    // A device that is stuck at the wrong rate is never opened.
+    let mut rig = Rig::usb();
+    rig.run_to(State::Running);
+    rig.freeze();
+    rig.run_to(State::Running);
+    rig.freeze();
+    rig.backend.with(|s| {
+        s.rate_settable = false;
+        s.devices[0].sample_rate = 44_100.;
+    });
+    for _ in 0..500 {
+        rig.cycle(BLOCK);
+    }
+    assert_eq!(rig.supervisor.stats().last_fault, Some(Fault::RateMismatch));
+    assert_eq!(rig.opened().len(), 2);
+}
+
+#[test]
+fn the_frozen_ladder_belongs_to_one_device() {
+    let devices = vec![
+        FakeBackend::device(1, "a", Transport::Usb),
+        FakeBackend::device(2, "b", Transport::Usb),
+    ];
+    let mut rig = Rig::new(devices, CaptureConfig::default());
+    rig.run_to(State::Running);
+    rig.freeze();
+    rig.freeze();
+    // The other device starts without a bounce, and climbs its own ladder.
+    rig.backend.with(|s| s.default_input = Some(2));
+    rig.events(event::DEFAULT_INPUT);
+    rig.run_to(State::Running);
+    assert_eq!(rig.opened(), [1, 1, 2]);
+    rig.freeze();
+    let now = rig.clock.now_ns();
+    assert_eq!(rig.supervisor.tick(), State::Backoff { until_ns: now });
+    rig.run_to(State::Running);
+    assert!(rig.rate_writes().is_empty());
+    rig.freeze();
+    rig.run_to(State::Running);
+    assert_eq!(rig.rate_writes(), [(2, 44_100.), (2, 48_000.)]);
+}
+
+#[test]
+fn a_service_restart_rebuilds_the_listeners() {
+    let mut rig = Rig::usb();
+    rig.run_to(State::Running);
+    for restarts in 1..=3 {
+        rig.backend.restart_service();
+        rig.events(event::DEFAULT_INPUT); // Lost: nobody is listening.
+        assert_eq!(rig.supervisor.tick(), State::Fault(Fault::Lost));
+        rig.run_to(State::Running);
+        assert_eq!(rig.backend.with(|s| s.listener_rebuilds), restarts);
+    }
+    // System events work again.
+    rig.backend.with(|s| {
+        s.devices
+            .push(FakeBackend::device(8, "new", Transport::Usb));
+        s.default_input = Some(8);
+    });
+    rig.events(event::DEFAULT_INPUT);
+    rig.supervisor.tick();
+    rig.run_to(State::Running);
+    assert_eq!(rig.opened().last(), Some(&8));
+}
+
+#[test]
+fn a_restart_is_noticed_in_every_state() {
+    // Between resolution and startup.
+    let mut rig = Rig::usb();
+    assert_eq!(rig.supervisor.tick(), State::Starting);
+    rig.backend.restart_service();
+    assert_eq!(rig.supervisor.tick(), State::Resolving);
+    assert!(rig.opened().is_empty());
+    rig.run_to(State::Running);
+    assert_eq!(rig.backend.with(|s| s.listener_rebuilds), 1);
+
+    // Together with a wake-up, which faults first.
+    rig.backend.restart_service();
+    rig.clock.sleep_ns(5_000 * MS);
+    assert_eq!(rig.supervisor.tick(), State::Fault(Fault::Lost));
+    // And again while backing off.
+    assert!(matches!(rig.supervisor.tick(), State::Backoff { .. }));
+    rig.backend.restart_service();
+    rig.run_to(State::Running);
+    assert_eq!(rig.backend.with(|s| s.listener_rebuilds), 2);
+}
+
+#[test]
+fn failed_listener_registration_is_reported_and_retried() {
+    let mut rig = Rig::usb();
+    rig.run_to(State::Running);
+    rig.backend.with(|s| {
+        s.listener_errors
+            .extend([BackendError::Os(-7), BackendError::Os(-7)]);
+    });
+    rig.backend.restart_service();
+    for _ in 0..2 {
+        rig.run_to(State::Resolving);
+        assert_eq!(rig.supervisor.tick(), State::Fault(Fault::Lost));
+        let error = rig.supervisor.stats().last_error.clone();
+        assert!(error.is_some_and(|e| e.contains("listeners") && e.contains("-7")));
+        assert_eq!(rig.opened().len(), 1, "captured without listeners");
+    }
+    rig.run_to(State::Running);
+    assert_eq!(rig.backend.with(|s| s.listener_rebuilds), 1);
+    assert_eq!(rig.supervisor.stats().faults, 3);
+}
+
+#[test]
+fn startup_never_changes_the_rate_of_a_stale_device() {
+    let devices = vec![
+        FakeBackend::device(1, "a", Transport::Usb),
+        FakeBackend::device(2, "b", Transport::Usb),
+    ];
+    let mut rig = Rig::new(devices, CaptureConfig::default());
+    rig.backend.with(|s| s.devices[0].sample_rate = 44_100.);
+    assert_eq!(rig.supervisor.tick(), State::Starting);
+    rig.backend.with(|s| s.default_input = Some(2));
+    rig.run_to(State::Running);
+    assert_eq!(rig.opened(), [2]);
+    assert!(rig.rate_writes().is_empty());
 }

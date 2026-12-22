@@ -119,7 +119,18 @@ fn is_native_packed_f32(format: &AudioStreamBasicDescription) -> bool {
 /// The CoreAudio backend. Property changes unpark the thread that built it.
 pub struct HalBackend {
     notifier: &'static Notifier,
-    _system: Vec<Listener>,
+    system: Vec<Listener>,
+}
+fn system_listeners(notifier: &'static Notifier) -> Result<Vec<Listener>, BackendError> {
+    [
+        // First, so that a restart while the others register is still reported.
+        kAudioHardwarePropertyServiceRestarted,
+        kAudioHardwarePropertyDevices,
+        kAudioHardwarePropertyDefaultInputDevice,
+    ]
+    .into_iter()
+    .map(|selector| Listener::new(SYSTEM, global(selector), notifier))
+    .collect()
 }
 impl HalBackend {
     /// Call this on the supervisor thread. Each call leaks one small notifier,
@@ -129,17 +140,9 @@ impl HalBackend {
             events: AtomicU32::new(0),
             owner: thread::current(),
         }));
-        let system = [
-            kAudioHardwarePropertyDevices,
-            kAudioHardwarePropertyDefaultInputDevice,
-            kAudioHardwarePropertyServiceRestarted,
-        ]
-        .into_iter()
-        .map(|selector| Listener::new(SYSTEM, global(selector), notifier))
-        .collect::<Result<_, _>>()?;
         Ok(Self {
             notifier,
-            _system: system,
+            system: system_listeners(notifier)?,
         })
     }
     fn device_listeners(
@@ -246,6 +249,13 @@ impl AudioBackend for HalBackend {
     fn take_events(&self) -> u32 {
         self.notifier.events.swap(0, Ordering::AcqRel)
     }
+    fn rebuild_listeners(&mut self) -> Result<(), BackendError> {
+        // Remove the old ones first: a registration that survived the restart would
+        // match the same proc and client as its replacement, and be removed instead.
+        self.system.clear();
+        self.system = system_listeners(self.notifier)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +332,17 @@ mod tests {
             backend.default_input(),
             backend.mic_authorization()
         );
+    }
+
+    /// Registers listeners only: no stream is started and nothing prompts.
+    #[test]
+    #[ignore = "queries the machine's real audio hardware"]
+    fn real_listeners_can_be_rebuilt() {
+        let mut backend = HalBackend::new().unwrap();
+        for _ in 0..3 {
+            backend.rebuild_listeners().unwrap();
+            assert_eq!(backend.system.len(), 3);
+        }
     }
 
     /// Registers a silent render proc on a loopback device without starting it.

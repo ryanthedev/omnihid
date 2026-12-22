@@ -170,4 +170,27 @@ proptest! {
         let found = block.iter().cycle().take(12_000).filter_map(|x| detector.push(*x)).last();
         prop_assert_eq!(found.map(|f| f.period), Some(period as u32));
     }
+
+    #[test]
+    fn loops_of_recurring_tiles_are_detected(
+        order in vec(0usize..5, 20..600),
+        tile_len in 40usize..400,
+        seed in any::<u32>(),
+    ) {
+        let mut dither = Dither::new(seed);
+        let tiles: Vec<f32> = (0..5 * tile_len).map(|_| dither.next_lsb() as f32).collect();
+        let block: Vec<f32> = order
+            .iter()
+            .flat_map(|t| &tiles[t * tile_len..(t + 1) * tile_len])
+            .copied()
+            .collect();
+        let input: Vec<f32> =
+            block.iter().copied().cycle().take(block.len() + 10_600).collect();
+        let mut detector = FrozenDetector::new();
+        let found = input.iter().filter_map(|x| detector.push(*x)).last();
+        let period = found.map_or(0, |f| f.period as usize);
+        prop_assert!((16..=block.len()).contains(&period), "period {}", period);
+        let start = input.len() - 9_600;
+        prop_assert_eq!(&input[start..], &input[start - period..input.len() - period]);
+    }
 }

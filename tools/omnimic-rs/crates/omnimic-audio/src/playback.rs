@@ -1,7 +1,7 @@
 //! Speaker/BlackHole render callback body and its sample source.
 use crate::{
     backend::{AudioBackend, BackendError, Direction, PullSource},
-    supervisor::{ResolveError, resolve_output},
+    supervisor::{DeviceSelector, ResolveError, resolve_output},
 };
 use omnimic_dsp::{BLOCK, meter::Meter};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -131,14 +131,15 @@ impl fmt::Display for SinkError {
 }
 impl std::error::Error for SinkError {}
 
-/// Open the configured output. A missing device is an error, never the default output.
+/// Open the output with this UID. A missing device is an error: neither the default
+/// output nor a device that happens to be named like the UID replaces it.
 /// Failures return the callback state for a retry.
 pub fn open_sink<B: AudioBackend>(
     backend: &mut B,
-    device: &str,
+    uid: &str,
     io: Box<PlaybackIo>,
 ) -> Result<B::Playback, (SinkError, Box<PlaybackIo>)> {
-    let target = match resolve_output(backend, device) {
+    let target = match resolve_output(backend, &DeviceSelector::Uid(uid.into())) {
         Ok(target) => target,
         Err(e) => return Err((SinkError::Resolve(e), io)),
     };

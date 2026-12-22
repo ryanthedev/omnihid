@@ -20,9 +20,27 @@ const RATE_TOLERANCE: f64 = 0.02;
 const HEALTHY_NS: u64 = 30 * SEC;
 const HOTPLUG_NS: u64 = 100 * MS;
 
+/// How a configured device is identified. The kinds never stand in for each other:
+/// device names are not unique, and anyone can name a device like another's UID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceSelector {
+    /// The persistent CoreAudio UID.
+    Uid(String),
+    /// An exact name, which must match one device only.
+    Name(String),
+}
+impl fmt::Display for DeviceSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uid(uid) => write!(f, "with UID {uid:?}"),
+            Self::Name(name) => write!(f, "named {name:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
-    Missing(String),
+    Missing(DeviceSelector),
     Ambiguous(String),
     NoDefaultInput,
     /// A virtual or aggregate input without `allow_virtual_input`.
@@ -33,7 +51,7 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Missing(d) => write!(f, "audio device {d:?} not found"),
+            Self::Missing(d) => write!(f, "no audio device {d}"),
             Self::Ambiguous(d) => write!(f, "several devices are named {d:?}; use a UID"),
             Self::NoDefaultInput => f.write_str("no default input device"),
             Self::SoftwareInput(d) => {
@@ -49,24 +67,30 @@ impl std::error::Error for ResolveError {}
 fn failed(error: BackendError) -> ResolveError {
     ResolveError::Backend(error.to_string())
 }
-/// Match a UID first, then an unambiguous exact name.
-fn find<B: AudioBackend>(backend: &B, wanted: &str) -> Result<DeviceInfo, ResolveError> {
-    let missing = || ResolveError::Missing(wanted.into());
-    let by_uid = backend.device_by_uid(wanted).map_err(failed)?;
-    let mut devices = backend.list_devices().map_err(failed)?;
-    if let Some(id) = by_uid {
-        devices.retain(|d| d.id == id);
-    } else {
-        devices.retain(|d| d.name == wanted);
+fn find<B: AudioBackend>(backend: &B, wanted: &DeviceSelector) -> Result<DeviceInfo, ResolveError> {
+    let missing = || ResolveError::Missing(wanted.clone());
+    match wanted {
+        DeviceSelector::Uid(uid) => {
+            let id = backend.device_by_uid(uid).map_err(failed)?;
+            let id = id.ok_or_else(missing)?;
+            let devices = backend.list_devices().map_err(failed)?;
+            let mut devices = devices.into_iter();
+            devices.find(|d| d.id == id && d.uid == *uid)
+        }
+        DeviceSelector::Name(name) => {
+            let mut devices = backend.list_devices().map_err(failed)?;
+            devices.retain(|d| d.name == *name);
+            if devices.len() > 1 {
+                return Err(ResolveError::Ambiguous(name.clone()));
+            }
+            devices.pop()
+        }
     }
-    match devices.len() {
-        0 | 1 => devices.pop().ok_or_else(missing),
-        _ => Err(ResolveError::Ambiguous(wanted.into())),
-    }
+    .ok_or_else(missing)
 }
 pub fn resolve_output<B: AudioBackend>(
     backend: &B,
-    wanted: &str,
+    wanted: &DeviceSelector,
 ) -> Result<DeviceInfo, ResolveError> {
     let device = find(backend, wanted)?;
     if device.output_channels == 0 {
@@ -99,8 +123,8 @@ pub fn resolve_input<B: AudioBackend>(
 
 #[derive(Debug, Clone, Default)]
 pub struct CaptureConfig {
-    /// Device UID or exact name; `None` follows the system default.
-    pub input: Option<String>,
+    /// `None` follows the system default.
+    pub input: Option<DeviceSelector>,
     pub allow_virtual_input: bool,
 }
 
@@ -158,8 +182,11 @@ pub struct Supervisor<B: AudioBackend, C: Clock> {
     running_since: u64,
     sleep_offset: u64,
     failures: u32,
-    frozen_streak: u32,
+    /// UID of the last device that froze, and its freezes since it was last healthy.
+    frozen: Option<(String, u32)>,
     rate_attempted: Option<DeviceId>,
+    /// The audio service restarted and the backend's listeners are not yet rebuilt.
+    listeners_lost: bool,
 }
 impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
     pub fn new(
@@ -184,8 +211,9 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
             running_since: 0,
             sleep_offset,
             failures: 0,
-            frozen_streak: 0,
+            frozen: None,
             rate_attempted: None,
+            listeners_lost: false,
         }
     }
     pub fn state(&self) -> State {
@@ -205,6 +233,8 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
         if events & event::OVERLOAD != 0 {
             self.stats.overloads += 1;
         }
+        // Remember this whatever the state, because draining the bit forgets it.
+        self.listeners_lost |= events & event::SERVICE_RESTARTED != 0;
         let offset = self.clock.continuous_ns().saturating_sub(now);
         let woke = offset.saturating_sub(self.sleep_offset) > SLEEP_JUMP_NS;
         self.sleep_offset = offset;
@@ -254,7 +284,8 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
         self.failures = self.failures.saturating_add(1);
         if fault == Fault::Frozen {
             self.stats.frozen_resets += 1;
-            self.frozen_streak = self.frozen_streak.saturating_add(1);
+            let streak = self.frozen_streak().saturating_add(1);
+            self.frozen = self.device.as_ref().map(|d| (d.uid.clone(), streak));
         }
         self.state = State::Fault(fault);
     }
@@ -266,27 +297,48 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
         };
         self.fault(fault, error);
     }
+    /// How often the current device froze since it was last healthy.
+    fn frozen_streak(&self) -> u32 {
+        match (&self.frozen, &self.device) {
+            (Some((uid, streak)), Some(device)) if *uid == device.uid => *streak,
+            _ => 0,
+        }
+    }
     fn backoff(&self, fault: Fault) -> u64 {
         // The first two frozen rungs (reopen, then rate bounce) retry at once.
         let step = match fault {
-            Fault::Frozen if self.frozen_streak <= 2 => return 0,
-            Fault::Frozen => self.frozen_streak - 2,
+            Fault::Frozen if self.frozen_streak() <= 2 => return 0,
+            Fault::Frozen => self.frozen_streak() - 2,
             Fault::Lost | Fault::Stalled => self.failures,
             Fault::Refused | Fault::RateMismatch | Fault::TccDenied => self.failures + 3,
         };
         ((100 * MS) << step.saturating_sub(1).min(6)).min(5 * SEC)
     }
     fn resolve(&mut self) {
+        // Rebuild before looking, so that any later change raises an event.
+        if self.listeners_lost {
+            if let Err(error) = self.backend.rebuild_listeners() {
+                let reason = format!("cannot register audio listeners: {error}");
+                return self.fault(Fault::Lost, reason);
+            }
+            self.listeners_lost = false;
+        }
+        if let Some(device) = self.permitted_input() {
+            self.device = Some(device);
+            self.state = State::Starting;
+        }
+    }
+    /// The input to open according to the current devices, default and authorization.
+    /// Faults when there is none.
+    fn permitted_input(&mut self) -> Option<DeviceInfo> {
         let authorization = self.backend.mic_authorization();
         if authorization != MicAuthorization::Authorized {
             let reason = format!("microphone authorization is {authorization:?}");
-            return self.fault(Fault::TccDenied, reason);
+            self.fault(Fault::TccDenied, reason);
+            return None;
         }
         match resolve_input(&self.backend, &self.config) {
-            Ok(device) => {
-                self.device = Some(device);
-                self.state = State::Starting;
-            }
+            Ok(device) => Some(device),
             Err(error) => {
                 self.device = None;
                 let fault = match error {
@@ -298,8 +350,21 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
                     | ResolveError::NoChannels(_) => Fault::Refused,
                 };
                 self.fault(fault, error);
+                None
             }
         }
+    }
+    /// Whether `device` is still the permitted input. Returns false after a transition.
+    fn still_permitted(&mut self, device: &DeviceInfo) -> bool {
+        let Some(found) = self.permitted_input() else {
+            return false;
+        };
+        let same =
+            found.id == device.id && found.uid == device.uid && found.transport == device.transport;
+        if !same {
+            self.state = State::Resolving;
+        }
+        same
     }
     fn start(&mut self, now: u64, events: u32) {
         if self.stream.is_some() {
@@ -320,12 +385,21 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
             }
             return;
         }
-        let Some(id) = self.device.as_ref().map(|d| d.id) else {
+        let Some(device) = self.device.clone().filter(|_| !self.listeners_lost) else {
             self.state = State::Resolving;
             return;
         };
+        let id = device.id;
+        // Anything may have changed since the last tick, and again while `prepare`
+        // waited for a rate change.
+        if !self.still_permitted(&device) {
+            return;
+        }
         if let Err(error) = self.prepare(id) {
             return self.fail(error);
+        }
+        if !self.still_permitted(&device) {
+            return;
         }
         let Some(mut io) = self.io.take() else {
             return self.fault(Fault::Refused, "capture state is missing");
@@ -346,16 +420,22 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
         }
     }
     fn prepare(&mut self, id: DeviceId) -> Result<(), BackendError> {
-        if self.frozen_streak >= 2 {
+        let mut may_set_rate = self.rate_attempted != Some(id);
+        if self.frozen_streak() >= 2 {
             // Changing the rate makes the USB driver rebuild its stream.
-            // Fixed-rate devices reject this; report it and still reopen them.
-            if let Err(error) = self.backend.set_nominal_rate(id, 44_100.) {
-                self.stats.last_error = Some(format!("rate bounce failed: {error}"));
+            match self.backend.set_nominal_rate(id, 44_100.) {
+                Ok(()) => self.backend.set_nominal_rate(id, RATE_HZ)?,
+                Err(error) => {
+                    // Fixed-rate devices reject this. Report it, and let the format
+                    // check decide whether the device can still be reopened. A slow
+                    // device may have changed after all, and then needs restoring.
+                    self.stats.last_error = Some(format!("rate bounce failed: {error}"));
+                    may_set_rate = true;
+                }
             }
-            self.backend.set_nominal_rate(id, RATE_HZ)?;
         }
         match self.backend.check_format(id, Direction::Input) {
-            Err(BackendError::Rate(_)) if self.rate_attempted != Some(id) => {
+            Err(BackendError::Rate(_)) if may_set_rate => {
                 self.rate_attempted = Some(id);
                 self.backend.set_nominal_rate(id, RATE_HZ)?;
                 self.backend.check_format(id, Direction::Input)
@@ -439,7 +519,9 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
         }
         if now.saturating_sub(self.running_since) >= HEALTHY_NS {
             self.failures = 0;
-            self.frozen_streak = 0;
+            if self.frozen_streak() > 0 {
+                self.frozen = None;
+            }
             self.rate_attempted = None;
         }
     }

@@ -118,6 +118,10 @@ pub trait AudioBackend {
     fn close_playback(&mut self, stream: Self::Playback) -> Box<PlaybackIo>;
     /// Atomically drain [`event`] bits.
     fn take_events(&self) -> u32;
+    /// Register the system-wide listeners again. An audio service restart discards
+    /// them, so call this after every [`event::SERVICE_RESTARTED`] and retry failures.
+    /// System events can go unreported until it succeeds.
+    fn rebuild_listeners(&mut self) -> Result<(), BackendError>;
 }
 
 pub trait Clock {
@@ -152,6 +156,9 @@ impl Clock for FakeClock {
     }
 }
 
+/// A scripted change that runs during a backend call.
+pub type FakeHook = Box<dyn FnOnce(&mut FakeState)>;
+
 /// State scripted by tests. Clones of a backend share it.
 pub struct FakeState {
     pub devices: Vec<DeviceInfo>,
@@ -160,8 +167,14 @@ pub struct FakeState {
     pub float_format: bool,
     /// Whether nominal-rate writes take effect.
     pub rate_settable: bool,
+    /// Runs after the next nominal-rate write, which blocks on real hardware.
+    pub after_rate_write: Option<FakeHook>,
     pub open_errors: VecDeque<BackendError>,
-    pub events: u32,
+    pub listener_errors: VecDeque<BackendError>,
+    /// Successful listener registrations after the first.
+    pub listener_rebuilds: u32,
+    listening: bool,
+    events: u32,
     pub rate_writes: Vec<(DeviceId, f64)>,
     pub opened: Vec<DeviceId>,
     capture: Option<(DeviceId, Box<CaptureIo>)>,
@@ -177,7 +190,11 @@ impl FakeBackend {
             authorization: MicAuthorization::Authorized,
             float_format: true,
             rate_settable: true,
+            after_rate_write: None,
             open_errors: VecDeque::new(),
+            listener_errors: VecDeque::new(),
+            listener_rebuilds: 0,
+            listening: true,
             events: 0,
             rate_writes: Vec::new(),
             opened: Vec::new(),
@@ -198,6 +215,19 @@ impl FakeBackend {
     }
     pub fn with<T>(&self, edit: impl FnOnce(&mut FakeState) -> T) -> T {
         edit(&mut self.0.borrow_mut())
+    }
+    /// Deliver [`event`] bits, unless a service restart discarded the listeners.
+    pub fn notify(&self, bits: u32) {
+        self.with(|s| {
+            if s.listening {
+                s.events |= bits;
+            }
+        });
+    }
+    /// Restart the audio service: one last notification, then no listeners.
+    pub fn restart_service(&self) {
+        self.notify(event::SERVICE_RESTARTED);
+        self.with(|s| s.listening = false);
     }
     /// Run the capture callback body. Returns false when no stream is open.
     pub fn feed(&self, mono: &[f32], host_ns: u64) -> bool {
@@ -261,11 +291,16 @@ impl AudioBackend for FakeBackend {
             let settable = s.rate_settable;
             let device = s.devices.iter_mut().find(|d| d.id == id);
             let device = device.ok_or(BackendError::Lost)?;
-            if !settable {
-                return Err(BackendError::Rate(device.sample_rate));
+            let result = if settable {
+                device.sample_rate = hz;
+                Ok(())
+            } else {
+                Err(BackendError::Rate(device.sample_rate))
+            };
+            if let Some(hook) = s.after_rate_write.take() {
+                hook(s);
             }
-            device.sample_rate = hz;
-            Ok(())
+            result
         })
     }
     fn open_capture(
@@ -306,5 +341,16 @@ impl AudioBackend for FakeBackend {
     }
     fn take_events(&self) -> u32 {
         self.with(|s| std::mem::take(&mut s.events))
+    }
+    fn rebuild_listeners(&mut self) -> Result<(), BackendError> {
+        self.with(|s| {
+            s.listening = false;
+            if let Some(error) = s.listener_errors.pop_front() {
+                return Err(error);
+            }
+            s.listening = true;
+            s.listener_rebuilds += 1;
+            Ok(())
+        })
     }
 }
