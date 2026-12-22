@@ -35,3 +35,9 @@ fn key_material_and_json_bindings() {
     let message: Message = decode_json(&json).unwrap();
     assert_eq!(STANDARD.decode(message.data).unwrap(), bytes);
 }
+
+pub mod crypto;
+pub mod handshake;
+pub mod jitter;
+pub mod packet;
+pub mod telemetry;
