@@ -536,3 +536,200 @@ fn heavy_loss_never_starves_playback() {
         assert!(heard >= 330 * 480, "{heard}");
     }
 }
+/// Render until playback runs dry, returning the settled value of each audible callback.
+fn drain(b: &mut JitterBuffer) -> Vec<i16> {
+    let mut heard = vec![];
+    let mut out = [0; FRAME];
+    for _ in 0..40 {
+        b.render(&mut out);
+        if b.state() == State::Playing {
+            heard.push(out[240]);
+        }
+    }
+    heard
+}
+#[test]
+fn dropped_gap_with_reordering_plays_every_frame() {
+    // As above, but every group of four recovering frames arrives newest first or rotated.
+    for gap in [5, 13, 100] {
+        for order in [[3, 2, 1, 0], [3, 0, 1, 2], [2, 3, 0, 1]] {
+            let mut b = playing(1000, 20);
+            let mut out = [0; FRAME];
+            let resume = 22 + gap;
+            for _ in 22..resume {
+                b.render(&mut out);
+            }
+            assert_eq!((b.state(), b.underruns), (State::Conceal, 1));
+            let mut heard = vec![];
+            for n in 0..20 {
+                let i = n / 4 * 4 + order[n as usize % 4];
+                let accepted = b.push(
+                    1,
+                    (resume + i) * 480,
+                    &[i as i16 + 1; FRAME],
+                    (resume + n) * 10000,
+                );
+                assert!(accepted, "gap {gap} order {order:?} frame {i}");
+                // Until playback restarts, only frames really received count as depth.
+                let ready = b.depth_samples() >= b.target_frames() as u64 * 480;
+                if heard.is_empty() {
+                    assert_eq!(b.depth_samples(), (n + 1) * 480);
+                }
+                b.render(&mut out);
+                if b.state() == State::Playing {
+                    assert!(ready || !heard.is_empty());
+                    heard.push(out[240]);
+                } else {
+                    assert_eq!((b.state(), out), (State::Conceal, [0; FRAME]));
+                }
+            }
+            heard.extend(drain(&mut b));
+            assert_eq!(heard, (1..=20).collect::<Vec<_>>(), "gap {gap} {order:?}");
+            assert_eq!((b.late, b.overflows, b.underruns), (0, 0, 2));
+        }
+    }
+}
+#[test]
+fn reordering_across_a_jump_while_playing() {
+    let mut b = playing(1000, 10);
+    // Frame 63 overtakes 60..63 and forces the queued frame out.
+    for i in [63, 60, 61, 62, 64, 65, 66, 67] {
+        assert!(b.push(1, i * 480, &[i as i16; FRAME], 120_000), "frame {i}");
+    }
+    assert_eq!((b.late, b.overflows), (0, 1));
+    // The queued frame was discarded, so nothing before the jump can come back.
+    assert!(!b.push(1, 11 * 480, &[1000; FRAME], 120_000));
+    assert_eq!(b.depth_samples(), 8 * 480);
+    assert_eq!(drain(&mut b), (60..=67).collect::<Vec<_>>());
+}
+#[test]
+fn played_audio_stays_played_while_rebuffering() {
+    let mut b = playing(1000, 20);
+    for _ in 0..5 {
+        b.render(&mut [0; FRAME]);
+    }
+    // Recovery starts beyond a gap that is still inside the reordering window.
+    assert!(b.push(1, 26 * 480, &[26; FRAME], 270_000));
+    for i in 15..22 {
+        assert!(!b.push(1, i * 480, &[1000; FRAME], 270_000));
+    }
+    assert_eq!(b.depth_samples(), 480);
+    // Playback commits the recovery position, so anything older is now late.
+    for i in 27..36 {
+        assert!(b.push(1, i * 480, &[i as i16; FRAME], i * 10000));
+    }
+    b.render(&mut [0; FRAME]);
+    assert_eq!((b.state(), b.late), (State::Playing, 0));
+    assert!(!b.push(1, 25 * 480, &[25; FRAME], 360_000));
+    assert_eq!(b.late, 1);
+    assert_eq!(drain(&mut b), (27..36).collect::<Vec<_>>());
+}
+#[test]
+fn rejected_duplicate_changes_nothing() {
+    // Trim during prefill, and again while rebuffering after an underrun.
+    let prefill = || (JitterBuffer::new(LAN), 0_u64);
+    let conceal = || {
+        let mut b = playing(1000, 10);
+        for _ in 0..5 {
+            b.render(&mut [0; FRAME]);
+        }
+        assert_eq!(b.state(), State::Conceal);
+        (b, 12)
+    };
+    for setup in [&prefill as &dyn Fn() -> (JitterBuffer, u64), &conceal] {
+        for dup in 0..13 {
+            let trimmed = || {
+                let (mut b, first) = setup();
+                for i in 0..13 {
+                    let at = (first + i) * 10000;
+                    assert!(b.push(1, (first + i) * 480, &[i as i16 + 1; FRAME], at));
+                }
+                assert_eq!(b.overflows, 1);
+                (b, first)
+            };
+            let ((mut b, first), (mut control, _)) = (trimmed(), trimmed());
+            let depth = b.depth_samples();
+            assert!(depth <= 4 * 480);
+            assert!(!b.push(1, (first + dup) * 480, &[99; FRAME], 200_000));
+            assert_eq!(b.depth_samples(), depth, "duplicate {dup}");
+            assert_eq!(b.state(), control.state());
+            assert_eq!(b.target_frames(), control.target_frames());
+            assert_eq!(b.jitter_us, control.jitter_us);
+            let counts = |b: &JitterBuffer| (b.received, b.late, b.reordered, b.overflows);
+            assert_eq!(counts(&b), counts(&control));
+            // The playout position is private; identical output until dry pins it.
+            let (mut x, mut y) = ([0; FRAME], [0; FRAME]);
+            for _ in 0..20 {
+                b.render(&mut x);
+                control.render(&mut y);
+                assert_eq!(x, y, "duplicate {dup}");
+                assert_eq!(b.depth_samples(), control.depth_samples());
+            }
+        }
+    }
+}
+#[test]
+fn prefill_reordering_cannot_restore_trimmed_audio() {
+    let mut b = JitterBuffer::new(LAN);
+    for i in (0..13).filter(|i| *i != 5) {
+        assert!(b.push(1, i * 480, &[i as i16 + 1; FRAME], i * 10000));
+    }
+    assert_eq!((b.overflows, b.depth_samples()), (1, 3 * 480));
+    // Frame 5 was never received, but audio on both sides of it has been discarded.
+    assert!(!b.push(1, 5 * 480, &[6; FRAME], 130_000));
+    assert_eq!((b.late, b.depth_samples()), (1, 3 * 480));
+    assert_eq!(drain(&mut b), [11, 12, 13]);
+}
+#[test]
+fn mixed_faults_never_replay_audio() {
+    for seed in 1..=100_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut b = JitterBuffer::new(if seed % 2 == 0 { LAN } else { OVERLAY });
+        // Frames in flight as (arrival tick, index), with loss, reordering, duplicates,
+        // stalls that release a burst, and timeline jumps.
+        let mut flight: Vec<(u64, u64)> = vec![];
+        let (mut next, mut stall) = (0, 0);
+        let (mut newest, mut prev, mut run) = (0, 0, 0);
+        let mut out = [0; FRAME];
+        for tick in 0..1000 {
+            match random(100) {
+                0 => stall = tick + random(40),
+                1 => next += random(30),
+                _ => {}
+            }
+            for _ in 0..1 + random(2) {
+                if random(20) != 0 {
+                    flight.push((stall.max(tick) + random(5), next));
+                }
+            }
+            next += 1;
+            let mut i = 0;
+            while i < flight.len() {
+                if flight[i].0 > tick {
+                    i += 1;
+                    continue;
+                }
+                let (_, frame) = flight.swap_remove(i);
+                b.push(1, frame * 480, &[frame as i16 + 1; FRAME], tick * 10000);
+                assert!(b.depth_samples() <= 12 * 480, "seed {seed} tick {tick}");
+            }
+            b.render(&mut out);
+            for x in out {
+                run = if x == prev { run + 1 } else { 0 };
+                prev = x;
+                // A value held for longer than a fade is settled, undistorted audio.
+                if x != 0 && run > 96 {
+                    assert!(x >= newest, "seed {seed} tick {tick}: {x} after {newest}");
+                    newest = x;
+                }
+            }
+        }
+        assert!(newest > 900, "seed {seed} stopped at {newest}");
+    }
+}

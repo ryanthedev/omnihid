@@ -23,9 +23,12 @@ pub struct JitterBuffer {
     generation: Option<u32>,
     active: bool,
     grid: u64,
+    /// Playout position. While rebuffering it is provisional: reordered audio may lower it.
     head: u64,
+    /// Everything before this has been played or discarded and must never be heard again.
+    /// At most `head`; skipping missing frames moves `head` alone.
+    committed: u64,
     end: u64,
-    started: bool,
     phase: f64,
     filtered: f64,
     last_arrival: Option<(u64, u64)>,
@@ -69,8 +72,8 @@ impl JitterBuffer {
             active: false,
             grid: 0,
             head: 0,
+            committed: 0,
             end: 0,
-            started: false,
             phase: 0.,
             filtered: 0.,
             last_arrival: None,
@@ -128,9 +131,9 @@ impl JitterBuffer {
         for s in &mut self.slots {
             s.start = None
         }
-        self.started = false;
         self.last_arrival = None;
         self.head = 0;
+        self.committed = 0;
         self.end = 0;
         self.phase = 0.;
         self.filtered = 0.;
@@ -216,6 +219,18 @@ impl JitterBuffer {
             self.phase = 0.;
         }
     }
+    /// Commit past audio that `trim` discarded, but not past missing frames it skipped: those
+    /// may only be reordered.
+    fn commit_discarded(&mut self) {
+        let discarded = self
+            .slots
+            .iter()
+            .filter_map(|s| s.start)
+            .map(|t| t + F)
+            .filter(|end| *end <= self.head)
+            .max();
+        self.committed = self.committed.max(discarded.unwrap_or(0));
+    }
     /// Restore the latency ceiling, always leaving `head` on buffered audio.
     fn trim(&mut self) {
         if self.state != State::Playing {
@@ -266,16 +281,16 @@ impl JitterBuffer {
         if t % F != self.grid {
             return false;
         }
+        let idx = Self::index(t);
+        if self.slots[idx].start == Some(t) {
+            return false;
+        }
         if t < self.head {
-            if self.started || self.end - t > CEILING {
+            if t < self.committed || self.end.saturating_sub(t) > CEILING {
                 self.late += 1;
                 return false;
             }
             self.head = t;
-        }
-        let idx = Self::index(t);
-        if self.slots[idx].start == Some(t) {
-            return false;
         }
         if end < self.end {
             self.reordered += 1
@@ -293,6 +308,7 @@ impl JitterBuffer {
         self.slots[idx].data.copy_from_slice(data);
         if over {
             self.trim();
+            self.commit_discarded();
             // Skipping a gap discards nothing; only lost audio is an overflow.
             if self.depth_samples() < before + F {
                 self.overflows += 1;
@@ -320,7 +336,6 @@ impl JitterBuffer {
         if self.active && self.state != State::Playing && !self.gliding && self.ready() {
             self.skip_gap();
             self.state = State::Playing;
-            self.started = true;
             self.waited = 0;
             self.arm_fade();
         }
@@ -362,6 +377,7 @@ impl JitterBuffer {
                 self.head = self.head.saturating_add(consumed);
             }
         }
+        self.committed = self.head;
     }
     /// Per-callback target decay and drift correction, frozen outside Playing.
     fn control(&mut self) {
