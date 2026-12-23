@@ -901,6 +901,358 @@ fn exhaustive_property_consistency_and_input_only_spec() {
     assert_eq!(translated, kAudioObjectUnknown);
 }
 
+/// `HasProperty`, `GetPropertyDataSize`, and `GetPropertyData` MUST all reject `address`.
+fn assert_unknown_property(
+    driver: &DriverGuard,
+    obj: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) {
+    let vt = driver.vtable();
+    let context = format!(
+        "obj={obj} sel={:#x} scope={:#x} element={}",
+        address.mSelector, address.mScope, address.mElement
+    );
+    assert_eq!(
+        unsafe { (vt.HasProperty)(driver.0, obj, 0, &raw const address) },
+        0,
+        "{context}"
+    );
+    let mut size = 0u32;
+    assert_eq!(
+        unsafe {
+            (vt.GetPropertyDataSize)(
+                driver.0,
+                obj,
+                0,
+                &raw const address,
+                0,
+                null(),
+                &raw mut size,
+            )
+        },
+        kAudioHardwareUnknownPropertyError,
+        "{context}"
+    );
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        unsafe {
+            (vt.GetPropertyData)(
+                driver.0,
+                obj,
+                0,
+                &raw const address,
+                0,
+                null(),
+                buf.len() as u32,
+                &raw mut size,
+                buf.as_mut_ptr().cast(),
+            )
+        },
+        kAudioHardwareUnknownPropertyError,
+        "{context}"
+    );
+}
+
+/// Read a plain-data property, asserting `HasProperty`, the reported size, and `noErr`.
+fn get_bytes<const N: usize>(
+    driver: &DriverGuard,
+    obj: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) -> [u8; N] {
+    let vt = driver.vtable();
+    let context = format!(
+        "obj={obj} sel={:#x} scope={:#x}",
+        address.mSelector, address.mScope
+    );
+    assert_eq!(
+        unsafe { (vt.HasProperty)(driver.0, obj, 0, &raw const address) },
+        1,
+        "{context}"
+    );
+    let mut size = u32::MAX;
+    assert_eq!(
+        unsafe {
+            (vt.GetPropertyDataSize)(
+                driver.0,
+                obj,
+                0,
+                &raw const address,
+                0,
+                null(),
+                &raw mut size,
+            )
+        },
+        0,
+        "{context}"
+    );
+    assert_eq!(size as usize, N, "{context}");
+    let mut buf = [0xFFu8; N];
+    let mut written = u32::MAX;
+    assert_eq!(
+        unsafe {
+            (vt.GetPropertyData)(
+                driver.0,
+                obj,
+                0,
+                &raw const address,
+                0,
+                null(),
+                size,
+                &raw mut written,
+                buf.as_mut_ptr().cast(),
+            )
+        },
+        0,
+        "{context}"
+    );
+    assert_eq!(written as usize, N, "{context}");
+    buf
+}
+
+/// Clients such as Zoom query device metadata on the Input scope while enumerating microphones.
+#[test]
+fn device_metadata_is_scope_independent() {
+    let driver = DriverGuard::new_via_factory();
+    let rate = f64::from(RATE).to_ne_bytes();
+
+    for scope in [
+        kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyScopeWildcard,
+    ] {
+        for (sel, expected) in [
+            (kAudioObjectPropertyName, OMNIMIC_NAME),
+            (kAudioObjectPropertyManufacturer, "OmniHID"),
+            (kAudioDevicePropertyDeviceUID, OMNIMIC_UID),
+            (kAudioDevicePropertyModelUID, "OmniMic_ModelUID"),
+        ] {
+            let address = addr(sel, scope);
+            assert_eq!(
+                unsafe {
+                    (driver.vtable().HasProperty)(driver.0, OBJ_DEVICE, 0, &raw const address)
+                },
+                1,
+                "sel={sel:#x} scope={scope:#x}"
+            );
+            assert_eq!(get_cf_string(&driver, OBJ_DEVICE, address), expected);
+        }
+
+        for (sel, expected) in [
+            (kAudioObjectPropertyBaseClass, kAudioObjectClassID),
+            (kAudioObjectPropertyClass, kAudioDeviceClassID),
+            (kAudioObjectPropertyOwner, OBJ_PLUGIN),
+            (
+                kAudioDevicePropertyTransportType,
+                kAudioDeviceTransportTypeVirtual,
+            ),
+            (kAudioDevicePropertyRelatedDevices, OBJ_DEVICE),
+            (kAudioDevicePropertyClockDomain, 0),
+            (kAudioDevicePropertyDeviceIsAlive, 1),
+            (kAudioDevicePropertyDeviceIsRunning, 0),
+            (kAudioDevicePropertyIsHidden, 0),
+            (kAudioDevicePropertyZeroTimeStampPeriod, PERIOD as u32),
+            (
+                kAudioDevicePropertyClockAlgorithm,
+                kAudioDeviceClockAlgorithmRaw,
+            ),
+            (kAudioDevicePropertyClockIsStable, 1),
+        ] {
+            assert_eq!(
+                u32::from_ne_bytes(get_bytes(&driver, OBJ_DEVICE, addr(sel, scope))),
+                expected,
+                "sel={sel:#x} scope={scope:#x}"
+            );
+        }
+
+        let nominal: [u8; 8] = get_bytes(
+            &driver,
+            OBJ_DEVICE,
+            addr(kAudioDevicePropertyNominalSampleRate, scope),
+        );
+        assert_eq!(nominal, rate);
+        let range: [u8; size_of::<AudioValueRange>()] = get_bytes(
+            &driver,
+            OBJ_DEVICE,
+            addr(kAudioDevicePropertyAvailableNominalSampleRates, scope),
+        );
+        assert_eq!(range[..8], rate);
+        assert_eq!(range[8..], rate);
+    }
+}
+
+#[test]
+fn output_scope_exposes_no_streams_and_is_never_default() {
+    let driver = DriverGuard::new_via_factory();
+    let output = kAudioObjectPropertyScopeOutput;
+
+    for sel in [
+        kAudioDevicePropertyStreams,
+        kAudioObjectPropertyOwnedObjects,
+    ] {
+        let _empty: [u8; 0] = get_bytes(&driver, OBJ_DEVICE, addr(sel, output));
+        assert_eq!(
+            u32::from_ne_bytes(get_bytes(
+                &driver,
+                OBJ_DEVICE,
+                addr(sel, kAudioObjectPropertyScopeInput)
+            )),
+            OBJ_STREAM_INPUT
+        );
+    }
+
+    let config: [u8; offset_of!(AudioBufferList, mBuffers)] = get_bytes(
+        &driver,
+        OBJ_DEVICE,
+        addr(kAudioDevicePropertyStreamConfiguration, output),
+    );
+    assert_eq!(config, [0; offset_of!(AudioBufferList, mBuffers)]);
+
+    for sel in [
+        kAudioDevicePropertyDeviceCanBeDefaultDevice,
+        kAudioDevicePropertyDeviceCanBeDefaultSystemDevice,
+    ] {
+        assert_eq!(
+            u32::from_ne_bytes(get_bytes(&driver, OBJ_DEVICE, addr(sel, output))),
+            0
+        );
+    }
+}
+
+#[test]
+fn custom_properties_stay_global_main_only() {
+    let driver = DriverGuard::new_via_factory();
+    let vt = driver.vtable();
+
+    for sel in [PROP_RING_SELECTOR, PROP_STATUS_SELECTOR] {
+        let global_main = addr(sel, kAudioObjectPropertyScopeGlobal);
+        assert_eq!(
+            unsafe { (vt.HasProperty)(driver.0, OBJ_DEVICE, 0, &raw const global_main) },
+            1
+        );
+        for scope in [
+            kAudioObjectPropertyScopeInput,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyScopeWildcard,
+        ] {
+            assert_unknown_property(&driver, OBJ_DEVICE, addr(sel, scope));
+        }
+        for element in [1, kAudioObjectPropertyElementWildcard] {
+            assert_unknown_property(
+                &driver,
+                OBJ_DEVICE,
+                AudioObjectPropertyAddress {
+                    mElement: element,
+                    ..global_main
+                },
+            );
+        }
+    }
+
+    // Setting 'omrg' outside Global scope is rejected before the ring name is considered.
+    let name = CFString::from_str("/ignored");
+    let name_ptr: CFStringRef = &raw const *name;
+    let input_ring = addr(PROP_RING_SELECTOR, kAudioObjectPropertyScopeInput);
+    assert_eq!(
+        unsafe {
+            (vt.SetPropertyData)(
+                driver.0,
+                OBJ_DEVICE,
+                0,
+                &raw const input_ring,
+                0,
+                null(),
+                size_of::<CFStringRef>() as u32,
+                (&raw const name_ptr).cast(),
+            )
+        },
+        kAudioHardwareUnknownPropertyError
+    );
+
+    for obj in [OBJ_PLUGIN, OBJ_DEVICE, OBJ_STREAM_INPUT] {
+        for scope in [
+            kAudioObjectPropertyScopeInput,
+            kAudioObjectPropertyScopeOutput,
+        ] {
+            assert_unknown_property(
+                &driver,
+                obj,
+                addr(kAudioObjectPropertyCustomPropertyInfoList, scope),
+            );
+        }
+    }
+}
+
+#[test]
+fn input_stream_properties_accept_global_and_input_scope_only() {
+    let driver = DriverGuard::new_via_factory();
+
+    for (sel, expected) in [
+        (kAudioObjectPropertyBaseClass, kAudioObjectClassID),
+        (kAudioObjectPropertyClass, kAudioStreamClassID),
+        (kAudioObjectPropertyOwner, OBJ_DEVICE),
+        (kAudioStreamPropertyIsActive, 1),
+        (kAudioStreamPropertyDirection, 1),
+        (
+            kAudioStreamPropertyTerminalType,
+            kAudioStreamTerminalTypeMicrophone,
+        ),
+        (kAudioStreamPropertyStartingChannel, 1),
+        (kAudioStreamPropertyLatency, 0),
+    ] {
+        for scope in [
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyScopeInput,
+        ] {
+            assert_eq!(
+                u32::from_ne_bytes(get_bytes(&driver, OBJ_STREAM_INPUT, addr(sel, scope))),
+                expected,
+                "sel={sel:#x} scope={scope:#x}"
+            );
+        }
+        assert_unknown_property(
+            &driver,
+            OBJ_STREAM_INPUT,
+            addr(sel, kAudioObjectPropertyScopeOutput),
+        );
+    }
+
+    for sel in [
+        kAudioStreamPropertyVirtualFormat,
+        kAudioStreamPropertyPhysicalFormat,
+    ] {
+        let read = |scope| -> [u8; size_of::<AudioStreamBasicDescription>()] {
+            get_bytes(&driver, OBJ_STREAM_INPUT, addr(sel, scope))
+        };
+        let format = read(kAudioObjectPropertyScopeInput);
+        assert_eq!(format, read(kAudioObjectPropertyScopeGlobal));
+        assert_eq!(format[..8], f64::from(RATE).to_ne_bytes());
+        assert_unknown_property(
+            &driver,
+            OBJ_STREAM_INPUT,
+            addr(sel, kAudioObjectPropertyScopeOutput),
+        );
+    }
+
+    for sel in [
+        kAudioStreamPropertyAvailableVirtualFormats,
+        kAudioStreamPropertyAvailablePhysicalFormats,
+    ] {
+        let read = |scope| -> [u8; size_of::<AudioStreamRangedDescription>()] {
+            get_bytes(&driver, OBJ_STREAM_INPUT, addr(sel, scope))
+        };
+        assert_eq!(
+            read(kAudioObjectPropertyScopeInput),
+            read(kAudioObjectPropertyScopeGlobal)
+        );
+        assert_unknown_property(
+            &driver,
+            OBJ_STREAM_INPUT,
+            addr(sel, kAudioObjectPropertyScopeOutput),
+        );
+    }
+}
+
 #[test]
 fn omrg_attach_never_leaks_name_and_updates_omst_with_anti_hijack() {
     let clock = FakeClock::new(1, 1, 10_000_000_000);

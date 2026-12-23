@@ -256,6 +256,8 @@ pub fn has_property(object_id: AudioObjectID, address: &AudioObjectPropertyAddre
             )
         }
         OBJ_DEVICE => match address.mSelector {
+            // Clients such as Zoom query device metadata on the Input scope and skip the
+            // device if it answers `kAudioHardwareUnknownPropertyError`.
             kAudioObjectPropertyBaseClass
             | kAudioObjectPropertyClass
             | kAudioObjectPropertyOwner
@@ -274,7 +276,13 @@ pub fn has_property(object_id: AudioObjectID, address: &AudioObjectPropertyAddre
             | kAudioDevicePropertyZeroTimeStampPeriod
             | kAudioDevicePropertyClockAlgorithm
             | kAudioDevicePropertyClockIsStable
-            | kAudioObjectPropertyCustomPropertyInfoList => is_global(scope),
+            | kAudioDevicePropertyLatency
+            | kAudioDevicePropertySafetyOffset
+            | kAudioDevicePropertyStreams
+            | kAudioObjectPropertyOwnedObjects
+            | kAudioObjectPropertyControlList => is_global_or_io(scope),
+
+            kAudioObjectPropertyCustomPropertyInfoList => is_global(scope),
 
             PROP_RING_SELECTOR | PROP_STATUS_SELECTOR => {
                 scope == kAudioObjectPropertyScopeGlobal
@@ -285,35 +293,26 @@ pub fn has_property(object_id: AudioObjectID, address: &AudioObjectPropertyAddre
             | kAudioDevicePropertyDeviceCanBeDefaultSystemDevice
             | kAudioDevicePropertyStreamConfiguration => is_input(scope) || is_output(scope),
 
-            kAudioDevicePropertyLatency
-            | kAudioDevicePropertySafetyOffset
-            | kAudioDevicePropertyStreams
-            | kAudioObjectPropertyOwnedObjects
-            | kAudioObjectPropertyControlList => is_global_or_io(scope),
+            _ => false,
+        },
+        OBJ_STREAM_INPUT => match address.mSelector {
+            kAudioObjectPropertyBaseClass
+            | kAudioObjectPropertyClass
+            | kAudioObjectPropertyOwner
+            | kAudioStreamPropertyIsActive
+            | kAudioStreamPropertyDirection
+            | kAudioStreamPropertyTerminalType
+            | kAudioStreamPropertyStartingChannel
+            | kAudioStreamPropertyLatency
+            | kAudioStreamPropertyVirtualFormat
+            | kAudioStreamPropertyPhysicalFormat
+            | kAudioStreamPropertyAvailableVirtualFormats
+            | kAudioStreamPropertyAvailablePhysicalFormats => is_global(scope) || is_input(scope),
+
+            kAudioObjectPropertyCustomPropertyInfoList => is_global(scope),
 
             _ => false,
         },
-        OBJ_STREAM_INPUT => {
-            if !is_global(scope) {
-                return false;
-            }
-            matches!(
-                address.mSelector,
-                kAudioObjectPropertyBaseClass
-                    | kAudioObjectPropertyClass
-                    | kAudioObjectPropertyOwner
-                    | kAudioStreamPropertyIsActive
-                    | kAudioStreamPropertyDirection
-                    | kAudioStreamPropertyTerminalType
-                    | kAudioStreamPropertyStartingChannel
-                    | kAudioStreamPropertyLatency
-                    | kAudioStreamPropertyVirtualFormat
-                    | kAudioStreamPropertyPhysicalFormat
-                    | kAudioStreamPropertyAvailableVirtualFormats
-                    | kAudioStreamPropertyAvailablePhysicalFormats
-                    | kAudioObjectPropertyCustomPropertyInfoList
-            )
-        }
         _ => false,
     }
 }
