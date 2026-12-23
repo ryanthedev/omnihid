@@ -31,25 +31,42 @@ impl Path {
             .is_some_and(|at| (now.saturating_sub(at) as f64) < self.timeout())
     }
 }
+/// Consecutive LAN recovery probe replies.
+struct Streak {
+    first: u64,
+    last: u64,
+    count: u32,
+}
+impl Streak {
+    /// Recovery probes are spaced 200 ms apart, independently of the shorter
+    /// ACK deadline on a path carrying continuous audio.
+    fn unbroken(&self, now: u64) -> bool {
+        now.saturating_sub(self.last) <= 250
+    }
+    /// Ten replies and two seconds of stability since the first of them.
+    fn recovered(&self, now: u64) -> bool {
+        self.count >= 10 && now.saturating_sub(self.first) >= 2000 && self.unbroken(now)
+    }
+}
 pub struct Telemetry {
     pub lan: Path,
     pub overlay: Path,
-    start: u64,
+    /// When LAN was last selected, at startup or on restoration.
+    lan_since: u64,
     send: Send,
+    /// When the current duplication window began.
     fail: Option<u64>,
-    probes: [Option<u64>; 10],
-    since: u64,
+    probes: Option<Streak>,
 }
 impl Telemetry {
     pub fn new(start: u64) -> Self {
         Self {
             lan: Path::default(),
             overlay: Path::default(),
-            start,
+            lan_since: start,
             send: Send::Lan,
             fail: None,
-            probes: [None; 10],
-            since: 0,
+            probes: None,
         }
     }
     /// Only pass authenticated replies matched to outstanding challenges.
@@ -61,23 +78,30 @@ impl Telemetry {
         }
     }
     pub fn lan_probe(&mut self, now: u64, rtt: u64) {
-        // Recovery probes are spaced 200 ms apart, independently of the
-        // shorter ACK deadline on a path carrying continuous audio.
-        if self.probes[9].is_none_or(|last| now.saturating_sub(last) > 250) {
-            self.probes.fill(None);
-            self.since = now;
-        }
         self.ack(LAN, now, rtt);
-        self.probes.rotate_left(1);
-        self.probes[9] = Some(now);
+        let (first, count) = match &self.probes {
+            Some(run) if run.unbroken(now) => (run.first, run.count.saturating_add(1)),
+            _ => (now, 1),
+        };
+        self.probes = Some(Streak {
+            first,
+            last: now,
+            count,
+        });
     }
     pub fn tick(&mut self, now: u64) -> Send {
-        let healthy = self.lan.qualified(now);
+        // A newly selected LAN gets one full deadline to acknowledge live audio.
+        let suspect = !self.lan.qualified(now)
+            && now.saturating_sub(self.lan_since) as f64 >= self.lan.timeout();
         match self.send {
-            Send::Lan if !healthy && now.saturating_sub(self.start) >= 60 => {
+            Send::Lan if suspect => {
                 self.fail = Some(now);
-                self.probes.fill(None);
+                self.probes = None;
                 self.send = Send::Both;
+            }
+            // At startup, do not wait for a LAN that has never answered.
+            Send::Lan if self.lan.last.is_none() && self.overlay.qualified(now) => {
+                self.send = Send::Overlay;
             }
             Send::Both
                 if self.fail.is_some_and(|at| now.saturating_sub(at) >= 250)
@@ -85,14 +109,15 @@ impl Telemetry {
             {
                 self.send = Send::Overlay
             }
-            Send::Overlay if !self.overlay.qualified(now) => self.send = Send::Both,
+            Send::Overlay if !self.overlay.qualified(now) => {
+                self.fail = Some(now);
+                self.send = Send::Both;
+            }
             _ => {}
         }
-        if self.probes[0].is_some_and(|at| now.saturating_sub(at) <= 2000)
-            && now.saturating_sub(self.since) >= 2000
-            && healthy
-        {
+        if self.send != Send::Lan && self.probes.as_ref().is_some_and(|p| p.recovered(now)) {
             self.send = Send::Lan;
+            self.lan_since = now;
             self.fail = None;
         }
         self.send

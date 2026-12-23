@@ -733,3 +733,99 @@ fn mixed_faults_never_replay_audio() {
         assert!(newest > 900, "seed {seed} stopped at {newest}");
     }
 }
+#[test]
+fn overlay_outage_restarts_duplication_window() {
+    let mut t = Telemetry::new(0);
+    t.ack(LAN, 0, 10);
+    assert_eq!(t.tick(59), Send::Lan);
+    assert_eq!(t.tick(60), Send::Both);
+    t.ack(OVERLAY, 310, 20);
+    assert_eq!(t.tick(310), Send::Overlay);
+    assert_eq!(t.tick(369), Send::Overlay);
+    assert_eq!(t.tick(370), Send::Both);
+    // The overlay answers again at once, but must prove itself for a full window.
+    for now in 380..=700 {
+        if now % 10 == 0 {
+            t.ack(OVERLAY, now, 20);
+        }
+        let want = if now < 620 { Send::Both } else { Send::Overlay };
+        assert_eq!(t.tick(now), want, "at {now}");
+    }
+}
+#[test]
+fn overlay_only_startup() {
+    let mut t = Telemetry::new(1000);
+    assert_eq!(t.tick(1000), Send::Lan);
+    t.ack(OVERLAY, 1005, 20);
+    assert_eq!(t.tick(1005), Send::Overlay);
+    assert_eq!(t.tick(1064), Send::Overlay);
+    // Losing the only path duplicates, then settles on the overlay once it recovers.
+    assert_eq!(t.tick(1065), Send::Both);
+    t.ack(OVERLAY, 1310, 20);
+    assert_eq!(t.tick(1314), Send::Both);
+    assert_eq!(t.tick(1315), Send::Overlay);
+
+    // A qualified LAN is still preferred.
+    let mut t = Telemetry::new(0);
+    t.ack(OVERLAY, 5, 20);
+    t.ack(LAN, 5, 10);
+    assert_eq!(t.tick(5), Send::Lan);
+}
+/// Fail over to the overlay, then send LAN probes at `probes`, ticking every millisecond.
+/// Returns the machine and when it restored LAN, if it did before `end`.
+fn probe_lan(probes: &[u64], end: u64) -> (Telemetry, Option<u64>) {
+    let mut t = Telemetry::new(0);
+    t.ack(LAN, 0, 10);
+    assert_eq!(t.tick(60), Send::Both);
+    for now in 61..=end {
+        if now % 10 == 0 {
+            t.ack(OVERLAY, now, 20);
+        }
+        if probes.contains(&now) {
+            t.lan_probe(now, 10);
+        }
+        if t.tick(now) == Send::Lan {
+            return (t, Some(now));
+        }
+    }
+    (t, None)
+}
+#[test]
+fn ten_probes_restore_lan() {
+    // Nominal 200 ms cadence: the tenth probe lands at 1.8 s and no eleventh is sent.
+    let nominal: Vec<u64> = (0..10).map(|i| 400 + i * 200).collect();
+    let (mut t, at) = probe_lan(&nominal, 3000);
+    assert_eq!(at, Some(2400));
+    // The newest LAN reply is already 200 ms old, so allow live audio one deadline to be
+    // acknowledged before suspecting the path again.
+    assert_eq!(t.tick(2459), Send::Lan);
+    assert_eq!(t.tick(2460), Send::Both);
+    let (mut t, _) = probe_lan(&nominal, 3000);
+    for now in 2401..3000 {
+        if now % 10 == 0 {
+            t.ack(LAN, now, 10);
+        }
+        assert_eq!(t.tick(now), Send::Lan, "at {now}");
+    }
+
+    // The first and tenth probes are themselves 2 s apart.
+    let spread: Vec<u64> = (0..10).map(|i| 400 + i * 2000 / 9).collect();
+    assert_eq!(spread[9], 2400);
+    assert_eq!(probe_lan(&spread, 3000).1, Some(2400));
+    // Ticks need not coincide with the tenth probe.
+    let (mut t, at) = probe_lan(&spread[..9], 2399);
+    assert_eq!(at, None);
+    t.lan_probe(2400, 10);
+    assert_eq!(t.tick(2407), Send::Lan);
+}
+#[test]
+fn incomplete_probe_runs_do_not_restore_lan() {
+    let nominal: Vec<u64> = (0..10).map(|i| 400 + i * 200).collect();
+    assert_eq!(probe_lan(&nominal[..9], 3000).1, None);
+    // Ten quick replies are not two seconds of stability.
+    let quick: Vec<u64> = (0..10).map(|i| 400 + i * 100).collect();
+    assert_eq!(probe_lan(&quick, 3000).1, None);
+    // One lost reply restarts the count and the interval.
+    let gap: Vec<u64> = (0..16).filter(|i| *i != 5).map(|i| 400 + i * 200).collect();
+    assert_eq!(probe_lan(&gap, 4000).1, Some(1600 + 2000));
+}
