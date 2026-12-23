@@ -30,15 +30,13 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
 }
-/// Heap calls made by this thread while `run` ran. `None` if [`Counting`] is not installed,
-/// in which case a count of zero would prove nothing.
+/// Heap calls made by this thread while `run` ran, which it always does. `None` if
+/// [`Counting`] is not installed, in which case a count of zero would prove nothing.
 pub fn heap_calls(run: impl FnOnce()) -> Option<u64> {
     let before = CALLS.get();
     drop(std::hint::black_box(Box::new(1_u8)));
     let start = CALLS.get();
-    if start != before + 2 {
-        return None;
-    }
+    let counting = start == before + 2;
     run();
-    Some(CALLS.get() - start)
+    counting.then(|| CALLS.get() - start)
 }

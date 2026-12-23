@@ -15,12 +15,14 @@ use omnimic::{
     config::Config,
     control::request,
     net::{Discover, Interface},
+    ops::{Call, Layout, Ops, Reply, Runner, Timing, VERSION},
     proto::{
         crypto::Secret,
         handshake::{CandidateAddr, Class, Message, read_frame, write_frame},
         packet::PCM,
     },
     router::{Options, Router},
+    selftest::{self, Outcome, Wiring},
     sink,
     transport::{Launch, Link, Log, REKEY_AFTER_MS},
 };
@@ -671,4 +673,88 @@ fn audio_survives_rekeying_and_the_loss_of_the_lan() {
     let logs = rig.logs.lock().unwrap().join("\n");
     assert!(!logs.contains("secret"), "{logs}");
     rig.finish(0);
+}
+
+/// Answers for the remotes' binaries. The loopback records what the device last played.
+struct Remotes {
+    sinks: BTreeMap<&'static str, Arc<Device>>,
+    /// What macOS says about the microphone on `vana`.
+    vana_access: &'static str,
+}
+impl Runner for Remotes {
+    fn run(&self, call: &Call) -> io::Result<Reply> {
+        let [.., alias, command] = &*call.args else {
+            panic!("{call:?}")
+        };
+        let stdout = if command.ends_with("--version") {
+            format!("omnimic {VERSION}")
+        } else {
+            assert!(command.ends_with("sink --probe-input 1"), "{command}");
+            let access = match &**alias {
+                "vana" => self.vana_access,
+                _ => "authorized",
+            };
+            let recent = Instant::now() - Duration::from_millis(200);
+            let heard = f64::from(self.sinks[&**alias].loudest_since(recent));
+            let authorized = access == "authorized";
+            let peak = if authorized { heard } else { 0. };
+            serde_json::json!({
+                "ok": authorized,
+                "authorization": access,
+                "rms": peak / std::f64::consts::SQRT_2,
+                "peak": peak,
+                "samples": if authorized { 48_000 } else { 0 },
+                "error": null,
+            })
+            .to_string()
+        };
+        Ok(Reply {
+            code: Some(0),
+            stdout,
+            stderr: String::new(),
+        })
+    }
+}
+/// The tone, the router, the sinks and the tier 1 meter are real. Only SSH and the devices
+/// are not.
+fn run_selftest(vana_access: &'static str) -> (Outcome, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let sinks: BTreeMap<_, _> = ["ska", "vana"].map(|n| (n, Arc::default())).into();
+    let layout = Layout {
+        home: dir.path().join("home"),
+        uid: 501,
+    };
+    let wiring = Wiring {
+        launch: fake_ssh(
+            dir.path().into(),
+            sinks.clone(),
+            Arc::default(),
+            Arc::default(),
+        ),
+        discover: loopback(Arc::new(AtomicBool::new(true))),
+    };
+    let runner = Remotes { sinks, vana_access };
+    let said = Mutex::new(String::new());
+    let say = |line: &str| *said.lock().unwrap() += &format!("{line}\n");
+    let ops = Ops {
+        runner: &runner,
+        layout: &layout,
+        timing: Timing::default(),
+        say: &say,
+    };
+    let outcome = selftest::selftest(&ops, Config::default(), wiring, Arc::new(|_| {})).unwrap();
+    (outcome, said.into_inner().unwrap())
+}
+#[test]
+fn selftest_measures_the_tone_on_exactly_one_remote() {
+    let (outcome, said) = run_selftest("authorized");
+    assert_eq!(outcome, Outcome::Passed, "{said}");
+    // Two tones, two remotes, two tiers, and the DSP contract.
+    assert_eq!(said.matches("ok  ").count(), 9, "{said}");
+}
+#[test]
+fn selftest_tells_withheld_recordings_from_bad_routing() {
+    let (outcome, said) = run_selftest("denied");
+    assert_eq!(outcome, Outcome::TccZeroed, "{said}");
+    assert!(said.contains(selftest::TCC_ZEROED), "{said}");
 }

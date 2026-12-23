@@ -24,8 +24,11 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     Ok(server)
 }
+/// Each side waits this long for the other.
+const PATIENCE: Duration = Duration::from_secs(3);
+/// The caller sets the timeout, and does so early: macOS refuses to set one with `EINVAL`
+/// once the peer has closed, even while its message still waits to be read.
 fn read_line(stream: &UnixStream) -> io::Result<String> {
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     let mut line = String::new();
     BufReader::new(stream.take(65536)).read_line(&mut line)?;
     if !line.ends_with('\n') {
@@ -38,6 +41,7 @@ fn read_line(stream: &UnixStream) -> io::Result<String> {
 }
 pub fn request(path: &Path, cmd: &str) -> io::Result<Value> {
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.set_read_timeout(Some(PATIENCE))?;
     socket.connect(&socket2::SockAddr::unix(path)?)?;
     let mut stream = UnixStream::from(std::os::fd::OwnedFd::from(socket));
     writeln!(stream, "{cmd}")?;
@@ -243,7 +247,8 @@ fn exchange(
     mut client: UnixStream,
     command: impl FnOnce(&str) -> Result<Value, String>,
 ) -> io::Result<()> {
-    client.set_write_timeout(Some(Duration::from_secs(3)))?;
+    client.set_read_timeout(Some(PATIENCE))?;
+    client.set_write_timeout(Some(PATIENCE))?;
     let result = read_line(&client)
         .map_err(|e| e.to_string())
         .and_then(|line| command(&line));
@@ -309,4 +314,18 @@ pub fn pretty(status: &Value) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The router answers and closes at once, often before the client gets to read.
+    #[test]
+    fn a_reply_outlives_the_connection() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        writeln!(server, "{{}}").unwrap();
+        drop(server);
+        assert_eq!(read_line(&client).unwrap(), "{}\n");
+    }
 }
