@@ -1460,7 +1460,10 @@ fn concurrent_stop_start_and_get_zero_timestamp_never_observes_torn_snapshot() {
                     0
                 );
                 assert!(seed >= 1);
-                assert!(seed >= prev_seed, "seed went backwards: {seed} < {prev_seed}");
+                assert!(
+                    seed >= prev_seed,
+                    "seed went backwards: {seed} < {prev_seed}"
+                );
                 prev_seed = seed;
                 let expected_anchor = seed * STEP;
                 assert!(
@@ -1486,7 +1489,8 @@ fn concurrent_stop_start_and_get_zero_timestamp_never_observes_torn_snapshot() {
 
     stop.store(true, Ordering::Release);
     for r in readers {
-        r.join().expect("reader thread observed torn snapshot or panicked");
+        r.join()
+            .expect("reader thread observed torn snapshot or panicked");
     }
     assert_eq!(unsafe { (vt.StopIO)(driver.0, OBJ_DEVICE, 1) }, 0);
 }
