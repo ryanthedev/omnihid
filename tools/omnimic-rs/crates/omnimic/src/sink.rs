@@ -665,6 +665,15 @@ fn acquire(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Send `ready`, and return a time before any audio can have arrived. The Studio sends none
+/// until it has read this message, but may do so before writing it even returns, so a time
+/// taken afterwards would make audio that waited through a pause here look fresh.
+fn announce(clock: &impl Clock, output: &mut impl Write, ready: &Message) -> io::Result<Moment> {
+    let before = Moment::now(clock);
+    write_frame(output, ready)?;
+    Ok(before)
+}
+
 /// Serve one Studio connection over `input` and `output`. Returns `Ok` when it closes.
 pub fn serve<B: AudioBackend>(
     mut backend: B,
@@ -765,13 +774,11 @@ pub fn serve<B: AudioBackend>(
             }
             thread::sleep(Duration::from_millis(5));
         }
-        write_frame(
-            &mut output,
-            &Message::Ready {
-                device_uid: device.uid.clone(),
-                render_callbacks: playback.callbacks(),
-            },
-        )?;
+        let ready = Message::Ready {
+            device_uid: device.uid.clone(),
+            render_callbacks: playback.callbacks(),
+        };
+        let drained = announce(&clock, &mut output, &ready)?;
         let now = now_ms();
         let receiving = Receiving {
             clock,
@@ -785,7 +792,7 @@ pub fn serve<B: AudioBackend>(
             peers: [None; 2],
             dropped: 0,
             heard: now,
-            drained: Moment::now(&clock),
+            drained,
             refreshed: now,
             control: output,
         };
@@ -1371,6 +1378,46 @@ mod tests {
         rig.clock.advance_ns(340_000_000 - SHORT_NS);
         assert!(rig.silent(), "played old audio");
         rig.assert_only_new_audio_plays();
+    }
+    /// The Studio reads `Ready` and starts sending while this thread is still stuck in
+    /// writing it, or before it first looks at the sockets.
+    #[test]
+    fn a_pause_around_ready_makes_the_first_audio_stale() {
+        struct Stuck<'a>(&'a FakeClock, fn(&FakeClock));
+        impl Write for Stuck<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                (self.1)(self.0);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let ready = Message::Ready {
+            device_uid: "fake".into(),
+            render_callbacks: 2,
+        };
+        let stalls: [fn(&FakeClock); 3] = [
+            |c| c.advance_ns(SLEEP_NS),
+            |c| c.sleep_ns(SLEEP_NS),
+            |c| c.sleep_ns(SHORT_NS),
+        ];
+        let nothing: fn(&FakeClock) = |_| {};
+        for stall in stalls {
+            for (during, after) in [(stall, nothing), (nothing, stall)] {
+                let mut rig = Rig::new();
+                // The output device was opened, and has asked for audio, long before.
+                rig.clock.advance_ns(1_000_000_000);
+                assert!(rig.silent());
+                let mut output = Stuck(&rig.clock, during);
+                rig.receiving.drained = announce(&rig.clock, &mut output, &ready).unwrap();
+                after(&rig.clock);
+                rig.drain(0..6, 8192);
+                assert_eq!(rig.receiving.dropped, 6);
+                assert!(rig.silent(), "played old audio");
+                rig.assert_only_new_audio_plays();
+            }
+        }
     }
     /// The first callback after a short sleep finds old audio in the block in progress, in
     /// the jitter buffer and in the ring, and more reaches the ring afterwards.
