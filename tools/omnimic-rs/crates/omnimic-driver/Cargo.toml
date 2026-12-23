@@ -1,0 +1,18 @@
+[package]
+name = "omnimic-driver"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+omnimic-ring.workspace = true
+libc.workspace = true
+mach2.workspace = true
+objc2-core-audio.workspace = true
+objc2-core-audio-types.workspace = true
+objc2-core-foundation.workspace = true
+
+[dev-dependencies]
+assert_no_alloc.workspace = true

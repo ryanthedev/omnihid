@@ -1,0 +1,13 @@
+[package]
+name = "omnimic-ring"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+assert_no_alloc.workspace = true

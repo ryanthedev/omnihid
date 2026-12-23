@@ -6,15 +6,22 @@ resolver = "3"
 omnimic-dsp = { path = "crates/omnimic-dsp" }
 omnimic-proto = { path = "crates/omnimic-proto" }
 omnimic-audio = { path = "crates/omnimic-audio" }
+omnimic-ring = { path = "crates/omnimic-ring" }
+omnimic-driver = { path = "crates/omnimic-driver" }
+omnimic-denoise = { path = "crates/omnimic-denoise" }
 assert_no_alloc = "1"
 base64 = "0.22"
 block2 = "0.6"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive"] }
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
 getrandom = "0.2"
 hkdf = "0.12"
+hound = "3.5"
 libc = "0.2"
 mach2 = "0.4"
+ndarray = "0.15"
+nnnoiseless = { version = "0.5", default-features = false }
 objc2-core-audio = "0.3"
 objc2-core-audio-types = "0.3"
 objc2-core-foundation = "0.3"
@@ -27,3 +34,10 @@ sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 zeroize = "1"
+
+# Later tract releases change the symbol table and ndarray APIs used by deep_filter.
+tract-core = "=0.21.4"
+tract-data = "=0.21.4"
+tract-hir = "=0.21.4"
+tract-linalg = "=0.21.4"
+tract-nnef = "=0.21.4"
