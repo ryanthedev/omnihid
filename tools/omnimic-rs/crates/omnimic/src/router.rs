@@ -841,6 +841,9 @@ impl TimestampFifo {
             _ => self.pre_fill_bound(host_ns, delay_ns),
         }
     }
+    fn epoch_oldest_ns(&self) -> Option<u64> {
+        self.epoch_oldest_ns
+    }
     /// Lower bound on ALL audio present in the pipeline's wet denoiser state epoch.
     /// When wet denoising is active, equals `epoch_oldest_ns.min(window_oldest)`;
     /// when `Off` or `mix == 0.0`, equals `window_oldest`.
@@ -877,8 +880,6 @@ struct Processed {
     route_gen: Option<u32>,
     last_capture_ns: Option<u64>,
     reconnect: Arc<ReconnectSignal>,
-    reconnect_gen: u64,
-    pending_ready_ns: Option<u64>,
 }
 impl Processed {
     #[cfg(test)]
@@ -904,7 +905,6 @@ impl Processed {
         let processor = Denoiser::new(denoiser)?;
         let pipeline = Pipeline::with_processor(settings, processor)?;
         let ts_fifo = TimestampFifo::new(pipeline.latency_frames(), wet_active);
-        let (reconnect_gen, _) = reconnect.snapshot();
         Ok(Self {
             reader,
             pipeline,
@@ -912,46 +912,40 @@ impl Processed {
             route_gen: None,
             last_capture_ns: None,
             reconnect,
-            reconnect_gen,
-            pending_ready_ns: None,
         })
     }
     /// The next frame, and timestamps bounding its contributing window and wet state epoch.
-    fn read(&mut self, now_ns: u64) -> Option<(Frame, FrameStamps)> {
+    fn read(&mut self, now_ns: u64, effective_target: Option<u8>) -> Option<(Frame, FrameStamps)> {
         let mut frame = self.reader.read(now_ns)?;
-        // Audio from before an interruption, route change, reconnect, or backward clock jump
-        // must not come out after it. Update `self.route_gen` and `self.last_capture_ns`
-        // unconditionally so flagged frames cannot trigger a second reset.
-        let route_changed = self.route_gen.replace(frame.route_gen) != Some(frame.route_gen);
+        // Audio from before an interruption, route change, reconnect floor crossing, or
+        // backward clock jump must not come out after it. Update `self.route_gen` and
+        // `self.last_capture_ns` unconditionally so flagged frames cannot trigger a second reset.
+        let route_changed = self
+            .route_gen
+            .replace(frame.route_gen)
+            .is_some_and(|prev| prev != frame.route_gen);
         let clock_jumped_back = self
             .last_capture_ns
             .replace(frame.host_ns)
             .is_some_and(|prev| frame.host_ns < prev);
-        let (reconn_gen, reconn_ready_ns) = self.reconnect.snapshot();
-        let reconnect_changed = reconn_gen != self.reconnect_gen;
-        if reconnect_changed {
-            self.reconnect_gen = reconn_gen;
-            self.pending_ready_ns = Some(reconn_ready_ns);
-        }
-        let crossed_ready = match self.pending_ready_ns {
-            Some(ready_ns) if frame.host_ns >= ready_ns => {
-                self.pending_ready_ns = None;
-                true
-            }
-            Some(_) => true,
-            None => false,
-        };
-        if route_changed
-            || clock_jumped_back
-            || reconnect_changed
-            || crossed_ready
-            || frame.flags.contains(FrameFlags::DISCONTINUITY)
-            || frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE)
+        let floor_ns = self.reconnect.ready_floor(effective_target);
+        let crossing_floor = floor_ns > 0
+            && frame.host_ns >= floor_ns
+            && self
+                .ts_fifo
+                .epoch_oldest_ns()
+                .is_some_and(|old| old < floor_ns);
+        if self.ts_fifo.len > 0
+            && (route_changed
+                || clock_jumped_back
+                || crossing_floor
+                || frame.flags.contains(FrameFlags::DISCONTINUITY)
+                || frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE))
         {
             self.pipeline.reset();
             self.ts_fifo.clear();
         }
-        // Resets all history first when the route generation or reconnect generation changed.
+        // Resets all history first when the route generation, clock, or slot readiness floor requires it.
         self.pipeline.process_frame(&mut frame);
         self.ts_fifo.push(frame.host_ns);
         let captured_ns = self.ts_fifo.oldest_contributing(frame.host_ns);
@@ -1436,7 +1430,8 @@ impl Dsp {
     /// Process one frame. Returns false when none is due.
     fn step(&mut self, clock: &impl Clock) -> bool {
         let start = Instant::now();
-        let route_gen = self.routing.load().route_gen;
+        let route = self.routing.load();
+        let route_gen = route.route_gen;
         // Read after the route, so that audio from before a change is always older.
         let now_ns = clock.now_ns();
         self.shared.set_route_gen(route_gen, now_ns);
@@ -1456,7 +1451,7 @@ impl Dsp {
                 None,
             ),
             Source::Capture(capture) => {
-                let next = capture.read(now_ns);
+                let next = capture.read(now_ns, route.effective_target);
                 let limiting = capture.pipeline.limiter().is_active();
                 let health = capture.pipeline.processor().health();
                 (next, limiting, Some(health))
@@ -2180,7 +2175,7 @@ mod tests {
             // switching to route gen 2 drops it and flags the first gen-2 frame with DISCONTINUITY.
             shared.set_route_gen(1, 1000 * MS);
             feed(&mut io, 0.0, 1000 * MS);
-            let _ = processed.read(1010 * MS).unwrap();
+            let _ = processed.read(1010 * MS, Some(0)).unwrap();
             wait_worker(&processed);
             feed(&mut io, 0.0, 1010 * MS);
 
@@ -2195,7 +2190,7 @@ mod tests {
                 }],
                 1020 * MS,
             );
-            let (f1, _) = processed.read(1030 * MS).unwrap();
+            let (f1, _) = processed.read(1030 * MS, Some(0)).unwrap();
             assert!(f1.flags.contains(FrameFlags::DISCONTINUITY));
             assert_eq!(processed.route_gen, Some(2));
             assert_eq!(processed.ts_fifo.len, 1);
@@ -2209,7 +2204,7 @@ mod tests {
             for hop in 1..=extra_hops {
                 let ts = (1020 + hop as u64 * 10) * MS;
                 feed(&mut io, 0.0, ts);
-                let (frame, _) = processed.read(ts + 10 * MS).unwrap();
+                let (frame, _) = processed.read(ts + 10 * MS, Some(0)).unwrap();
                 if hop == 1 {
                     assert_eq!(
                         processed.ts_fifo.len, 2,
@@ -2469,7 +2464,7 @@ mod tests {
         let mut captured = Vec::new();
         for &t_ms in &timestamps {
             feed(&mut io, 0.1, t_ms * MS);
-            let (_, stamps) = processed.read(1090 * MS).unwrap();
+            let (_, stamps) = processed.read(1090 * MS, Some(0)).unwrap();
             captured.push(stamps.captured_ns);
             if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
                 worker.wait_offline().unwrap();
@@ -2512,7 +2507,7 @@ mod tests {
             let level = if t_ms < 1020 { 0.5 } else { -0.25 };
             feed(&mut io2, level, t_ms * MS);
             let now_ns = (t_ms + 10) * MS;
-            let (frame, stamps) = proc2.read(now_ns).unwrap();
+            let (frame, stamps) = proc2.read(now_ns, Some(0)).unwrap();
             let is_live = crate::transport::live_epoch(
                 stamps.captured_ns,
                 stamps.state_epoch_ns,
@@ -2586,7 +2581,7 @@ mod tests {
                     }],
                     ts,
                 );
-                let _ = processed.read(ts + 10 * MS).unwrap();
+                let _ = processed.read(ts + 10 * MS, Some(0)).unwrap();
                 if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
                     worker.wait_offline().unwrap();
                 }
@@ -2609,7 +2604,7 @@ mod tests {
                     ts,
                 );
                 let now_ns = ts + 10 * MS;
-                let (frame, stamps) = processed.read(now_ns).unwrap();
+                let (frame, stamps) = processed.read(now_ns, Some(0)).unwrap();
                 let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
                 assert!(
                     peak < 1e-6,
@@ -2686,7 +2681,7 @@ mod tests {
                 }],
                 1050 * MS,
             );
-            let _ = processed.read(1060 * MS).unwrap();
+            let _ = processed.read(1060 * MS, Some(0)).unwrap();
             if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
                 worker.wait_offline().unwrap();
             }
@@ -2699,7 +2694,7 @@ mod tests {
                 let data = if step == 0 { &tone } else { &silence };
                 io.capture(&[BufferRef { data, channels: 1 }], ts);
                 let now_ns = ts + 10 * MS;
-                let (_, stamps) = processed.read(now_ns).unwrap();
+                let (_, stamps) = processed.read(now_ns, Some(0)).unwrap();
                 assert!(
                     stamps.state_epoch_ns <= 900 * MS,
                     "{kind:?} step {step}: wet state_epoch_ns {} must remain <= 900 ms",
@@ -2719,10 +2714,10 @@ mod tests {
                 }
             }
 
-            // Once reconnect_gen bumps at 1090 ms, wet state resets cleanly and post-ready
+            // Once slot 0's readiness floor updates to 1090 ms, wet state resets cleanly and post-ready
             // frames pass even beyond MAX_AGE_NS (30+ hops = 300+ ms).
             let reset_ready_ns = 1090 * MS;
-            reconnect.notify(reset_ready_ns);
+            reconnect.notify(0, reset_ready_ns);
             let mut accepted_after_reset = 0_usize;
             for step in 0..35_u64 {
                 let ts = (1090 + step * 10) * MS;
@@ -2734,7 +2729,7 @@ mod tests {
                     ts,
                 );
                 let now_ns = ts + 10 * MS;
-                let (frame, stamps) = processed.read(now_ns).unwrap();
+                let (frame, stamps) = processed.read(now_ns, Some(0)).unwrap();
                 let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
                 assert!(
                     peak < 1e-6,
@@ -2757,8 +2752,8 @@ mod tests {
                 "{kind:?} must keep accepting live frames past MAX_AGE_NS after reset (got {accepted_after_reset})"
             );
 
-            // Scenario (2): Monotonic reconnect mid-stream (ready_ns = 2080 ms) bumping
-            // reconnect_gen. Pre-reconnect tone must never leak and post-reconnect audio passes.
+            // Scenario (2): Monotonic reconnect mid-stream (ready_ns = 2080 ms) updating
+            // slot 0's readiness floor. Pre-reconnect tone must never leak and post-reconnect audio passes.
             let (mut io2, reader2, shared2) = capture_channel();
             let reconnect2 = Arc::new(ReconnectSignal::default());
             let mut proc2 = Processed::with_reconnect(
@@ -2784,7 +2779,7 @@ mod tests {
                     }],
                     ts,
                 );
-                let _ = proc2.read(ts + 10 * MS).unwrap();
+                let _ = proc2.read(ts + 10 * MS, Some(0)).unwrap();
                 if let Denoiser::Dfn3(worker) = proc2.pipeline.processor() {
                     worker.wait_offline().unwrap();
                 }
@@ -2793,7 +2788,7 @@ mod tests {
             // Monotonic reconnect at ready_ns = 2080 ms; even if a 2075 ms pre-ready frame
             // was still queued, it must be rejected and 2080+ ms starts a clean wet epoch.
             let mid_ready_ns = 2080 * MS;
-            reconnect2.notify(mid_ready_ns);
+            reconnect2.notify(0, mid_ready_ns);
             io2.capture(
                 &[BufferRef {
                     data: &tone,
@@ -2801,7 +2796,7 @@ mod tests {
                 }],
                 2075 * MS,
             );
-            let (_, pre_stamps) = proc2.read(2085 * MS).unwrap();
+            let (_, pre_stamps) = proc2.read(2085 * MS, Some(0)).unwrap();
             assert!(
                 !crate::transport::live_epoch(
                     pre_stamps.captured_ns,
@@ -2826,7 +2821,7 @@ mod tests {
                     ts,
                 );
                 let now_ns = ts + 10 * MS;
-                let (frame, _) = proc2.read(now_ns).unwrap();
+                let (frame, _) = proc2.read(now_ns, Some(0)).unwrap();
                 let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
                 assert!(
                     peak < 1e-6,
@@ -2850,7 +2845,7 @@ mod tests {
                     ts,
                 );
                 let now_ns = ts + 10 * MS;
-                let (frame, stamps) = proc2.read(now_ns).unwrap();
+                let (frame, stamps) = proc2.read(now_ns, Some(0)).unwrap();
                 if crate::transport::live_epoch(
                     stamps.captured_ns,
                     stamps.state_epoch_ns,
@@ -2868,6 +2863,299 @@ mod tests {
             assert!(
                 post_accepted >= 8 && post_peak > 0.05,
                 "{kind:?}: post-reconnect audio must pass cleanly (accepted={post_accepted}, peak={post_peak})"
+            );
+        }
+    }
+
+    #[test]
+    fn dfn3_realtime_reconnect_with_multiple_pre_ready_frames_has_zero_missed_deadlines() {
+        let (mut io, reader, shared) = capture_channel();
+        let reconnect = Arc::new(ReconnectSignal::default());
+        let mut processed = Processed::with_reconnect(
+            reader,
+            Settings::default(),
+            DenoiserConfig {
+                kind: crate::denoise::DenoiserKind::Dfn3,
+                mix: 1.0,
+                ..Default::default()
+            },
+            Arc::clone(&reconnect),
+        )
+        .unwrap();
+        shared.set_route_gen(1, 500 * MS);
+
+        let mut pre_tone = [0.0_f32; BLOCK];
+        let mut post_tone = [0.0_f32; BLOCK];
+        for i in 0..BLOCK {
+            pre_tone[i] =
+                0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / RATE as f32).sin();
+            post_tone[i] =
+                0.4 * (2.0 * std::f32::consts::PI * 250.0 * i as f32 / RATE as f32).sin();
+        }
+        let silence = [0.0_f32; BLOCK];
+
+        // Stream 6 pre-ready frames at real-time 10 ms pacing.
+        for step in 0..6_u64 {
+            let ts = (1000 + step * 10) * MS;
+            io.capture(
+                &[BufferRef {
+                    data: &pre_tone,
+                    channels: 1,
+                }],
+                ts,
+            );
+            let _ = processed.read(ts + 10 * MS, Some(0)).unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Slot 0 reconnects at ready_ns = 1120 ms while 6 more pre-ready frames (1060..1110 ms)
+        // still drain from capture. Standing readiness floor must NOT trigger a reset storm.
+        let ready_ns = 1120 * MS;
+        reconnect.notify(0, ready_ns);
+        for step in 6..12_u64 {
+            let ts = (1000 + step * 10) * MS;
+            io.capture(
+                &[BufferRef {
+                    data: &pre_tone,
+                    channels: 1,
+                }],
+                ts,
+            );
+            let now_ns = ts + 10 * MS;
+            let (_, stamps) = processed.read(now_ns, Some(0)).unwrap();
+            assert!(
+                !crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    ready_ns,
+                    now_ns
+                ),
+                "pre-ready frame at {ts} must be rejected"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // First 6 post-ready frames are silence (zero leakage), then 10 frames of post_tone.
+        let mut accepted = 0_usize;
+        let mut post_peak = 0.0_f32;
+        for step in 0..16_u64 {
+            let ts = (1120 + step * 10) * MS;
+            let data = if step < 6 { &silence } else { &post_tone };
+            io.capture(&[BufferRef { data, channels: 1 }], ts);
+            let now_ns = ts + 10 * MS;
+            let (frame, stamps) = processed.read(now_ns, Some(0)).unwrap();
+            let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            if step < 6 {
+                assert!(peak < 1e-6, "pre-ready tone leaked at step {step}: {peak}");
+            }
+            if crate::transport::live_epoch(
+                stamps.captured_ns,
+                stamps.state_epoch_ns,
+                ready_ns,
+                now_ns,
+            ) {
+                accepted += 1;
+                post_peak = post_peak.max(peak);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let health = processed.pipeline.processor().health();
+        assert_eq!(
+            health.missed_deadlines, 0,
+            "standing readiness floor must avoid reset storm and keep missed_deadlines == 0"
+        );
+        assert!(!health.faulted);
+        assert!(
+            accepted >= 8 && post_peak > 0.05,
+            "post-ready audio must be delivered cleanly (accepted={accepted}, peak={post_peak})"
+        );
+    }
+
+    #[test]
+    fn standing_readiness_floor_recovers_after_sub_ready_backward_jump_without_second_notify() {
+        for kind in [
+            crate::denoise::DenoiserKind::Rnnoise,
+            crate::denoise::DenoiserKind::Dfn3,
+        ] {
+            let (mut io, reader, shared) = capture_channel();
+            let reconnect = Arc::new(ReconnectSignal::default());
+            let mut processed = Processed::with_reconnect(
+                reader,
+                Settings::default(),
+                DenoiserConfig {
+                    kind,
+                    mix: 1.0,
+                    ..Default::default()
+                },
+                Arc::clone(&reconnect),
+            )
+            .unwrap();
+            shared.set_route_gen(1, 500 * MS);
+
+            let mut tone = [0.0_f32; BLOCK];
+            for (i, sample) in tone.iter_mut().enumerate() {
+                *sample = 0.4 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / RATE as f32).sin();
+            }
+            let ready_ns = 1050 * MS;
+            reconnect.notify(0, ready_ns);
+
+            // Cross ready_ns once and confirm live delivery.
+            let mut initial_live = 0_usize;
+            for step in 0..8_u64 {
+                let ts = (1050 + step * 10) * MS;
+                io.capture(
+                    &[BufferRef {
+                        data: &tone,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let now_ns = ts + 10 * MS;
+                let (_, stamps) = processed.read(now_ns, Some(0)).unwrap();
+                if crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    ready_ns,
+                    now_ns,
+                ) {
+                    initial_live += 1;
+                }
+                if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+            assert!(
+                initial_live >= 2,
+                "{kind:?}: initial post-ready stream must deliver"
+            );
+
+            // Inject a backward jump below ready_ns (950 ms), seeding epoch_oldest_ns = 950 ms < ready_ns.
+            io.capture(
+                &[BufferRef {
+                    data: &tone,
+                    channels: 1,
+                }],
+                950 * MS,
+            );
+            let (_, sub_stamps) = processed.read(960 * MS, Some(0)).unwrap();
+            assert!(
+                sub_stamps.state_epoch_ns <= 950 * MS,
+                "{kind:?}: backward jump must seed state_epoch_ns <= 950 ms (got {})",
+                sub_stamps.state_epoch_ns
+            );
+            assert!(
+                !crate::transport::live_epoch(
+                    sub_stamps.captured_ns,
+                    sub_stamps.state_epoch_ns,
+                    ready_ns,
+                    960 * MS
+                ),
+                "{kind:?}: sub-ready backward jump frame must be rejected"
+            );
+            if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                worker.wait_offline().unwrap();
+            }
+
+            // Resume frames >= ready_ns WITHOUT a second reconnect notification.
+            // The standing readiness floor must reset once on crossing ready_ns and resume delivery.
+            let mut recovered_live = 0_usize;
+            let mut recovered_peak = 0.0_f32;
+            for step in 0..10_u64 {
+                let ts = (1130 + step * 10) * MS;
+                io.capture(
+                    &[BufferRef {
+                        data: &tone,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let now_ns = ts + 10 * MS;
+                let (frame, stamps) = processed.read(now_ns, Some(0)).unwrap();
+                if crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    ready_ns,
+                    now_ns,
+                ) {
+                    recovered_live += 1;
+                    recovered_peak = recovered_peak
+                        .max(frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max));
+                }
+                if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+            assert!(
+                recovered_live >= 4 && recovered_peak > 0.05,
+                "{kind:?}: must recover automatically without a second notify (live={recovered_live}, peak={recovered_peak})"
+            );
+        }
+    }
+
+    #[test]
+    fn standby_remote_becoming_ready_does_not_reset_active_target() {
+        for kind in [
+            crate::denoise::DenoiserKind::Rnnoise,
+            crate::denoise::DenoiserKind::Dfn3,
+        ] {
+            let (mut io, reader, shared) = capture_channel();
+            let reconnect = Arc::new(ReconnectSignal::default());
+            let mut processed = Processed::with_reconnect(
+                reader,
+                Settings::default(),
+                DenoiserConfig {
+                    kind,
+                    mix: 1.0,
+                    ..Default::default()
+                },
+                Arc::clone(&reconnect),
+            )
+            .unwrap();
+            shared.set_route_gen(1, 500 * MS);
+
+            let mut tone = [0.0_f32; BLOCK];
+            for (i, sample) in tone.iter_mut().enumerate() {
+                *sample = 0.4 * (2.0 * std::f32::consts::PI * 350.0 * i as f32 / RATE as f32).sin();
+            }
+
+            let mut prev_fifo_len = 0_usize;
+            let mut peaks_after_standby = Vec::new();
+            for step in 0..14_u64 {
+                let ts = (1000 + step * 10) * MS;
+                // Midway through streaming to active target slot 0, standby slot 1 becomes Ready.
+                if step == 7 {
+                    reconnect.notify(1, ts);
+                }
+                io.capture(
+                    &[BufferRef {
+                        data: &tone,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let (frame, _) = processed.read(ts + 10 * MS, Some(0)).unwrap();
+                assert!(
+                    processed.ts_fifo.len >= prev_fifo_len,
+                    "{kind:?} step {step}: standby slot 1 ready spuriously reset active slot 0 fifo"
+                );
+                prev_fifo_len = processed.ts_fifo.len;
+                assert_eq!(
+                    processed.ts_fifo.epoch_oldest_ns(),
+                    Some(1000 * MS),
+                    "{kind:?} step {step}: standby slot 1 ready spuriously cleared active epoch"
+                );
+                if step >= 7 {
+                    peaks_after_standby
+                        .push(frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max));
+                }
+                if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+            assert!(
+                peaks_after_standby.iter().all(|&p| p > 0.05),
+                "{kind:?}: active target audio must remain uninterrupted when standby slot becomes ready: {peaks_after_standby:?}"
             );
         }
     }

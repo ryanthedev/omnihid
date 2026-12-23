@@ -49,23 +49,23 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Monotonic reconnect notification shared between remote transports and the RT DSP thread.
-/// Bumped whenever a remote connection transitions to `Ready` so the DSP thread resets
-/// wet denoiser state cleanly at or after `ready_ns`.
+/// Per-slot standing readiness floor shared between remote transports and the RT DSP thread.
+/// Updated for slot `s` whenever remote `s` transitions to `Ready` at `ready_ns` (`0` = none).
+/// Because each slot has its own floor, a standby remote becoming ready never disturbs an
+/// unrelated active target or local mic.
 #[derive(Default)]
 pub struct ReconnectSignal {
-    generation: AtomicU64,
-    ready_ns: AtomicU64,
+    ready_floor_ns: [AtomicU64; 4],
 }
 impl ReconnectSignal {
-    pub fn notify(&self, ready_ns: u64) {
-        self.ready_ns.fetch_max(ready_ns, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::Release);
+    pub fn notify(&self, slot: u8, ready_ns: u64) {
+        if let Some(floor) = self.ready_floor_ns.get(slot as usize) {
+            floor.store(ready_ns, Ordering::Release);
+        }
     }
-    pub fn snapshot(&self) -> (u64, u64) {
-        let generation = self.generation.load(Ordering::Acquire);
-        let ready_ns = self.ready_ns.load(Ordering::Acquire);
-        (generation, ready_ns)
+    pub fn ready_floor(&self, slot: Option<u8>) -> u64 {
+        slot.and_then(|s| self.ready_floor_ns.get(s as usize))
+            .map_or(0, |a| a.load(Ordering::Acquire))
     }
 }
 
@@ -457,7 +457,7 @@ impl Transport {
         };
         // Whatever the ring still holds was captured for a connection that is gone.
         let ready_ns = now_ns();
-        self.reconnect.notify(ready_ns);
+        self.reconnect.notify(self.remote.slot, ready_ns);
         let sink_backend = if device == omnimic_ring::OMNIMIC_UID {
             "shm_driver"
         } else {

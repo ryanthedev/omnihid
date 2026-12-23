@@ -169,6 +169,43 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// Reject paths that do not name a file (e.g. ending in `/`, `.`, or `..`) BEFORE calling
+/// `Path::file_name()` or `Path::parent()`, because Rust's `Path` strips trailing `/` and `/.`
+/// and would otherwise resolve `existing.wav/` or `existing.wav/.` to `existing.wav`.
+fn validate_output_file_path(path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output destination path is empty",
+        ));
+    }
+    if bytes.ends_with(b"/")
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"/..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "output destination {} must name a file, not a directory path",
+                path.display()
+            ),
+        ));
+    }
+    match path.components().next_back() {
+        Some(Component::Normal(_)) => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "output destination {} must end with a file name",
+                path.display()
+            ),
+        )),
+    }
+}
+
 /// Reject any output path that collides with `input` or with another planned destination,
 /// checking `(dev, ino)` for existing paths (catching hard links and symlinks), normalized
 /// paths, and case-folded `(parent, filename)` pairs (catching case-variant aliases on APFS).
@@ -180,6 +217,7 @@ fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
     let mut seen_keys = HashSet::with_capacity(outputs.len());
     let mut seen_ids = HashSet::with_capacity(outputs.len());
     for out in outputs {
+        validate_output_file_path(out)?;
         let out_norm = normalize_path(out)?;
         let out_key = case_folded_key(&out_norm);
         let out_id = file_id(out);
@@ -226,6 +264,7 @@ fn path_to_cstring(path: &Path) -> io::Result<CString> {
 }
 
 fn file_name_cstring(path: &Path) -> io::Result<CString> {
+    validate_output_file_path(path)?;
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -233,6 +272,14 @@ fn file_name_cstring(path: &Path) -> io::Result<CString> {
         )
     })?;
     os_str_to_cstring(name)
+}
+
+fn fstat_id(fd: RawFd) -> io::Result<(u64, u64)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((st.st_dev as u64, st.st_ino))
 }
 
 fn fstatat_id(dir_fd: RawFd, name: &CStr) -> io::Result<Option<(u64, u64)>> {
@@ -255,6 +302,7 @@ fn fstatat_id(dir_fd: RawFd, name: &CStr) -> io::Result<Option<(u64, u64)>> {
 /// cannot redirect writes or clobber targets.
 struct PinnedStage {
     parent_fd: OwnedFd,
+    parent_path: PathBuf,
     stage_fd: OwnedFd,
     stage_name: CString,
     stage_path: PathBuf,
@@ -264,6 +312,11 @@ struct PinnedStage {
 impl PinnedStage {
     fn new(parent: &Path) -> io::Result<Self> {
         fs::create_dir_all(parent)?;
+        let parent_abs = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(parent)
+        };
         let parent_c = path_to_cstring(parent)?;
         let raw_parent = unsafe {
             libc::open(
@@ -323,6 +376,7 @@ impl PinnedStage {
             }
             return Ok(Self {
                 parent_fd,
+                parent_path: parent_abs,
                 stage_fd,
                 stage_name,
                 stage_path: parent.join(stage_str),
@@ -402,7 +456,36 @@ impl PinnedStage {
         Ok(())
     }
 
+    /// Verify that the destination parent directory pathname still resolves to the same
+    /// `(dev, ino)` as the pinned `parent_fd`, rejecting publication if the parent directory
+    /// was renamed or replaced during rendering.
+    fn verify_parent_unchanged(&self) -> io::Result<()> {
+        let pinned_id = fstat_id(self.parent_fd.as_raw_fd())?;
+        let current_id = fs::metadata(&self.parent_path)
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "destination parent directory {} disappeared or was moved during rendering: {e}",
+                        self.parent_path.display()
+                    ),
+                )
+            })?;
+        if current_id != pinned_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "destination parent directory {} was replaced during rendering; refusing to publish",
+                    self.parent_path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn unlink_dest(&self, final_name: &CStr) -> io::Result<()> {
+        self.verify_parent_unchanged()?;
         let rc = unsafe { libc::unlinkat(self.parent_fd.as_raw_fd(), final_name.as_ptr(), 0) };
         if rc != 0 {
             let err = io::Error::last_os_error();
@@ -421,6 +504,7 @@ impl PinnedStage {
         input_id: Option<(u64, u64)>,
         other_destinations: &[&Path],
     ) -> io::Result<()> {
+        self.verify_parent_unchanged()?;
         let staged_c = CString::new(staged_name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.check_dest_safe(final_name, dest_display, input_id, other_destinations)?;
@@ -624,15 +708,25 @@ fn render_mode(
 
 /// Process a single WAV file with the resolved DSP settings.
 pub fn process_single(input: &Path, output: &Path, dsp: &Dsp) -> io::Result<ModeReport> {
+    process_single_with_hook(input, output, dsp, |_| {})
+}
+
+fn process_single_with_hook(
+    input: &Path,
+    output: &Path,
+    dsp: &Dsp,
+    mut before_publish: impl FnMut(&Path),
+) -> io::Result<ModeReport> {
     validate_destinations(input, &[output])?;
     let final_name = file_name_cstring(output)?;
     let input_id = file_id(input);
     let source = read_wav(input)?;
     validate_wav_frame_count(source.len())?;
-    let (rendered, report) = render_mode(&source, output, dsp)?;
     let mut stage = PinnedStage::new(parent_dir(output))?;
+    let (rendered, report) = render_mode(&source, output, dsp)?;
     let file = stage.create_file("output.wav")?;
     write_wav_to_file(file, rendered.samples())?;
+    before_publish(stage.path());
     stage.publish("output.wav", &final_name, output, input_id, &[])?;
     Ok(report)
 }
@@ -1245,6 +1339,107 @@ mod tests {
         ] {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{} must have 0600 permissions", path.display());
+        }
+    }
+
+    #[test]
+    fn trailing_slash_and_dot_output_paths_are_rejected_preserving_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.wav");
+        write_impulse_wav(&input, 480, 100);
+        let existing = dir.path().join("existing.wav");
+        let sentinel = b"precious existing wav bytes";
+        fs::write(&existing, sentinel).unwrap();
+
+        let slash_path = PathBuf::from(format!("{}/", existing.display()));
+        let dot_path = PathBuf::from(format!("{}/.", existing.display()));
+        let dotdot_path = PathBuf::from(format!("{}/..", existing.display()));
+
+        for bad in [&slash_path, &dot_path, &dotdot_path] {
+            let err = process_single(&input, bad, &Dsp::default()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "single mode must reject {}",
+                bad.display()
+            );
+            assert_eq!(
+                fs::read(&existing).unwrap(),
+                sentinel,
+                "single mode must preserve existing.wav for {}",
+                bad.display()
+            );
+
+            let ab_dir = dir.path().join("ab_bad_extra");
+            let err = process_ab(&input, &ab_dir, Some(bad), &Dsp::default()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "A/B mode must reject extra output {}",
+                bad.display()
+            );
+            assert_eq!(
+                fs::read(&existing).unwrap(),
+                sentinel,
+                "A/B mode must preserve existing.wav for {}",
+                bad.display()
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_destination_parent_dir_during_render_fails_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.wav");
+        write_impulse_wav(&input, 480, 100);
+
+        // Single mode: rename/replace parent directory before publish.
+        let single_parent = dir.path().join("single_dir");
+        fs::create_dir(&single_parent).unwrap();
+        let single_moved = dir.path().join("single_dir_moved");
+        let single_out = single_parent.join("out.wav");
+        let err = process_single_with_hook(&input, &single_out, &Dsp::default(), |_| {
+            fs::rename(&single_parent, &single_moved).unwrap();
+            fs::create_dir(&single_parent).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            !single_moved.join("out.wav").exists(),
+            "must not publish into the moved directory"
+        );
+        assert!(
+            !single_parent.join("out.wav").exists(),
+            "must not publish into the replacement directory"
+        );
+
+        // A/B mode: rename/replace ab_dir before publish.
+        let ab_dir = dir.path().join("ab_dir_swap");
+        fs::create_dir(&ab_dir).unwrap();
+        let ab_moved = dir.path().join("ab_dir_moved");
+        let err = process_ab_with_hooks(
+            &input,
+            &ab_dir,
+            None,
+            &Dsp::default(),
+            |_| {},
+            |_| {
+                fs::rename(&ab_dir, &ab_moved).unwrap();
+                fs::create_dir(&ab_dir).unwrap();
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for name in ["off.wav", "rnnoise.wav", "dfn3.wav", "report.json"] {
+            assert!(
+                !ab_moved.join(name).exists(),
+                "must not publish {name} into moved ab_dir"
+            );
+            assert!(
+                !ab_dir.join(name).exists(),
+                "must not publish {name} into replacement ab_dir"
+            );
         }
     }
 }
