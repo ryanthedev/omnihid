@@ -906,7 +906,7 @@ fn rollback_refuses_a_backup_that_cannot_run() {
         let with = format!("<key>Program</key>{program}{end}");
         fs::write(saved, plist.replace(end, &with)).unwrap();
     }
-    let cases: [(&str, Break); 18] = [
+    let cases: [(&str, Break); 19] = [
         ("no audio library", |w, _| {
             write_executable(
                 &w.capture(),
@@ -922,6 +922,10 @@ fn rollback_refuses_a_backup_that_cannot_run() {
         ("has the Program", |w, _| program(w, "<string></string>")),
         ("has the Program", |w, _| program(w, "<integer>1</integer>")),
         ("has the Program", |w, _| program(w, "<array/>")),
+        // Equal as a `Path`, but not to launchd, which fails with ENOTDIR.
+        ("has the Program", |w, _| {
+            program(w, &format!("<string>{}/.</string>", w.python().display()));
+        }),
         // The key without any value.
         ("is unreadable", |w, _| program(w, "")),
         ("omnimic-capture", |w, _| {

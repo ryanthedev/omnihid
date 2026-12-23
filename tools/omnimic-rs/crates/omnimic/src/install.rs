@@ -247,9 +247,10 @@ impl Ops<'_> {
             }
             _ => return Err(foreign(&format!("does not start v1, but {args}"))),
         };
-        // launchd runs `Program`, if there is one, instead of the first argument.
+        // launchd runs `Program`, if there is one, instead of the first argument. Compare the raw
+        // strings: as a `Path`, `python3/.` equals `python3`, but launchd cannot run it.
         if let Some(program) = agent.get("Program")
-            && program.as_str().map(Path::new) != Some(interpreter.as_path())
+            && program != &args[0]
         {
             return Err(foreign(&format!(
                 "has the Program {program} instead of {}",
