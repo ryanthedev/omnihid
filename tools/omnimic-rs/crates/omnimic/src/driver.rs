@@ -323,91 +323,48 @@ pub struct BundleSnapshot {
     pub producer_uid: Option<u64>,
 }
 
-fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-}
-
-/// Parse top-level `CFBundleShortVersionString` and `OmniMicProducerUID` directly from
-/// bounded XML `Info.plist` bytes without invoking `plutil` on untrusted pathnames.
+/// Parse top-level `CFBundleShortVersionString` and `OmniMicProducerUID` from already-read
+/// bounded `Info.plist` bytes via `plutil -convert json -o - -- -` over stdin.
+/// Supports both XML and binary plists and enforces exact `CFBundle` key semantics without
+/// touching any untrusted pathname on disk.
 fn parse_info_plist_fields(plist_bytes: &[u8]) -> (Option<String>, Option<u64>) {
-    let Ok(xml) = std::str::from_utf8(plist_bytes) else {
+    let mut child = match Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-", "--", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return (None, None),
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return (None, None);
     };
-    let mut version = None;
-    let mut producer_uid = None;
-    let mut dict_depth = 0usize;
-    let mut pending_key: Option<&str> = None;
-    let mut rest = xml;
-
-    while let Some(open) = rest.find('<') {
-        rest = &rest[open..];
-        if let Some(after_comment) = rest.strip_prefix("<!--") {
-            let Some(end) = after_comment.find("-->") else {
-                break;
-            };
-            rest = &after_comment[end + 3..];
-            continue;
-        }
-        let Some(close) = rest.find('>') else {
-            break;
-        };
-        let tag = rest[1..close].trim();
-        rest = &rest[close + 1..];
-
-        if tag.starts_with('?') || tag.starts_with('!') {
-            continue;
-        }
-        if tag == "dict" || tag.starts_with("dict ") {
-            if dict_depth == 1 {
-                pending_key = None;
-            }
-            dict_depth += 1;
-            continue;
-        }
-        if tag == "/dict" {
-            dict_depth = dict_depth.saturating_sub(1);
-            if dict_depth == 1 {
-                pending_key = None;
-            }
-            continue;
-        }
-        if dict_depth != 1 {
-            continue;
-        }
-        if tag == "key" {
-            let Some(end) = rest.find("</key>") else {
-                break;
-            };
-            pending_key = Some(rest[..end].trim());
-            rest = &rest[end + "</key>".len()..];
-            continue;
-        }
-        let Some(key) = pending_key.take() else {
-            continue;
-        };
-        if tag == "string" {
-            let Some(end) = rest.find("</string>") else {
-                break;
-            };
-            if key == "CFBundleShortVersionString" {
-                version = Some(unescape_xml(rest[..end].trim()));
-            }
-            rest = &rest[end + "</string>".len()..];
-        } else if tag == "integer" {
-            let Some(end) = rest.find("</integer>") else {
-                break;
-            };
-            if key == "OmniMicProducerUID" {
-                producer_uid = rest[..end].trim().parse::<u64>().ok();
-            }
-            rest = &rest[end + "</integer>".len()..];
-        }
+    let input = plist_bytes.to_vec();
+    let writer = thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let output = child.wait_with_output();
+    let _ = writer.join();
+    let Ok(output) = output else {
+        return (None, None);
+    };
+    if !output.status.success() {
+        return (None, None);
     }
-
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return (None, None);
+    };
+    let version = map
+        .get("CFBundleShortVersionString")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let producer_uid = map
+        .get("OmniMicProducerUID")
+        .and_then(|v| v.as_u64().filter(|&u| u <= u64::from(u32::MAX)));
     (version, producer_uid)
 }
 
@@ -663,36 +620,79 @@ fn probe_hal_with<B: AudioBackend + RingDriverBridge>(
     })
 }
 
-/// Inspect the installed bundle's signing policy (`developer_id`, `adhoc`, or `invalid`).
+/// Serializable status of an `OmniMic.driver` installation and live HAL state.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct DriverStatus {
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub bundle_path: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub signing: Option<String>,
+    /// True ONLY when `codesign --verify --deep --strict` succeeded on the installed bundle.
+    #[serde(default)]
+    pub signing_verified: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub producer_uid: Option<u64>,
+    #[serde(default)]
+    pub hal_live: bool,
+    #[serde(default)]
+    pub hal_healthy: bool,
+    #[serde(default)]
+    pub input_channels: u32,
+    #[serde(default)]
+    pub output_channels: u32,
+    #[serde(default)]
+    pub sample_rate: f64,
+    #[serde(default)]
+    pub driver_clients: u32,
+    #[serde(default)]
+    pub attached: bool,
+    #[serde(default)]
+    pub session_id: u64,
+    #[serde(default)]
+    pub poisoned: bool,
+    #[serde(default)]
+    pub hal_error: Option<String>,
+}
+
+/// Inspect the installed bundle's signing policy (`developer_id`, `adhoc`, or `invalid`) and
+/// whether `codesign --verify --deep --strict` succeeded.
 /// Runs `codesign --verify --deep --strict` before inspecting identity metadata (`codesign -dvv`)
 /// so a tampered or invalidly signed bundle never qualifies for idempotent skip.
-fn inspect_bundle_signing(ops: &Ops<'_>, bundle_path: &Path) -> Option<&'static str> {
-    let path_str = utf8(bundle_path).ok()?;
+fn inspect_bundle_signing(ops: &Ops<'_>, bundle_path: &Path) -> (Option<&'static str>, bool) {
+    let Ok(path_str) = utf8(bundle_path) else {
+        return (None, false);
+    };
     let Ok(verify) = ops.runner.run(&Call::new(
         "/usr/bin/codesign",
         ["--verify", "--deep", "--strict", path_str],
     )) else {
-        return Some("invalid");
+        return (Some("invalid"), false);
     };
     if !verify.ok() {
-        return Some("invalid");
+        return (Some("invalid"), false);
     }
     let Ok(reply) = ops
         .runner
         .run(&Call::new("/usr/bin/codesign", ["-dvv", path_str]))
     else {
-        return Some("invalid");
+        return (Some("invalid"), true);
     };
     if !reply.ok() {
-        return Some("invalid");
+        return (Some("invalid"), true);
     }
     let combined = format!("{}\n{}", reply.stdout, reply.stderr);
     if verify_signing_policy(&combined, false).is_ok() {
-        Some("developer_id")
+        (Some("developer_id"), true)
     } else if verify_signing_policy(&combined, true).is_ok() {
-        Some("adhoc")
+        (Some("adhoc"), true)
     } else {
-        Some("invalid")
+        (Some("invalid"), true)
     }
 }
 
@@ -709,10 +709,10 @@ pub fn local_status(
         None
     };
     let sha256 = snapshot.as_ref().map(|s| s.sha256.clone());
-    let signing = if installed {
+    let (signing, signing_verified) = if installed {
         inspect_bundle_signing(ops, bundle_path)
     } else {
-        None
+        (None, false)
     };
     let (version, producer_uid) = snapshot
         .map(|s| (s.version, s.producer_uid))
@@ -720,14 +720,14 @@ pub fn local_status(
     let (
         hal_live,
         hal_healthy,
-        in_ch,
-        out_ch,
-        rate,
-        clients,
+        input_channels,
+        output_channels,
+        sample_rate,
+        driver_clients,
         attached,
         session_id,
         poisoned,
-        hal_err,
+        hal_error,
     ) = match hal {
         Ok(h) => (
             h.live,
@@ -743,24 +743,26 @@ pub fn local_status(
         ),
         Err(e) => (false, false, 0, 0, 0.0, 0, false, 0, false, Some(e)),
     };
-    json!({
-        "installed": installed,
-        "bundle_path": bundle_path.display().to_string(),
-        "sha256": sha256,
-        "signing": signing,
-        "version": version,
-        "producer_uid": producer_uid,
-        "hal_live": hal_live,
-        "hal_healthy": hal_healthy,
-        "input_channels": in_ch,
-        "output_channels": out_ch,
-        "sample_rate": rate,
-        "driver_clients": clients,
-        "attached": attached,
-        "session_id": session_id,
-        "poisoned": poisoned,
-        "hal_error": hal_err,
-    })
+    let status = DriverStatus {
+        installed,
+        bundle_path: bundle_path.display().to_string(),
+        sha256,
+        signing: signing.map(str::to_owned),
+        signing_verified,
+        version,
+        producer_uid,
+        hal_live,
+        hal_healthy,
+        input_channels,
+        output_channels,
+        sample_rate,
+        driver_clients,
+        attached,
+        session_id,
+        poisoned,
+        hal_error,
+    };
+    serde_json::to_value(status).unwrap_or_else(|_| json!({}))
 }
 
 fn resolve_remote_aliases(config: &Config, target: &str) -> io::Result<Vec<String>> {
@@ -865,24 +867,28 @@ fn format_one_status(v: &Value) -> String {
 }
 
 /// Whether `installed_status` already matches `candidate_sha256` and `expected_uid` with a
-/// healthy live HAL device AND satisfies the requested signing policy (`allow_adhoc == false`
-/// requires Developer ID).
+/// healthy live HAL device, verified strict code signature (`signing_verified == true`), AND
+/// satisfies the requested signing policy (`allow_adhoc == false` requires Developer ID).
 pub fn is_idempotent_match(
     installed_status: &Value,
     candidate_sha256: &str,
     expected_uid: u32,
     allow_adhoc: bool,
 ) -> bool {
-    let signing_ok = match installed_status["signing"].as_str() {
+    let Ok(installed) = serde_json::from_value::<DriverStatus>(installed_status.clone()) else {
+        return false;
+    };
+    let signing_ok = match installed.signing.as_deref() {
         Some("developer_id") => true,
         Some("adhoc") => allow_adhoc,
         _ => false,
     };
-    installed_status["installed"] == true
-        && installed_status["hal_healthy"] == true
-        && installed_status["poisoned"] != true
-        && installed_status["sha256"].as_str() == Some(candidate_sha256)
-        && installed_status["producer_uid"].as_u64() == Some(u64::from(expected_uid))
+    installed.installed
+        && installed.hal_healthy
+        && !installed.poisoned
+        && installed.signing_verified
+        && installed.sha256.as_deref() == Some(candidate_sha256)
+        && installed.producer_uid == Some(u64::from(expected_uid))
         && signing_ok
 }
 
@@ -1077,23 +1083,54 @@ fn format_uninstall_retry_cmd(running: &Path, remote: Option<&str>) -> String {
 }
 
 /// Build the privileged `sh -c` command passed to `sudo` on a remote host: creates a root-owned
-/// `0700` temp dir (`mktemp -d /tmp/omnimic-root.XXXXXX`, cleaned via `trap ... EXIT`), copies
-/// the staged binary into it, verifies `shasum -a 256 -c` against `expected_sha256` on that
-/// root-owned copy, and runs it with `subcommand_args`.
+/// `0700` temp dir (`/usr/bin/mktemp -d /tmp/omnimic-root.XXXXXX`, cleaned via `trap ... EXIT`),
+/// copies the staged binary into it via `/usr/bin/perl` using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
+/// `stat($fh)` asserting regular file and exact `expected_size`, reading at most `expected_size + 1`
+/// bytes, verifies `/usr/bin/shasum -a 256 -c` against `expected_sha256` on that root-owned copy,
+/// restores `umask 022`, and runs the verified binary with `subcommand_args`.
 fn build_verified_root_exec_cmd(
     staged_bin: &str,
     expected_sha256: &str,
+    expected_size: u64,
     subcommand_args: &[&str],
 ) -> String {
     const SCRIPT: &str = "set -eu; umask 077; \
         r=$(/usr/bin/mktemp -d /tmp/omnimic-root.XXXXXX); \
-        trap 'rm -rf \"$r\"' EXIT; \
-        chmod 0700 \"$r\"; \
-        /bin/cp \"$1\" \"$r/omnimic\"; \
-        chmod 0700 \"$r/omnimic\"; \
+        trap '/bin/rm -rf \"$r\"' EXIT; \
+        /bin/chmod 0700 \"$r\"; \
+        /usr/bin/perl -e 'use strict; use warnings; use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK O_WRONLY O_CREAT O_EXCL); \
+            my ($src, $dst, $want) = @ARGV; \
+            die \"invalid size\\n\" unless defined $want && $want =~ /\\A[0-9]+\\z/; \
+            sysopen(my $in, $src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die \"open src: $!\\n\"; \
+            my @st = stat($in) or die \"stat src: $!\\n\"; \
+            die \"not a regular file\\n\" unless -f $in; \
+            die \"size mismatch: got $st[7], want $want\\n\" unless $st[7] == $want; \
+            sysopen(my $out, $dst, O_WRONLY | O_CREAT | O_EXCL, 0700) or die \"open dst: $!\\n\"; \
+            binmode($in); binmode($out); \
+            my ($total, $buf) = (0, \"\"); \
+            while ($total <= $want) { \
+                my $rem = ($want + 1) - $total; \
+                my $chunk = $rem > 65536 ? 65536 : $rem; \
+                my $n = sysread($in, $buf, $chunk); \
+                die \"read src: $!\\n\" unless defined $n; \
+                last if $n == 0; \
+                $total += $n; \
+                die \"file grew past $want bytes\\n\" if $total > $want; \
+                my $off = 0; \
+                while ($off < $n) { \
+                    my $w = syswrite($out, $buf, $n - $off, $off); \
+                    die \"write dst: $!\\n\" unless defined $w; \
+                    $off += $w; \
+                } \
+            } \
+            die \"short read: got $total, want $want\\n\" unless $total == $want; \
+            close($out) or die \"close dst: $!\\n\";' -- \"$1\" \"$r/omnimic\" \"$3\"; \
+        /bin/chmod 0700 \"$r/omnimic\"; \
         printf '%s  %s\\n' \"$2\" \"$r/omnimic\" | /usr/bin/shasum -a 256 -c - >/dev/null; \
-        shift 2; \
+        shift 3; \
+        umask 022; \
         \"$r/omnimic\" \"$@\"";
+    let size_str = expected_size.to_string();
     let mut parts = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
@@ -1101,6 +1138,7 @@ fn build_verified_root_exec_cmd(
         "_".to_owned(),
         quote(staged_bin),
         quote(expected_sha256),
+        quote(&size_str),
     ];
     for arg in subcommand_args {
         parts.push(quote(arg));
@@ -1393,7 +1431,12 @@ fn install_remote(
             if opts.allow_adhoc {
                 sub_args.push("--allow-adhoc");
             }
-            let apply_cmd = build_verified_root_exec_cmd(&stage.bin, &installer_sha, &sub_args);
+            let apply_cmd = build_verified_root_exec_cmd(
+                &stage.bin,
+                &installer_sha,
+                installer_bytes.len() as u64,
+                &sub_args,
+            );
             let apply_res = run_remote_sudo_with_retry(
                 ops,
                 &alias,
@@ -1862,7 +1905,11 @@ pub fn apply_root(
     // 2. Atomically install into HAL and preserve any previous bundle in a
     //    transaction-specific backup directory OUTSIDE /Library/Audio/Plug-Ins/HAL/.
     if let Some(parent) = paths.hal_bundle.parent() {
+        let existed = parent.exists();
         fs::create_dir_all(parent)?;
+        if !existed {
+            fs::set_permissions(parent, Permissions::from_mode(0o755))?;
+        }
     }
     let tx_backup = paths.backup_dir.join(&tx_id);
     let backup_bundle = tx_backup.join("OmniMic.driver");
@@ -2084,6 +2131,7 @@ pub fn uninstall(
                 let uninstall_cmd = build_verified_root_exec_cmd(
                     &stage.bin,
                     &installer_sha,
+                    installer_bytes.len() as u64,
                     &["driver", "uninstall-root"],
                 );
                 let res = run_remote_sudo_with_retry(
@@ -3368,6 +3416,7 @@ mod tests {
             "sha256": sha,
             "producer_uid": 502,
             "signing": "developer_id",
+            "signing_verified": true,
         })
         .to_string();
         let runner_a = MockRunner::new(move |call| {
@@ -3487,25 +3536,27 @@ mod tests {
         let marker = tmp.path().join("executed.marker");
 
         let legit = format!(
-            "#!/bin/sh\nprintf 'LEGIT %s' \"$*\" > {}\n",
+            "#!/bin/sh\nprintf 'LEGIT %s umask=%s' \"$*\" \"$(umask)\" > {}\n",
             quote(utf8(&marker).unwrap())
         );
         fs::write(&staged_bin, legit.as_bytes()).unwrap();
         fs::set_permissions(&staged_bin, Permissions::from_mode(0o755)).unwrap();
         let expected_sha = sha256_hex(legit.as_bytes());
+        let expected_size = legit.len() as u64;
 
         let cmd = build_verified_root_exec_cmd(
             utf8(&staged_bin).unwrap(),
             &expected_sha,
+            expected_size,
             &["driver", "apply-root"],
         );
 
-        // Simulate unprivileged replacement of the staged binary AFTER upload, BEFORE sudo runs.
-        let tampered = format!(
-            "#!/bin/sh\nprintf 'TAMPERED' > {}\n",
-            quote(utf8(&marker).unwrap())
-        );
-        fs::write(&staged_bin, tampered.as_bytes()).unwrap();
+        // 1. Simulate unprivileged replacement with same-length tampered bytes AFTER upload.
+        let mut tampered = legit.clone().into_bytes();
+        let idx = legit.find("LEGIT").unwrap();
+        tampered[idx..idx + 5].copy_from_slice(b"EVIL!");
+        assert_eq!(tampered.len() as u64, expected_size);
+        fs::write(&staged_bin, &tampered).unwrap();
         fs::set_permissions(&staged_bin, Permissions::from_mode(0o755)).unwrap();
 
         let status = Command::new("/bin/sh").args(["-c", &cmd]).status().unwrap();
@@ -3518,14 +3569,57 @@ mod tests {
             "tampered binary must NEVER execute when root-side digest check fails"
         );
 
-        // Restoring the original verified bytes allows execution to succeed.
+        // 2. Oversized / wrong-size replacement must fail the bounded Perl size check.
+        let mut oversized = legit.clone().into_bytes();
+        oversized.extend_from_slice(b"#extra-bytes-exceeding-expected-size\n");
+        fs::write(&staged_bin, &oversized).unwrap();
+        fs::set_permissions(&staged_bin, Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new("/bin/sh").args(["-c", &cmd]).status().unwrap();
+        assert!(
+            !status.success(),
+            "root wrapper must reject oversized/wrong-size replacement"
+        );
+        assert!(!marker.exists());
+
+        // 3. Symlink replacement pointing to an identical legit copy must be rejected by O_NOFOLLOW.
+        let target_copy = tmp.path().join("real-omnimic");
+        fs::write(&target_copy, legit.as_bytes()).unwrap();
+        fs::set_permissions(&target_copy, Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(&staged_bin).unwrap();
+        std::os::unix::fs::symlink(&target_copy, &staged_bin).unwrap();
+        let status = Command::new("/bin/sh").args(["-c", &cmd]).status().unwrap();
+        assert!(
+            !status.success(),
+            "root wrapper must reject symlinked staged binary via O_NOFOLLOW"
+        );
+        assert!(!marker.exists());
+
+        // 4. FIFO replacement must fail immediately without blocking (O_NONBLOCK + -f $in).
+        fs::remove_file(&staged_bin).unwrap();
+        let c_fifo = CString::new(staged_bin.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        let status = Command::new("/bin/sh").args(["-c", &cmd]).status().unwrap();
+        assert!(
+            !status.success(),
+            "root wrapper must reject FIFO staged binary"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO rejection must not block"
+        );
+        assert!(!marker.exists());
+
+        // 5. Restoring the original verified bytes allows execution with restored umask 022.
+        fs::remove_file(&staged_bin).unwrap();
         fs::write(&staged_bin, legit.as_bytes()).unwrap();
         fs::set_permissions(&staged_bin, Permissions::from_mode(0o755)).unwrap();
         let ok_status = Command::new("/bin/sh").args(["-c", &cmd]).status().unwrap();
         assert!(ok_status.success());
         assert_eq!(
             fs::read_to_string(&marker).unwrap(),
-            "LEGIT driver apply-root"
+            "LEGIT driver apply-root umask=0022"
         );
     }
 
@@ -3761,6 +3855,7 @@ mod tests {
             "sha256": "deadbeef",
             "producer_uid": 501,
             "signing": "developer_id",
+            "signing_verified": true,
         });
         assert!(is_idempotent_match(&status, "deadbeef", 501, false));
         assert!(!is_idempotent_match(&status, "deadbeef", 502, false));
@@ -3772,8 +3867,149 @@ mod tests {
             "poisoned": false,
             "sha256": "deadbeef",
             "signing": "developer_id",
+            "signing_verified": true,
         });
         assert!(!is_idempotent_match(&missing_uid, "deadbeef", 501, false));
+    }
+
+    #[test]
+    fn idempotent_match_rejects_legacy_json_missing_signing_verified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = make_bundle(&tmp.path().join("cand"), "0.1.0", 502, b"driver");
+        let sha = bundle_sha256(&bundle).unwrap();
+        let fake_bin = tmp.path().join("omnimic");
+        fs::write(&fake_bin, b"fake-omnimic-bin").unwrap();
+        let cfg: Config = serde_json::from_str(
+            r#"{"slots":{"0":{"name":"ska","ssh":"ska"},"1":{"name":"mac","ssh":null}}}"#,
+        )
+        .unwrap();
+
+        // Legacy remote CLI JSON omits `signing_verified`; `#[serde(default)]` must default
+        // it to `false` so `is_idempotent_match` never skips install.
+        let legacy_status = json!({
+            "installed": true,
+            "hal_healthy": true,
+            "poisoned": false,
+            "sha256": sha,
+            "producer_uid": 502,
+            "signing": "developer_id",
+        });
+        assert!(!is_idempotent_match(&legacy_status, &sha, 502, false));
+        assert!(!is_idempotent_match(&legacy_status, &sha, 502, true));
+
+        let legacy_json = legacy_status.to_string();
+        let applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let applied_bg = std::sync::Arc::clone(&applied);
+        let runner = MockRunner::new(move |call| {
+            if call.program == "/usr/bin/tar" {
+                return Ok(ok_reply(""));
+            }
+            if call.args == ["--version"] {
+                return Ok(ok_reply("omnimic 0.1.0+test\n"));
+            }
+            if call.program == "/usr/bin/ssh" {
+                let cmd = call.args.last().map(String::as_str).unwrap_or("");
+                if cmd == "id -u" {
+                    return Ok(ok_reply("502\n"));
+                }
+                if cmd.contains("driver status --json") {
+                    return Ok(ok_reply(&legacy_json));
+                }
+                if cmd == "sudo -n true" || cmd.starts_with("rm -rf") {
+                    return Ok(ok_reply(""));
+                }
+                if cmd.contains("mktemp -d /tmp/omnimic-driver.XXXXXXXX") {
+                    return Ok(ok_reply("/tmp/omnimic-driver.LegacY01\n"));
+                }
+                if cmd.contains("apply-root") {
+                    applied_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(ok_reply(""));
+                }
+            }
+            panic!("unexpected call in legacy-JSON idempotency test: {call:?}");
+        });
+        let layout = Layout {
+            home: tmp.path().into(),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        install(
+            &ops,
+            Some(&cfg),
+            &fake_bin,
+            InstallOpts {
+                bundle: Some(bundle),
+                remote: Some("ska".into()),
+                force: false,
+                allow_adhoc: false,
+                is_tty: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            applied.load(std::sync::atomic::Ordering::SeqCst),
+            "legacy remote status without signing_verified must NOT skip install"
+        );
+    }
+
+    #[test]
+    fn parse_info_plist_supports_binary_plist_and_rejects_whitespace_padded_key() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // (a) Binary plist converted via `plutil -convert binary1` must parse identically.
+        let bundle = make_bundle(&tmp.path().join("bin_plist"), "0.2.3", 507, b"driver");
+        let plist_path = bundle.join("Contents/Info.plist");
+        let status = Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1", utf8(&plist_path).unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let raw = fs::read(&plist_path).unwrap();
+        assert!(
+            raw.starts_with(b"bplist00"),
+            "expected binary plist header, got {:?}",
+            &raw[..raw.len().min(8)]
+        );
+        let snap = read_bounded_bundle_snapshot(&bundle).unwrap();
+        assert_eq!(snap.version.as_deref(), Some("0.2.3"));
+        assert_eq!(snap.producer_uid, Some(507));
+
+        // (b) Whitespace-padded key `" OmniMicProducerUID "` must NOT be conflated with
+        //     exact `"OmniMicProducerUID"`.
+        let padded_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleShortVersionString</key>
+    <string>0.2.3</string>
+    <key> OmniMicProducerUID </key>
+    <integer>507</integer>
+</dict>
+</plist>"#;
+        let (ver, uid) = parse_info_plist_fields(padded_xml.as_bytes());
+        assert_eq!(ver.as_deref(), Some("0.2.3"));
+        assert_eq!(
+            uid, None,
+            "whitespace-padded key must not match OmniMicProducerUID"
+        );
+
+        // (c) Integer outside 0..=u32::MAX must be rejected.
+        let overflow_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>OmniMicProducerUID</key>
+    <integer>4294967296</integer>
+</dict>
+</plist>"#;
+        let (_, uid_overflow) = parse_info_plist_fields(overflow_xml.as_bytes());
+        assert_eq!(uid_overflow, None);
     }
 
     #[test]
@@ -3823,7 +4059,10 @@ mod tests {
             poisoned: false,
         };
 
-        assert_eq!(inspect_bundle_signing(&ops, &installed), Some("invalid"));
+        assert_eq!(
+            inspect_bundle_signing(&ops, &installed),
+            (Some("invalid"), false)
+        );
         install_local(
             &ops,
             Path::new("/bin/omnimic"),
