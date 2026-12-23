@@ -162,6 +162,9 @@ enum DriverAction {
         /// Staged OmniMic.driver bundle to install.
         #[arg(long, value_name = "PATH")]
         bundle: PathBuf,
+        /// Permit ad-hoc signed driver bundles when explicitly authorized.
+        #[arg(long)]
+        allow_adhoc: bool,
     },
     /// Uninstall OmniMic.driver locally or on remote Macs.
     Uninstall {
@@ -239,10 +242,20 @@ fn run(dir: PathBuf, test_tone: Option<u32>) -> io::Result<()> {
         request_access(REQUEST_TIMEOUT);
         hal()
     };
+    router::install_signal_handlers();
     let router = Router::start(options, backend, log.clone())?;
-    let error = router.wait();
-    log(&error.to_string());
-    Err(error)
+    let outcome = router.wait_for_shutdown();
+    drop(router);
+    match outcome {
+        Ok(()) => {
+            log("router stopped cleanly on shutdown signal");
+            Ok(())
+        }
+        Err(error) => {
+            log(&error.to_string());
+            Err(error)
+        }
+    }
 }
 fn serve(dir: &Path, args: SinkArgs) -> io::Result<()> {
     if args.mode.udp {
@@ -390,10 +403,14 @@ fn operate(command: Cmd, layout: &Layout) -> io::Result<ExitCode> {
                         },
                     )?;
                 }
-                DriverAction::ApplyRoot { bundle } => {
+                DriverAction::ApplyRoot {
+                    bundle,
+                    allow_adhoc,
+                } => {
                     driver::apply_root(
                         &ops,
                         &bundle,
+                        allow_adhoc,
                         &driver::ApplyPaths::system(),
                         &driver::probe_live_hal,
                     )?;

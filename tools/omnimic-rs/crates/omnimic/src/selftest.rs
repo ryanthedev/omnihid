@@ -462,17 +462,28 @@ pub fn selftest(
         local_mode: LocalMode::Follow,
         ..crate::config::Privacy::default()
     };
-    let local_name = config
+    let local_slot_name = config
         .slots
         .values()
         .find(|s| s.ssh.is_none())
-        .map(|s| s.name.clone())
-        .filter(|_| driver::probe_live_hal().is_ok_and(|h| h.healthy()));
-    if let Some(local) = &local_name {
-        ops.say(format!(
-            "OmniMic.driver live on Studio: verifying 3-Mac isolation including local slot {local}"
-        ));
-    }
+        .map(|s| s.name.clone());
+    let local_name = match plan_local_driver(
+        local_slot_name,
+        std::path::Path::new(driver::INSTALLED_BUNDLE).exists(),
+        driver::probe_live_hal(),
+    ) {
+        LocalDriverPlan::SkipNotInstalled => None,
+        LocalDriverPlan::Verify(local) => {
+            ops.say(format!(
+                "OmniMic.driver live on Studio: verifying 3-Mac isolation including local slot {local}"
+            ));
+            Some(local)
+        }
+        LocalDriverPlan::Fail(reason) => {
+            ops.say(format!("FAIL Studio local virtual mic: {reason}"));
+            return Ok(Outcome::Failed);
+        }
+    };
     let remote_bin = config.remote_bin.clone();
     let options = router::Options {
         launch: wiring.launch,
@@ -495,9 +506,93 @@ pub fn selftest(
     Ok(judge(&mut stage, &names, &|line| ops.say(line)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalDriverPlan {
+    SkipNotInstalled,
+    Verify(String),
+    Fail(String),
+}
+
+fn plan_local_driver(
+    local_slot_name: Option<String>,
+    bundle_installed: bool,
+    hal_probe: Result<driver::HalProbeResult, String>,
+) -> LocalDriverPlan {
+    let Some(name) = local_slot_name else {
+        return LocalDriverPlan::SkipNotInstalled;
+    };
+    let live = matches!(&hal_probe, Ok(h) if h.live);
+    if !bundle_installed && !live {
+        return LocalDriverPlan::SkipNotInstalled;
+    }
+    match hal_probe {
+        Ok(h) if h.healthy() => LocalDriverPlan::Verify(name),
+        Ok(h) => LocalDriverPlan::Fail(format!(
+            "OmniMic.driver is installed on Studio but unhealthy (live={}, rate={}, in={}, out={}, poisoned={})",
+            h.live, h.sample_rate, h.input_channels, h.output_channels, h.poisoned
+        )),
+        Err(e) => LocalDriverPlan::Fail(format!(
+            "OmniMic.driver is installed on Studio but HAL probe failed: {e}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_driver_plan_distinguishes_absent_healthy_unhealthy_and_probe_error() {
+        let healthy = driver::HalProbeResult {
+            live: true,
+            input_channels: 1,
+            output_channels: 0,
+            sample_rate: 48_000.0,
+            driver_clients: 0,
+            attached: false,
+            session_id: 0,
+            poisoned: false,
+        };
+        let not_live = driver::HalProbeResult {
+            live: false,
+            ..healthy.clone()
+        };
+        let poisoned = driver::HalProbeResult {
+            poisoned: true,
+            ..healthy.clone()
+        };
+
+        // Absent installation -> skip.
+        assert_eq!(
+            plan_local_driver(Some("mac".into()), false, Ok(not_live.clone())),
+            LocalDriverPlan::SkipNotInstalled
+        );
+        // No local slot configured -> skip.
+        assert_eq!(
+            plan_local_driver(None, true, Ok(healthy.clone())),
+            LocalDriverPlan::SkipNotInstalled
+        );
+        // Installed and healthy -> verify local slot.
+        assert_eq!(
+            plan_local_driver(Some("mac".into()), true, Ok(healthy)),
+            LocalDriverPlan::Verify("mac".into())
+        );
+        // Installed but not live -> fail (must NOT silently skip).
+        assert!(matches!(
+            plan_local_driver(Some("mac".into()), true, Ok(not_live)),
+            LocalDriverPlan::Fail(msg) if msg.contains("unhealthy")
+        ));
+        // Installed and poisoned -> fail.
+        assert!(matches!(
+            plan_local_driver(Some("mac".into()), true, Ok(poisoned)),
+            LocalDriverPlan::Fail(msg) if msg.contains("unhealthy")
+        ));
+        // Installed and HAL probe error -> fail.
+        assert!(matches!(
+            plan_local_driver(Some("mac".into()), true, Err("coreaudio error".into())),
+            LocalDriverPlan::Fail(msg) if msg.contains("HAL probe failed")
+        ));
+    }
 
     #[test]
     fn the_dsp_contract_holds_for_all_allowed_settings() {

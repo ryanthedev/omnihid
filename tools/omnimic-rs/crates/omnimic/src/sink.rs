@@ -47,6 +47,7 @@ use std::{
 
 pub const AUTO_DEVICE: &str = "auto";
 pub const DEVICE: &str = "BlackHole 2ch";
+pub const BLACKHOLE_2CH_UID: &str = "BlackHole2ch_UID";
 const SHM_BLOCK: usize = 240;
 const SHM_PERIOD_NS: u64 = 5_000_000;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -112,7 +113,8 @@ pub(crate) fn find_omnimic_driver<B: AudioBackend>(backend: &B) -> Option<Device
 }
 
 /// Resolve `--device`: `"auto"` prefers live `OmniMic_UID` (`output_channels == 0`),
-/// falling back to `BlackHole 2ch`, and failing if neither exists (never speakers).
+/// falling back to the virtual `BlackHole2ch_UID` device, and failing if neither exists
+/// (never speakers or a physical device sharing the display name).
 pub(crate) fn resolve_sink_target<B: AudioBackend>(
     backend: &B,
     name: &str,
@@ -121,8 +123,12 @@ pub(crate) fn resolve_sink_target<B: AudioBackend>(
         if let Some(driver) = find_omnimic_driver(backend) {
             return Ok(ResolvedTarget::ShmDriver(driver));
         }
-        return resolve_output(backend, &DeviceSelector::Name(DEVICE.into()))
-            .map(ResolvedTarget::HalPlayback);
+        let selector = DeviceSelector::Uid(BLACKHOLE_2CH_UID.into());
+        let device = resolve_output(backend, &selector)?;
+        if !device.transport.is_software() {
+            return Err(ResolveError::Missing(selector));
+        }
+        return Ok(ResolvedTarget::HalPlayback(device));
     }
     if name == OMNIMIC_NAME || name == OMNIMIC_UID {
         return find_omnimic_driver(backend)
@@ -280,6 +286,7 @@ pub enum SinkOutput<P> {
     ShmDriver {
         device_id: DeviceId,
         device_uid: String,
+        session_id: u64,
         feeder: ShmFeeder,
     },
     HalPlayback {
@@ -297,6 +304,12 @@ impl<P> SinkOutput<P> {
     fn device_uid(&self) -> &str {
         match self {
             Self::ShmDriver { device_uid, .. } | Self::HalPlayback { device_uid, .. } => device_uid,
+        }
+    }
+    fn session_id(&self) -> Option<u64> {
+        match self {
+            Self::ShmDriver { session_id, .. } => Some(*session_id),
+            Self::HalPlayback { .. } => None,
         }
     }
     fn kind(&self) -> SinkBackendKind {
@@ -1066,10 +1079,12 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
                     io::Error::other("HAL driver bridge is unavailable for OmniMic_UID")
                 })?;
             let writer = attach_ring_writer(bridge, device.id, route_gen, &clock)?;
+            let session_id = writer.session_id();
             let feeder = ShmFeeder::start(writer, io, Arc::clone(&shared), initial_fence)?;
             SinkOutput::ShmDriver {
                 device_id: device.id,
                 device_uid: device.uid,
+                session_id,
                 feeder,
             }
         }
@@ -1085,6 +1100,7 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
     };
     let device_id = sink_output.device_id();
     let device_uid = sink_output.device_uid().to_owned();
+    let session_id = sink_output.session_id();
     let backend_kind = sink_output.kind();
 
     let result = (|| {
@@ -1135,6 +1151,7 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
                     backend_kind,
                     device_id,
                     &device_uid,
+                    session_id,
                     &playback,
                     &mut watch,
                 );
@@ -1151,12 +1168,14 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
     result
 }
 /// Exit on any device trouble. The Studio reconnects, which starts over cleanly.
+#[allow(clippy::too_many_arguments)]
 fn healthy<B: AudioBackend>(
     backend: &B,
     bridge: Option<&dyn RingDriverBridge>,
     kind: SinkBackendKind,
     id: u32,
     uid: &str,
+    session_id: Option<u64>,
     playback: &PlaybackShared,
     watch: &mut (u64, Instant),
 ) -> io::Result<()> {
@@ -1184,12 +1203,26 @@ fn healthy<B: AudioBackend>(
             .check_format(id, direction)
             .map_err(io::Error::other)?;
     }
-    if kind == SinkBackendKind::ShmDriver
-        && let Some(bridge) = bridge
-        && let Ok(status) = bridge.driver_status(id)
-        && status.poisoned
-    {
-        return Err(io::Error::other("OmniMic.driver is poisoned"));
+    if kind == SinkBackendKind::ShmDriver {
+        let bridge = bridge
+            .ok_or_else(|| io::Error::other("HAL driver bridge is unavailable for OmniMic_UID"))?;
+        let status = bridge
+            .driver_status(id)
+            .map_err(|e| io::Error::other(format!("OmniMic.driver status unreadable: {e}")))?;
+        if status.poisoned {
+            return Err(io::Error::other("OmniMic.driver is poisoned"));
+        }
+        if !status.attached {
+            return Err(io::Error::other("OmniMic.driver detached"));
+        }
+        let expected = session_id
+            .ok_or_else(|| io::Error::other("missing attached OmniMic.driver session ID"))?;
+        if status.session_id != expected {
+            return Err(io::Error::other(format!(
+                "OmniMic.driver session mismatch (expected {expected}, got {})",
+                status.session_id
+            )));
+        }
     }
     Ok(())
 }
@@ -1303,7 +1336,7 @@ pub fn probe_input<B: AudioBackend>(backend: B, name: &str, duration: Duration) 
         if find_omnimic_driver(&backend).is_some() {
             (DeviceSelector::Uid(OMNIMIC_UID.into()), OMNIMIC_NAME)
         } else {
-            (DeviceSelector::Name(DEVICE.into()), DEVICE)
+            (DeviceSelector::Uid(BLACKHOLE_2CH_UID.into()), DEVICE)
         }
     } else if name == OMNIMIC_UID {
         (DeviceSelector::Uid(OMNIMIC_UID.into()), OMNIMIC_NAME)
@@ -2089,5 +2122,174 @@ mod tests {
         let poisoned = check_device_with(&both, Some(&poisoned_bridge), AUTO_DEVICE);
         assert_eq!(poisoned["ok"], false, "{poisoned}");
         assert_eq!(poisoned["backend"], "shm_driver");
+    }
+
+    #[test]
+    fn auto_fallback_rejects_same_name_physical_device() {
+        use crate::audio::backend::{FakeBackend, Transport};
+        // A physical speaker or USB interface named "BlackHole 2ch" must never be auto-selected.
+        let fake_named = DeviceInfo {
+            id: 10,
+            uid: "AppleUSBAudioEngine:FakeSpeaker".into(),
+            name: DEVICE.into(),
+            transport: Transport::Usb,
+            input_channels: 0,
+            output_channels: 2,
+            sample_rate: 48_000.,
+        };
+        let backend = FakeBackend::new(vec![fake_named], None);
+        assert!(resolve_sink_target(&backend, AUTO_DEVICE).is_err());
+        let report = check_device_with(&backend, None, AUTO_DEVICE);
+        assert_eq!(report["ok"], false, "{report}");
+
+        // Even with the BlackHole UID, a non-software transport must be rejected.
+        let non_virtual_uid = DeviceInfo {
+            id: 11,
+            uid: BLACKHOLE_2CH_UID.into(),
+            name: DEVICE.into(),
+            transport: Transport::BuiltIn,
+            input_channels: 2,
+            output_channels: 2,
+            sample_rate: 48_000.,
+        };
+        let backend = FakeBackend::new(vec![non_virtual_uid], None);
+        assert!(resolve_sink_target(&backend, AUTO_DEVICE).is_err());
+    }
+
+    #[test]
+    fn healthy_shm_requires_readable_attached_matching_session() {
+        use crate::audio::backend::FakeBackend;
+        struct ErrBridge;
+        impl RingDriverBridge for ErrBridge {
+            fn attach_ring(&self, _: DeviceId, _: &str) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn driver_status(&self, _: DeviceId) -> Result<RingDriverStatus, BackendError> {
+                Err(BackendError::Lost)
+            }
+        }
+
+        let backend = FakeBackend::new(vec![omnimic_device(1)], None);
+        let (_io, playback) = PlaybackIo::new(Box::new(Silence));
+        let ok_status = RingDriverStatus {
+            session_id: 99,
+            closes: 0,
+            reopens: 0,
+            version: 1,
+            poisoned: false,
+            client_count: 1,
+            attached: true,
+        };
+        let mut watch = (0, Instant::now());
+
+        // Matching attached session succeeds.
+        healthy(
+            &backend,
+            Some(&MockBridge { status: ok_status }),
+            SinkBackendKind::ShmDriver,
+            1,
+            OMNIMIC_UID,
+            Some(99),
+            &playback,
+            &mut watch,
+        )
+        .unwrap();
+
+        // Missing bridge fails.
+        assert!(
+            healthy(
+                &backend,
+                None,
+                SinkBackendKind::ShmDriver,
+                1,
+                OMNIMIC_UID,
+                Some(99),
+                &playback,
+                &mut watch,
+            )
+            .is_err()
+        );
+
+        // Unreadable status fails.
+        assert!(
+            healthy(
+                &backend,
+                Some(&ErrBridge),
+                SinkBackendKind::ShmDriver,
+                1,
+                OMNIMIC_UID,
+                Some(99),
+                &playback,
+                &mut watch,
+            )
+            .is_err()
+        );
+
+        // Detached fails.
+        assert!(
+            healthy(
+                &backend,
+                Some(&MockBridge {
+                    status: RingDriverStatus {
+                        attached: false,
+                        ..ok_status
+                    },
+                }),
+                SinkBackendKind::ShmDriver,
+                1,
+                OMNIMIC_UID,
+                Some(99),
+                &playback,
+                &mut watch,
+            )
+            .is_err()
+        );
+
+        // Session mismatch fails.
+        assert!(
+            healthy(
+                &backend,
+                Some(&MockBridge {
+                    status: RingDriverStatus {
+                        session_id: 100,
+                        ..ok_status
+                    },
+                }),
+                SinkBackendKind::ShmDriver,
+                1,
+                OMNIMIC_UID,
+                Some(99),
+                &playback,
+                &mut watch,
+            )
+            .is_err()
+        );
+
+        // Poisoned fails.
+        assert!(
+            healthy(
+                &backend,
+                Some(&MockBridge {
+                    status: RingDriverStatus {
+                        poisoned: true,
+                        ..ok_status
+                    },
+                }),
+                SinkBackendKind::ShmDriver,
+                1,
+                OMNIMIC_UID,
+                Some(99),
+                &playback,
+                &mut watch,
+            )
+            .is_err()
+        );
+    }
+
+    struct Silence;
+    impl PullSource for Silence {
+        fn pull(&mut self, out: &mut [f32]) {
+            out.fill(0.0);
+        }
     }
 }

@@ -160,11 +160,51 @@ impl Remote {
         lock(&self.status).clone()
     }
     /// Whether this remote can no longer play audio from before `generation`.
-    fn silenced(&self, generation: u32, now: u64) -> bool {
+    pub(crate) fn silenced(&self, generation: u32, now: u64) -> bool {
         let last = self.last_audio_ms.load(Ordering::SeqCst);
         last == 0
             || self.silent_gen.load(Ordering::SeqCst) >= generation
             || now.saturating_sub(last) >= SILENCE_LEASE_MS
+    }
+    #[cfg(test)]
+    pub(crate) fn record_audio_for_test(&self, now_ms: u64) {
+        self.last_audio_ms.store(now_ms, Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    pub(crate) fn confirm_silence_for_test(&self, generation: u32) {
+        self.silent_gen.fetch_max(generation, Ordering::SeqCst);
+    }
+}
+
+/// Tracks Studio's local virtual mic handoff state so remotes and the local producer
+/// share the same silence-acknowledgement and `SILENCE_LEASE_MS` (300 ms) lease protocol.
+pub struct LocalHandoff {
+    exclusive: bool,
+    silent_gen: AtomicU32,
+    last_audio_ms: AtomicU64,
+}
+impl LocalHandoff {
+    pub fn new(exclusive: bool) -> Self {
+        Self {
+            exclusive,
+            silent_gen: AtomicU32::new(0),
+            last_audio_ms: AtomicU64::new(0),
+        }
+    }
+    pub fn note_audio(&self, now_ms: u64) {
+        self.last_audio_ms.store(now_ms, Ordering::SeqCst);
+    }
+    pub fn mark_silenced(&self, generation: u32) {
+        self.silent_gen.fetch_max(generation, Ordering::SeqCst);
+    }
+    pub fn silenced(&self, generation: u32, now_ms: u64) -> bool {
+        if !self.exclusive {
+            return true;
+        }
+        let last = self.last_audio_ms.load(Ordering::SeqCst);
+        last == 0
+            || self.silent_gen.load(Ordering::SeqCst) >= generation
+            || now_ms.saturating_sub(last) >= SILENCE_LEASE_MS
     }
 }
 
@@ -232,6 +272,8 @@ pub struct Transport {
     pub remote: Arc<Remote>,
     /// Every remote, to confirm the previous one is silent.
     pub remotes: Vec<Arc<Remote>>,
+    /// Studio's local virtual mic handoff state.
+    pub local_handoff: Arc<LocalHandoff>,
     pub routing: Arc<Routing>,
     pub launch: Launch,
     pub discover: Discover,
@@ -745,6 +787,7 @@ impl<'a> Media<'a> {
                 .iter()
                 .filter(|r| r.slot != shared.remote.slot)
                 .all(|r| r.silenced(generation, now))
+            && shared.local_handoff.silenced(generation, now)
         {
             self.phase = Phase::Active;
             self.tell(Message::RouteFence {

@@ -18,10 +18,10 @@ use crate::{
     },
     log_tail::LogTail,
     logger::Logger,
-    net::{Discover, Waker, overlay_v4, waker},
+    net::{Discover, Waker, now_ms, overlay_v4, waker},
     sink::{RingDriverBridge, attach_ring_writer, find_omnimic_driver},
     state::{Routing, Snapshot},
-    transport::{Launch, Log, Pcm, REKEY_AFTER_MS, Remote, RoundTrips, Transport, lock},
+    transport::{Launch, LocalHandoff, Log, Pcm, REKEY_AFTER_MS, Remote, RoundTrips, Transport, lock},
 };
 use omnimic_ring::{OMNIMIC_UID, RingWriter};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -355,17 +355,22 @@ impl Router {
         } else {
             (None, None)
         };
+        let local_handoff = Arc::new(LocalHandoff::new(local_mode == LocalMode::Follow));
         {
             let routing = Arc::clone(&routing);
             let live = Arc::clone(&live);
             let stop = Arc::clone(&stop);
             let log = Arc::clone(&log);
+            let remotes = all.clone();
+            let local_handoff = Arc::clone(&local_handoff);
             router.spawn("local-shm".into(), move || {
                 run_local_shm(
                     local_mode,
                     local_slot,
                     local_consumer,
                     routing,
+                    remotes,
+                    local_handoff,
                     live,
                     stop,
                     log,
@@ -387,6 +392,7 @@ impl Router {
                 remote_overlay: overlay_v4(overlay_ips.get(&remote.name)).first().copied(),
                 remote,
                 remotes: all.clone(),
+                local_handoff: Arc::clone(&local_handoff),
                 routing: Arc::clone(&routing),
                 launch: Arc::clone(&launch),
                 discover: Arc::clone(&discover),
@@ -479,12 +485,47 @@ impl Router {
     /// Block until a thread ends, which none should. The caller exits so that launchd
     /// starts a clean router, instead of running on without one of its parts.
     pub fn wait(&self) -> io::Error {
+        self.wait_until(&AtomicBool::new(false))
+            .expect_err("wait without shutdown signal only returns on thread exit")
+    }
+    /// Block until `shutdown` is set (orderly stop, returning `Ok(())`) or a thread ends.
+    pub fn wait_until(&self, shutdown: &AtomicBool) -> io::Result<()> {
         loop {
-            if let Some((name, _)) = self.threads.iter().find(|(_, h)| h.is_finished()) {
-                return io::Error::other(format!("router thread {name} ended"));
+            if shutdown.load(Ordering::Relaxed) {
+                return Ok(());
             }
-            thread::sleep(Duration::from_millis(200));
+            if let Some((name, _)) = self.threads.iter().find(|(_, h)| h.is_finished()) {
+                return Err(io::Error::other(format!("router thread {name} ended")));
+            }
+            thread::sleep(Duration::from_millis(50));
         }
+    }
+    /// Block until `SIGTERM`/`SIGINT` arrives (returning `Ok(())` so `Drop` fences cleanly)
+    /// or a router thread exits unexpectedly.
+    pub fn wait_for_shutdown(&self) -> io::Result<()> {
+        self.wait_until(&SHUTDOWN_SIGNALED)
+    }
+}
+
+static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_SIGNALED.store(true, Ordering::Relaxed);
+}
+
+/// Install async-signal-safe `SIGTERM` and `SIGINT` handlers so `launchctl bootout` or
+/// Ctrl-C triggers an orderly shutdown that drops `Router` and fences the local ring writer.
+pub fn install_signal_handlers() {
+    SHUTDOWN_SIGNALED.store(false, Ordering::Relaxed);
+    // SAFETY: `handle_shutdown_signal` only performs a relaxed atomic store, which is
+    // async-signal-safe. `sigaction` with a zeroed `sa_mask` and no SA_RESTART is standard.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
     }
 }
 impl Drop for Router {
@@ -626,9 +667,17 @@ struct LocalShmOutput {
     ring: Producer<LocalFrame>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalPhase {
+    Silent,
+    Waiting,
+    Active,
+}
+
 /// Zero-alloc local f32 -> Resampler (10-15 ms target fill) -> RingWriter pump core.
 /// Bridges PodMic USB crystal drift against `mach_absolute_time()` without a jitter buffer
-/// or i16 quantization.
+/// or i16 quantization, participating in the same silence-ack + 300 ms lease handoff
+/// protocol as remote transports.
 struct LocalPumpCore {
     mode: LocalMode,
     local_slot: Option<u8>,
@@ -636,8 +685,9 @@ struct LocalPumpCore {
     fifo: [f32; LOCAL_FIFO_CAP],
     fifo_len: usize,
     primed: bool,
+    phase: LocalPhase,
     last_route_gen: u32,
-    last_active: bool,
+    last_want_active: bool,
 }
 impl LocalPumpCore {
     fn new(mode: LocalMode, local_slot: Option<u8>, initial_route_gen: u32) -> Self {
@@ -648,31 +698,49 @@ impl LocalPumpCore {
             fifo: [0.0; LOCAL_FIFO_CAP],
             fifo_len: 0,
             primed: false,
+            phase: LocalPhase::Silent,
             last_route_gen: initial_route_gen,
-            last_active: false,
+            last_want_active: false,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         consumer: &mut Consumer<LocalFrame>,
         writer: &mut RingWriter,
         route: Snapshot,
+        remotes: &[Arc<Remote>],
+        local_handoff: &LocalHandoff,
+        now_ms: u64,
         now_continuous_ns: u64,
         energy: Option<&LocalEnergy>,
     ) -> bool {
-        let active = local_is_active(self.mode, self.local_slot, route);
-        if route.route_gen != self.last_route_gen || active != self.last_active {
+        let want_active = local_is_active(self.mode, self.local_slot, route);
+        if route.route_gen != self.last_route_gen || want_active != self.last_want_active {
             self.fifo_len = 0;
             self.resampler.reset();
             self.primed = false;
-            // Immediately set active=0 and bump fence_pos + fence on mute / route_gen change.
-            writer.set_fence(route.route_gen, false);
-            if active {
-                writer.set_fence(route.route_gen, true);
+            // Fence the previous generation immediately on mute / route_gen change.
+            let quiet = route.route_gen.saturating_sub(u32::from(want_active));
+            writer.set_fence(quiet, false);
+            if want_active {
+                self.phase = LocalPhase::Waiting;
+            } else {
+                self.phase = LocalPhase::Silent;
+                // The ring fence is synchronous, so local playback of this generation is fenced.
+                local_handoff.mark_silenced(route.route_gen);
             }
             self.last_route_gen = route.route_gen;
-            self.last_active = active;
+            self.last_want_active = want_active;
         }
+        if self.phase == LocalPhase::Waiting
+            && (self.mode == LocalMode::Always
+                || remotes.iter().all(|r| r.silenced(route.route_gen, now_ms)))
+        {
+            self.phase = LocalPhase::Active;
+            writer.set_fence(route.route_gen, true);
+        }
+        let active = self.phase == LocalPhase::Active;
         while let Ok(frame) = consumer.pop() {
             if !active || frame.route_gen != route.route_gen {
                 continue;
@@ -692,6 +760,9 @@ impl LocalPumpCore {
                 self.primed = true;
             }
             if self.primed {
+                // Commit before writing samples so any remote taking over on a later route
+                // change sees that local audio was recently emitted and waits for the fence.
+                local_handoff.note_audio(now_ms);
                 let error = self.fifo_len as f64 - LOCAL_TARGET_SAMPLES as f64;
                 let ppm = (error * 0.5).clamp(-500.0, 500.0);
                 self.resampler.drift().set_ppm(ppm);
@@ -718,12 +789,14 @@ impl LocalPumpCore {
         }
         active
     }
-    fn shutdown(&mut self, writer: &mut RingWriter) {
+    fn shutdown(&mut self, writer: &mut RingWriter, local_handoff: &LocalHandoff) {
         self.fifo_len = 0;
         self.resampler.reset();
         self.primed = false;
-        self.last_active = false;
+        self.phase = LocalPhase::Silent;
+        self.last_want_active = false;
         writer.set_fence(self.last_route_gen.saturating_add(1), false);
+        local_handoff.mark_silenced(u32::MAX);
     }
 }
 
@@ -737,11 +810,14 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
 
 /// Manages Studio's local `OmniMic.driver` attachment and pump loop, surviving dynamic
 /// driver load/unload and `coreaudiod` restarts without crashing the router.
+#[allow(clippy::too_many_arguments)]
 fn run_local_shm(
     mode: LocalMode,
     local_slot: Option<u8>,
     mut consumer: Option<Consumer<LocalFrame>>,
     routing: Arc<Routing>,
+    remotes: Vec<Arc<Remote>>,
+    local_handoff: Arc<LocalHandoff>,
     live: Arc<Live>,
     stop: Arc<AtomicBool>,
     log: Log,
@@ -816,7 +892,7 @@ fn run_local_shm(
 
         let mut core = LocalPumpCore::new(mode, local_slot, initial_gen);
         let Some(c) = consumer.as_mut() else {
-            core.shutdown(&mut writer);
+            core.shutdown(&mut writer, &local_handoff);
             break;
         };
         let mut next_ns = clock.now_ns();
@@ -838,6 +914,9 @@ fn run_local_shm(
                 c,
                 &mut writer,
                 route,
+                &remotes,
+                &local_handoff,
+                now_ms(),
                 clock.continuous_ns(),
                 Some(&live.local_energy),
             );
@@ -865,7 +944,7 @@ fn run_local_shm(
                 }
                 if detached {
                     log("Studio local virtual mic detached (driver unloaded or restarted)");
-                    core.shutdown(&mut writer);
+                    core.shutdown(&mut writer, &local_handoff);
                     if ev & event::SERVICE_RESTARTED != 0 {
                         let _ = hal.rebuild_listeners();
                     }
@@ -893,7 +972,7 @@ fn run_local_shm(
             }
         }
         if stop.load(Ordering::Relaxed) {
-            core.shutdown(&mut writer);
+            core.shutdown(&mut writer, &local_handoff);
         }
     }
 }
@@ -1183,6 +1262,7 @@ mod tests {
         routing.publish(Some(1), None, false, false, true);
         let route = routing.load();
         let mut core = LocalPumpCore::new(LocalMode::Follow, Some(1), 0);
+        let handoff = LocalHandoff::new(true);
         let energy = LocalEnergy::default();
 
         // Push two f32 frames and step: audio should flow through Resampler into RingWriter.
@@ -1193,7 +1273,16 @@ mod tests {
             })
             .unwrap();
         }
-        assert!(core.step(&mut cons, &mut writer, route, 1_000_000, Some(&energy),));
+        assert!(core.step(
+            &mut cons,
+            &mut writer,
+            route,
+            &[],
+            &handoff,
+            1_000,
+            1_000_000,
+            Some(&energy),
+        ));
         assert_eq!(reader.fence(), (route.route_gen, true));
         assert!(writer.write_pos() >= LOCAL_BLOCK as u64);
         let (power, samples) = energy.snapshot();
@@ -1202,12 +1291,147 @@ mod tests {
         // Mute -> immediately sets active = false and bumps fence_pos + fence.
         routing.publish(Some(1), None, true, false, false);
         let muted = routing.load();
-        assert!(!core.step(&mut cons, &mut writer, muted, 2_000_000, Some(&energy),));
+        assert!(!core.step(
+            &mut cons,
+            &mut writer,
+            muted,
+            &[],
+            &handoff,
+            1_010,
+            2_000_000,
+            Some(&energy),
+        ));
         assert_eq!(reader.fence(), (muted.route_gen, false));
 
         // Shutdown -> bumps generation with active = false.
-        core.shutdown(&mut writer);
+        core.shutdown(&mut writer, &handoff);
         let (gen_after, active_after) = reader.fence();
         assert!(!active_after && gen_after > muted.route_gen);
+    }
+
+    #[test]
+    fn local_handoff_waits_for_remote_silence_or_lease_in_both_directions() {
+        use crate::transport::SILENCE_LEASE_MS;
+
+        let (mut writer, reader) = omnimic_ring::heap_ring_for_test(9);
+        let (mut prod, mut cons) = RingBuffer::new(RING);
+        let routing = Routing::new(false);
+        let remote = Arc::new(Remote::new("ska".into(), 0));
+        let remotes = vec![Arc::clone(&remote)];
+        let handoff = LocalHandoff::new(true);
+        let mut core = LocalPumpCore::new(LocalMode::Follow, Some(1), 0);
+
+        // 1. Remote -> Local: remote recently sent audio at t=1000 and has not confirmed silence.
+        remote.record_audio_for_test(1_000);
+        routing.publish(Some(1), None, false, false, true);
+        let to_local = routing.load();
+        prod.push(LocalFrame {
+            route_gen: to_local.route_gen,
+            samples: [0.2_f32; BLOCK],
+        })
+        .unwrap();
+        // Before silence ack and before 300 ms lease -> local must stay fenced (Waiting).
+        assert!(!core.step(
+            &mut cons,
+            &mut writer,
+            to_local,
+            &remotes,
+            &handoff,
+            1_000 + SILENCE_LEASE_MS - 1,
+            1_000_000,
+            None,
+        ));
+        assert_eq!(reader.fence(), (to_local.route_gen - 1, false));
+
+        // Remote confirms silence for this generation -> local activates immediately.
+        remote.confirm_silence_for_test(to_local.route_gen);
+        for _ in 0..2 {
+            prod.push(LocalFrame {
+                route_gen: to_local.route_gen,
+                samples: [0.2_f32; BLOCK],
+            })
+            .unwrap();
+        }
+        assert!(core.step(
+            &mut cons,
+            &mut writer,
+            to_local,
+            &remotes,
+            &handoff,
+            1_050,
+            2_000_000,
+            None,
+        ));
+        assert_eq!(reader.fence(), (to_local.route_gen, true));
+
+        // 2. Local -> Remote: route moves back to remote slot 0.
+        // Before LocalPumpCore steps to fence the new generation, remote MUST wait.
+        routing.publish(Some(0), None, false, false, true);
+        let to_remote = routing.load();
+        assert!(!handoff.silenced(to_remote.route_gen, 1_050 + SILENCE_LEASE_MS - 1));
+        // Lease expiry (300 ms) releases the remote even if local were stuck.
+        assert!(handoff.silenced(to_remote.route_gen, 1_050 + SILENCE_LEASE_MS));
+
+        // Once LocalPumpCore steps on the new route_gen, it fences and unblocks remote immediately.
+        assert!(!core.step(
+            &mut cons,
+            &mut writer,
+            to_remote,
+            &remotes,
+            &handoff,
+            1_060,
+            3_000_000,
+            None,
+        ));
+        assert_eq!(reader.fence(), (to_remote.route_gen, false));
+        assert!(handoff.silenced(to_remote.route_gen, 1_060));
+
+        // 3. Remote -> Local lease expiry without ack:
+        remote.record_audio_for_test(2_000);
+        routing.publish(Some(1), None, false, false, true);
+        let to_local_2 = routing.load();
+        assert!(!core.step(
+            &mut cons,
+            &mut writer,
+            to_local_2,
+            &remotes,
+            &handoff,
+            2_000 + SILENCE_LEASE_MS - 1,
+            4_000_000,
+            None,
+        ));
+        assert!(core.step(
+            &mut cons,
+            &mut writer,
+            to_local_2,
+            &remotes,
+            &handoff,
+            2_000 + SILENCE_LEASE_MS,
+            5_000_000,
+            None,
+        ));
+        assert_eq!(reader.fence(), (to_local_2.route_gen, true));
+    }
+
+    #[test]
+    fn orderly_shutdown_signal_unblocks_wait_until() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.slots.retain(|_, s| s.ssh.is_none());
+        cfg.privacy.local_mode = LocalMode::Off;
+        let log: Log = Arc::new(|_| {});
+        let options = Options::new(dir.path().into(), cfg, Some(440), Arc::clone(&log));
+        let no_mic = || Err::<HalBackend, _>(io::Error::other("unused"));
+        let router = Router::start(options, no_mic, log).unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&stop_flag);
+        let waiter = thread::spawn(move || {
+            let res = router.wait_until(&stop_flag);
+            drop(router);
+            res
+        });
+        thread::sleep(Duration::from_millis(60));
+        trigger.store(true, Ordering::Relaxed);
+        waiter.join().unwrap().unwrap();
     }
 }

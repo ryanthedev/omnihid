@@ -297,7 +297,7 @@ impl Ops<'_> {
     pub fn identity(&self, allow_adhoc: bool) -> io::Result<Option<Identity>> {
         self.identity_for(allow_adhoc, None)
     }
-    /// Like [`Ops::identity`], preferring a Developer ID whose name contains `team_id` when set.
+    /// Like [`Ops::identity`], requiring a Developer ID whose name contains `team_id` when set.
     pub fn identity_for(
         &self,
         allow_adhoc: bool,
@@ -305,16 +305,26 @@ impl Ops<'_> {
     ) -> io::Result<Option<Identity>> {
         let args = ["find-identity", "-v", "-p", "codesigning"];
         let listed = self.check(&Call::new("/usr/bin/security", args))?.stdout;
-        let found = team_id
-            .and_then(|team| developer_id_for_team(&listed, team))
-            .or_else(|| developer_id(&listed));
+        let found = match team_id {
+            Some(team) => developer_id_for_team(&listed, team),
+            None => developer_id(&listed),
+        };
         if found.is_none() && !allow_adhoc {
+            let detail = match team_id {
+                Some(team) => format!(
+                    "no valid \"Developer ID Application\" identity for team {team} in the keychain"
+                ),
+                None => "no valid \"Developer ID Application\" identity in the keychain, so macOS \
+                         would forget microphone access at every build"
+                    .to_owned(),
+            };
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "no valid \"Developer ID Application\" identity in the keychain, so macOS \
-                 would forget microphone access at every build. Add the certificate with its \
-                 private key and check `security find-identity -v -p codesigning`. To accept \
-                 losing access at every build instead, pass --allow-adhoc",
+                format!(
+                    "{detail}. Add the certificate with its private key and check \
+                     `security find-identity -v -p codesigning`. To accept ad-hoc signing instead, \
+                     pass --allow-adhoc"
+                ),
             ));
         }
         Ok(found)
@@ -472,6 +482,37 @@ mod tests {
         let name = "Developer ID Application: A B (L766335HP7)";
         let found = developer_id(&format!("{others}  3) {hash} \"{name}\"\n")).unwrap();
         assert_eq!((&*found.hash, &*found.name), (hash, name));
+    }
+    #[test]
+    fn identity_for_team_never_falls_back_to_unrelated_developer_id() {
+        struct Listed(String);
+        impl Runner for Listed {
+            fn run(&self, _: &Call) -> io::Result<Reply> {
+                Ok(Reply {
+                    code: Some(0),
+                    stdout: self.0.clone(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let other = "  1) 3472E0CAF2774FBF592BF88B6A5F0727579A42EE \"Developer ID Application: Other (OTHERTEAM1)\"\n";
+        let runner = Listed(other.into());
+        let layout = Layout {
+            home: PathBuf::from("/tmp"),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        let err = ops.identity_for(false, Some("L766335HP7")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("L766335HP7"), "{err}");
+        // With allow_adhoc, returns None rather than silently selecting OTHERTEAM1.
+        assert_eq!(ops.identity_for(true, Some("L766335HP7")).unwrap(), None);
     }
     #[test]
     fn remote_paths_are_single_words() {
