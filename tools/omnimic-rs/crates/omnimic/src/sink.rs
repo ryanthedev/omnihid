@@ -68,11 +68,50 @@ fn age_clock_us(clock: &impl Clock) -> u64 {
     clock.continuous_ns() / 1000
 }
 
+/// Rounding error when comparing readings of the two clocks.
+const ROUNDING_NS: u64 = 1000;
+/// A time on [`age_clock_us`] that also tells whether the system slept since an earlier one.
+#[derive(Clone, Copy)]
+struct Moment {
+    us: u64,
+    /// Bounds on the total time slept until now. The clocks cannot be read together, so
+    /// plainly subtracting them would take every pause in between for a sleep.
+    slept_ns: (u64, u64),
+}
+impl Moment {
+    fn now(clock: &impl Clock) -> Self {
+        let before = clock.now_ns();
+        let continuous = clock.continuous_ns();
+        let after = clock.now_ns();
+        Self {
+            us: continuous / 1000,
+            slept_ns: (
+                continuous.saturating_sub(after),
+                continuous.saturating_sub(before),
+            ),
+        }
+    }
+    fn slept_since(&self, earlier: &Self) -> bool {
+        self.slept_ns.0 > earlier.slept_ns.1 + ROUNDING_NS
+    }
+    /// Without a sleep since `earlier`, the upper bound from then still holds. Keeping the
+    /// lower one means that a sleep hidden by an inexact reading is noticed later.
+    fn following(mut self, earlier: &Self) -> Self {
+        if !self.slept_since(earlier) {
+            self.slept_ns.1 = self.slept_ns.1.min(earlier.slept_ns.1);
+        }
+        self
+    }
+}
+
 struct Packet {
     route_gen: u32,
     timestamp: u64,
-    /// On [`age_clock_us`].
+    /// The earliest that it can have arrived, on [`age_clock_us`]. Its age counts from here.
     arrival_us: u64,
+    /// When it was read from the socket. This is the better estimate for measuring jitter,
+    /// but says nothing about how long it had been waiting.
+    read_us: u64,
     samples: [i16; jitter::FRAME],
 }
 
@@ -137,6 +176,10 @@ struct Playout<C> {
     heard_us: u64,
     /// Whether that was too long ago at the last callback.
     expired: bool,
+    /// The last callback.
+    called: Moment,
+    /// Audio that arrived before this may be from before the system slept.
+    woke_us: u64,
     /// `buffer.discards` when `block` was rendered.
     discards: u64,
     /// The last sample given to the device.
@@ -146,6 +189,7 @@ struct Playout<C> {
 }
 impl<C: Clock> Playout<C> {
     fn new(path: u8, packets: Consumer<Packet>, shared: Arc<Shared>, clock: C) -> Self {
+        let called = Moment::now(&clock);
         Self {
             packets,
             shared,
@@ -159,6 +203,8 @@ impl<C: Clock> Playout<C> {
             playing_samples: 0,
             heard_us: 0,
             expired: true,
+            called,
+            woke_us: 0,
             discards: 0,
             emitted: 0.,
             release: (0., RELEASE),
@@ -207,13 +253,20 @@ impl<C: Clock> Playout<C> {
         self.release = (if soft { self.emitted } else { 0. }, 0);
     }
     fn pull_now(&mut self, out: &mut [f32]) {
-        self.pull_at(age_clock_us(&self.clock), out);
+        let now = Moment::now(&self.clock).following(&self.called);
+        let slept = now.slept_since(&self.called);
+        self.called = now;
+        self.pull_at(now.us, slept, out);
     }
-    fn pull_at(&mut self, now: u64, out: &mut [f32]) {
+    /// `slept` says whether the system slept since the last callback.
+    fn pull_at(&mut self, now: u64, slept: bool, out: &mut [f32]) {
         self.shared.callback_us.store(now, Ordering::Release);
         // Time passes even when callbacks do not, or when the system sleeps. Judge what is
-        // held before adding to it.
-        let expired = now.saturating_sub(self.heard_us) >= EXPIRY_US;
+        // held before adding to it. However short a sleep was, the route may have moved.
+        if slept {
+            self.woke_us = now;
+        }
+        let expired = slept || now.saturating_sub(self.heard_us) >= EXPIRY_US;
         let was_expired = std::mem::replace(&mut self.expired, expired);
         if expired {
             self.buffer.expire();
@@ -225,15 +278,16 @@ impl<C: Clock> Playout<C> {
         }
         while let Ok(p) = self.packets.pop() {
             // A new generation fences the buffer here, even if its fence message was lost.
-            if now.saturating_sub(p.arrival_us) < EXPIRY_US
+            if p.arrival_us >= self.woke_us
+                && now.saturating_sub(p.arrival_us) < EXPIRY_US
                 && self
                     .buffer
-                    .push(p.route_gen, p.timestamp, &p.samples, p.arrival_us)
+                    .push(p.route_gen, p.timestamp, &p.samples, p.read_us)
             {
                 self.heard_us = self.heard_us.max(p.arrival_us);
             }
         }
-        if expired && !was_expired || self.discards != self.buffer.discards {
+        if slept || expired && !was_expired || self.discards != self.buffer.discards {
             self.discards = self.buffer.discards;
             self.cut(!expired);
         }
@@ -349,8 +403,8 @@ struct Receiving<W, C> {
     peers: [Option<Peer>; 2],
     dropped: u64,
     heard: u64,
-    /// Whatever is unread in the sockets arrived after this, on [`age_clock_us`].
-    drained_us: u64,
+    /// Whatever is unread in the sockets arrived after this.
+    drained: Moment,
     refreshed: u64,
     control: W,
 }
@@ -433,21 +487,22 @@ impl<W: Write, C: Clock> Receiving<W, C> {
     ) -> io::Result<()> {
         let mut buffer = [0; 2048];
         let mut stalled = false;
-        let mut drained_us = None;
+        let mut drained = None;
         for endpoint in 0..self.endpoints.len() {
             loop {
-                let asked_us = age_clock_us(&self.clock);
+                let asked = Moment::now(&self.clock);
                 // Any receive error, including an ICMP report, only means nothing to read.
                 let Ok((size, address)) = next(&self.endpoints[endpoint], &mut buffer) else {
                     // The first endpoint has been filling up for the longest.
-                    drained_us.get_or_insert(asked_us);
+                    drained.get_or_insert(asked);
                     break;
                 };
-                // Datagrams carry no arrival time. After a long pause, even one in the middle
-                // of this loop, audio may have waited in the socket for all of it, so it is
-                // too old to count as just received.
-                let now_us = age_clock_us(&self.clock);
-                stalled |= now_us.saturating_sub(self.drained_us) >= EXPIRY_US;
+                // Datagrams carry no arrival time. After any sleep or a long pause, even one
+                // in the middle of this loop, audio may have waited in the socket for all of
+                // it, so it is too old to play.
+                let read = Moment::now(&self.clock);
+                stalled |= read.slept_since(&self.drained)
+                    || read.us.saturating_sub(self.drained.us) >= EXPIRY_US;
                 let now = now_ms();
                 let packet = &mut buffer[..size];
                 let Ok(header) = self.sessions.open(packet, now) else {
@@ -474,7 +529,7 @@ impl<W: Write, C: Clock> Receiving<W, C> {
                         if stalled {
                             self.dropped += 1;
                         } else {
-                            self.audio(&header, body, now_us);
+                            self.audio(&header, body, read.us);
                         }
                         // Replying to a packet at once keeps the wait out of its RTT.
                         if now - acked >= ACK_MS - 5 {
@@ -493,10 +548,12 @@ impl<W: Write, C: Clock> Receiving<W, C> {
                 }
             }
         }
-        self.drained_us = drained_us.unwrap_or_else(|| age_clock_us(&self.clock));
+        self.drained = drained
+            .unwrap_or_else(|| Moment::now(&self.clock))
+            .following(&self.drained);
         Ok(())
     }
-    fn audio(&mut self, header: &Header, body: &[u8], arrival_us: u64) {
+    fn audio(&mut self, header: &Header, body: &[u8], read_us: u64) {
         if !self
             .arrivals
             .accept(header.route_gen, header.timestamp_samples)
@@ -510,7 +567,8 @@ impl<W: Write, C: Clock> Receiving<W, C> {
         let packet = Packet {
             route_gen: header.route_gen,
             timestamp: header.timestamp_samples,
-            arrival_us,
+            arrival_us: self.drained.us,
+            read_us,
             samples,
         };
         if self.packets.push(packet).is_err() {
@@ -727,7 +785,7 @@ pub fn serve<B: AudioBackend>(
             peers: [None; 2],
             dropped: 0,
             heard: now,
-            drained_us: age_clock_us(&clock),
+            drained: Moment::now(&clock),
             refreshed: now,
             control: output,
         };
@@ -875,6 +933,7 @@ mod tests {
             route_gen,
             timestamp: n * 480,
             arrival_us: n * 10_000,
+            read_us: n * 10_000,
             samples: [value; 480],
         }
     }
@@ -882,7 +941,7 @@ mod tests {
     fn callback(playout: &mut Playout, after_us: u64) -> [f32; 512] {
         let mut out = [0.; 512];
         let now = playout.shared.callback_us.load(Ordering::Relaxed) + after_us;
-        playout.pull_at(now, &mut out);
+        playout.pull_at(now, false, &mut out);
         out
     }
     /// Punctual callbacks.
@@ -985,6 +1044,7 @@ mod tests {
             for n in n {
                 let mut packet = packet(3, n, value);
                 packet.arrival_us = age_clock_us(&clock);
+                packet.read_us = packet.arrival_us;
                 ring.push(packet).ok().unwrap();
             }
         };
@@ -1101,8 +1161,10 @@ mod tests {
         };
         let secret = crate::proto::crypto::Secret::new([5; 32]);
         let (packets, ring) = RingBuffer::new(RING);
+        let clock = FakeClock::default();
         let receiving = Receiving {
-            clock: FakeClock::default(),
+            drained: Moment::now(&clock),
+            clock,
             endpoints: classes.iter().map(bind).collect(),
             discover: Arc::new(|_| Ok(vec![])),
             overlay: vec![],
@@ -1113,14 +1175,16 @@ mod tests {
             peers: [None; 2],
             dropped: 0,
             heard: now_ms(),
-            drained_us: 0,
             refreshed: now_ms(),
             control: vec![],
         };
         (receiving, ring, Session::new(&secret, 9, true, now_ms()))
     }
-    fn datagram(studio: &mut Session, path_id: u8, n: u64) -> [u8; AUDIO_SIZE] {
+    fn datagram(studio: &mut Session, path_id: u8, n: u64, value: i16) -> [u8; AUDIO_SIZE] {
         let mut packet = [0; AUDIO_SIZE];
+        for sample in packet[HEADER..AUDIO_SIZE - TAG].as_chunks_mut::<2>().0 {
+            *sample = value.to_le_bytes();
+        }
         let header = Header {
             flags: AUDIO,
             codec: PCM,
@@ -1141,7 +1205,7 @@ mod tests {
         let (_waker, wakeup) = waker().unwrap();
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut send = |receiving: &Receiving<_, _>, n| {
-            let packet = datagram(&mut studio, LAN, n);
+            let packet = datagram(&mut studio, LAN, n, 0);
             socket.send_to(&packet, address).unwrap();
             wait(&receiving.endpoints, &wakeup, Duration::from_secs(1)).unwrap();
         };
@@ -1183,7 +1247,7 @@ mod tests {
                     if sleep {
                         clock.sleep_ns(SLEEP_NS);
                     }
-                    let packet = datagram(&mut studio, path, n);
+                    let packet = datagram(&mut studio, path, n, 0);
                     buffer[..packet.len()].copy_from_slice(&packet);
                     Ok((packet.len(), studio_address))
                 })
@@ -1214,6 +1278,219 @@ mod tests {
         assert_eq!(receiving.dropped, 4);
         drain(&mut receiving, &[lan(8), None, None]);
         assert_eq!(timestamps(), [8]);
+    }
+    /// Both halves of a sink on one clock, driven step by step without sockets or threads.
+    struct Rig {
+        clock: FakeClock,
+        receiving: Receiving<Vec<u8>, FakeClock>,
+        playout: Playout,
+        studio: Session,
+    }
+    impl Rig {
+        fn new() -> Self {
+            let (receiving, ring, studio) = receiving(&[Class::Lan]);
+            let clock = receiving.clock.clone();
+            let playout = Playout::new(LAN, ring, Arc::clone(&receiving.shared), clock.clone());
+            Self {
+                clock,
+                receiving,
+                playout,
+                studio,
+            }
+        }
+        /// Read the socket empty while `frames` are waiting in it.
+        fn drain(&mut self, mut frames: std::ops::Range<u64>, value: i16) {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+            let studio = &mut self.studio;
+            self.receiving
+                .drain(|_, buffer| {
+                    let n = frames.next().ok_or(io::ErrorKind::WouldBlock)?;
+                    let packet = datagram(studio, LAN, n, value);
+                    buffer[..packet.len()].copy_from_slice(&packet);
+                    Ok((packet.len(), address))
+                })
+                .unwrap();
+        }
+        fn pull(&mut self) -> [f32; BLOCK] {
+            let mut out = [0.; BLOCK];
+            self.playout.pull_now(&mut out);
+            out
+        }
+        fn silent(&mut self) -> bool {
+            self.pull().iter().all(|x| *x == 0.)
+        }
+        /// Healthy playback of frames 0 to 9, one every 10 ms.
+        fn playing() -> Self {
+            let mut rig = Self::new();
+            for n in 0..10 {
+                rig.clock.advance_ns(10_000_000);
+                rig.drain(n..n + 1, 8192);
+                rig.pull();
+            }
+            assert!(rig.pull().iter().all(|x| (x - 0.25).abs() < 1e-3));
+            assert!(rig.playout.buffer.depth_samples() > 0);
+            rig
+        }
+        /// Nothing old is left anywhere, and audio that arrives from now on plays.
+        fn assert_only_new_audio_plays(&mut self) {
+            for _ in 0..20 {
+                self.clock.advance_ns(10_000_000);
+                self.drain(0..0, 0);
+                assert!(self.silent(), "played old audio");
+            }
+            let mut heard = vec![];
+            for n in 100..110 {
+                self.clock.advance_ns(10_000_000);
+                self.drain(n..n + 1, -8192);
+                heard.extend(self.pull());
+            }
+            assert!(heard.iter().all(|x| *x < 1e-3), "played old audio");
+            assert!(heard.iter().any(|x| (x + 0.25).abs() < 1e-3));
+        }
+    }
+    const SHORT_NS: u64 = 230_000_000;
+    /// Too short to expire anything by itself, but long enough for the route to move.
+    #[test]
+    fn a_short_sleep_makes_queued_datagrams_stale() {
+        let mut rig = Rig::playing();
+        rig.clock.sleep_ns(SHORT_NS);
+        // These arrived before the sleep. The fence that followed them was lost.
+        rig.drain(10..16, 8192);
+        assert_eq!(rig.receiving.dropped, 6);
+        rig.clock.advance_ns(340_000_000 - SHORT_NS);
+        assert!(rig.silent(), "played old audio");
+        rig.assert_only_new_audio_plays();
+    }
+    /// The same when only this process stood still. Nothing tells how long the datagrams
+    /// waited, so they count as being as old as they can be.
+    #[test]
+    fn a_short_pause_does_not_restart_expiry() {
+        let mut rig = Rig::playing();
+        rig.clock.advance_ns(SHORT_NS);
+        rig.drain(10..16, 8192);
+        rig.clock.advance_ns(340_000_000 - SHORT_NS);
+        assert!(rig.silent(), "played old audio");
+        rig.assert_only_new_audio_plays();
+    }
+    /// The first callback after a short sleep finds old audio in the block in progress, in
+    /// the jitter buffer and in the ring, and more reaches the ring afterwards.
+    #[test]
+    fn a_short_sleep_silences_playback_at_once() {
+        let mut rig = Rig::playing();
+        rig.drain(10..13, 8192);
+        // The receiver had already read this one when the system went to sleep.
+        let mut late = packet(1, 13, 8192);
+        late.arrival_us = age_clock_us(&rig.clock);
+        rig.clock.sleep_ns(SHORT_NS);
+        assert!(rig.silent(), "played old audio");
+        assert_eq!(rig.playout.buffer.depth_samples(), 0);
+        rig.receiving.packets.push(late).ok().unwrap();
+        rig.assert_only_new_audio_plays();
+    }
+    /// The first socket was read empty just before a short sleep, which then ended while the
+    /// second one was being read. What the first one received until then is stale.
+    #[test]
+    fn a_short_sleep_between_sockets_is_not_forgotten() {
+        let (mut receiving, mut ring, mut studio) = receiving(&[Class::Lan, Class::Overlay]);
+        let clock = receiving.clock.clone();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let mut calls = 0;
+        receiving
+            .drain(|_, _| {
+                calls += 1;
+                if calls == 2 {
+                    clock.sleep_ns(SHORT_NS);
+                }
+                Err(io::ErrorKind::WouldBlock.into())
+            })
+            .unwrap();
+        for (n, played) in [(0, false), (1, true)] {
+            let mut queued = Some(datagram(&mut studio, LAN, n, 0));
+            receiving
+                .drain(|_, buffer| {
+                    let packet = queued.take().ok_or(io::ErrorKind::WouldBlock)?;
+                    buffer[..packet.len()].copy_from_slice(&packet);
+                    Ok((packet.len(), address))
+                })
+                .unwrap();
+            assert_eq!(ring.pop().is_ok(), played);
+        }
+    }
+    /// Idle wakeups of the receiver move the earliest arrival, but are no network jitter.
+    #[test]
+    fn conservative_arrival_does_not_inflate_the_jitter_buffer() {
+        let mut rig = Rig::new();
+        for n in 0..200 {
+            rig.clock.advance_ns(9_000_000);
+            if n % 2 == 0 {
+                rig.drain(0..0, 0);
+            }
+            rig.clock.advance_ns(1_000_000);
+            rig.drain(n..n + 1, 8192);
+            rig.pull();
+        }
+        assert!(rig.playout.buffer.jitter_us < 1.);
+        assert_eq!(rig.playout.buffer.target_frames(), 3);
+    }
+    /// Every reading takes a while, as when the thread is preempted between two of them.
+    struct SlowClock(FakeClock, std::cell::Cell<u64>);
+    impl SlowClock {
+        fn pause(&self) {
+            // 0 to 30 ms in no simple order.
+            let random = (self.1.get() * 1_103_515_245 + 12_345) % (1 << 31);
+            self.1.set(random);
+            self.0.advance_ns((random >> 16) % 31 * 1_000_000);
+        }
+    }
+    impl Clock for SlowClock {
+        fn now_ns(&self) -> u64 {
+            self.pause();
+            self.0.now_ns()
+        }
+        fn continuous_ns(&self) -> u64 {
+            self.pause();
+            self.0.continuous_ns()
+        }
+    }
+    #[test]
+    fn only_a_sleep_counts_as_a_sleep() {
+        let clock = SlowClock(FakeClock::default(), 0.into());
+        let mut last = Moment::now(&clock);
+        for round in 0..50 {
+            for _ in 0..100 {
+                let now = Moment::now(&clock).following(&last);
+                assert!(!now.slept_since(&last), "false alarm in round {round}");
+                last = now;
+            }
+            clock.0.sleep_ns(SHORT_NS);
+            let now = Moment::now(&clock).following(&last);
+            assert!(now.slept_since(&last), "missed the sleep in round {round}");
+            last = now;
+        }
+        // One shorter than the pauses is noticed as soon as a reading is exact enough, if
+        // there was such a reading before it, too.
+        for round in 0..50 {
+            for _ in 0..100 {
+                last = Moment::now(&clock).following(&last);
+            }
+            clock.0.sleep_ns(20_000_000);
+            let noticed = (0..100).any(|_| {
+                let now = Moment::now(&clock).following(&last);
+                let slept = now.slept_since(&last);
+                last = now;
+                slept
+            });
+            assert!(noticed, "missed the short sleep in round {round}");
+        }
+
+        // The real clocks are not read together, either.
+        let clock = MachClock::new();
+        let mut last = Moment::now(&clock);
+        for _ in 0..100_000 {
+            let now = Moment::now(&clock).following(&last);
+            assert!(!now.slept_since(&last));
+            last = now;
+        }
     }
     #[test]
     fn lock_is_exclusive() {
