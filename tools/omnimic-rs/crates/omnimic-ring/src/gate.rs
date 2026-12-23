@@ -182,9 +182,9 @@ impl GateEngine {
             CLOSED => ((seen >> STATE_BITS).wrapping_add(1) << STATE_BITS) | CLOSED,
             _ => return true,
         };
-        let closed =
-            self.gate
-                .compare_exchange(seen, target, Ordering::AcqRel, Ordering::Acquire);
+        let closed = self
+            .gate
+            .compare_exchange(seen, target, Ordering::AcqRel, Ordering::Acquire);
         if closed.is_ok() && seen & STATE == OPEN {
             self.closes.fetch_add(1, Ordering::Relaxed);
         }
