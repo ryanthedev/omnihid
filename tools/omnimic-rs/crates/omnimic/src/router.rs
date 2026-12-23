@@ -21,7 +21,9 @@ use crate::{
     net::{Discover, Waker, now_ms, overlay_v4, waker},
     sink::{RingDriverBridge, attach_ring_writer, find_omnimic_driver},
     state::{Routing, Snapshot},
-    transport::{Launch, LocalHandoff, Log, Pcm, REKEY_AFTER_MS, Remote, RoundTrips, Transport, lock},
+    transport::{
+        Launch, LocalHandoff, Log, Pcm, REKEY_AFTER_MS, Remote, RoundTrips, Transport, lock,
+    },
 };
 use omnimic_ring::{OMNIMIC_UID, RingWriter};
 use rtrb::{Consumer, Producer, RingBuffer};

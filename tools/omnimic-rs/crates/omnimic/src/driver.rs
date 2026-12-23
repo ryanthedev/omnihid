@@ -165,9 +165,12 @@ fn normalize_macho_for_hash(bytes: &[u8]) -> Vec<u8> {
             return bytes.to_vec();
         }
         let cmd = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        let cmdsize =
-            u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]])
-                as usize;
+        let cmdsize = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]) as usize;
         if cmdsize < 8 || off.checked_add(cmdsize).is_none_or(|end| end > cmds_end) {
             return bytes.to_vec();
         }
@@ -1452,7 +1455,8 @@ pub fn apply_root(
                     if backup_bundle.exists() {
                         let failed_copy = tx_backup.join("failed-candidate.driver");
                         if let Err(e) = fs::rename(&backup_bundle, &failed_copy) {
-                            rollback_errors.push(format!("failed to quarantine failed candidate: {e}"));
+                            rollback_errors
+                                .push(format!("failed to quarantine failed candidate: {e}"));
                         }
                     }
                     if !paths.hal_bundle.join("Contents/MacOS/OmniMic").is_file()
@@ -1778,13 +1782,9 @@ mod tests {
         };
 
         // Fail HAL verification -> must auto-rollback to old-driver.
-        let err = apply_root(
-            &ops,
-            &candidate,
-            false,
-            &paths,
-            &|| Err("driver missing".into()),
-        )
+        let err = apply_root(&ops, &candidate, false, &paths, &|| {
+            Err("driver missing".into())
+        })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(
@@ -1821,7 +1821,10 @@ mod tests {
                 found_backup = true;
             }
         }
-        assert!(found_backup, "expected transaction-specific backup of old-driver");
+        assert!(
+            found_backup,
+            "expected transaction-specific backup of old-driver"
+        );
     }
 
     fn synthetic_macho(code: &[u8], sig_blob: &[u8], linkedit_vmsize: u64) -> Vec<u8> {
@@ -1941,7 +1944,10 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let msg = err.to_string();
         assert!(msg.contains("driver install --allow-adhoc"), "{msg}");
-        assert!(!msg.contains("apply-root"), "must not reference a dropped tempdir: {msg}");
+        assert!(
+            !msg.contains("apply-root"),
+            "must not reference a dropped tempdir: {msg}"
+        );
     }
 
     #[test]
@@ -2080,7 +2086,11 @@ mod tests {
             .filter_map(|c| c.args.last().cloned())
             .collect();
         // Verify SHA-256 + --version verification of staged installer and apply-root using staged binary.
-        assert!(ssh_cmds.iter().any(|c| c.contains("shasum -a 256") && c.contains("--version")));
+        assert!(
+            ssh_cmds
+                .iter()
+                .any(|c| c.contains("shasum -a 256") && c.contains("--version"))
+        );
         let apply = ssh_cmds
             .iter()
             .find(|c| c.contains("apply-root"))
@@ -2158,11 +2168,11 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("symlink"), "{err}");
         // Staging directory must have been cleaned up on failure.
-        let leftover: Vec<_> = fs::read_dir(&stage_dir)
-            .into_iter()
-            .flatten()
-            .collect();
-        assert!(leftover.is_empty(), "expected stage dir cleanup, found {leftover:?}");
+        let leftover: Vec<_> = fs::read_dir(&stage_dir).into_iter().flatten().collect();
+        assert!(
+            leftover.is_empty(),
+            "expected stage dir cleanup, found {leftover:?}"
+        );
     }
 
     #[test]
@@ -2265,11 +2275,14 @@ mod tests {
             timing: Timing::default(),
             say: &say,
         };
-        let err = apply_root(&ops2, &cand_v2, false, &paths, &|| Err("unhealthy".into()))
-            .unwrap_err();
+        let err =
+            apply_root(&ops2, &cand_v2, false, &paths, &|| Err("unhealthy".into())).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("rollback failed"), "{msg}");
-        assert!(msg.contains("rollback coreaudiod kickstart failed"), "{msg}");
+        assert!(
+            msg.contains("rollback coreaudiod kickstart failed"),
+            "{msg}"
+        );
         // Previous v3 bundle must still have been restored to HAL.
         assert_eq!(
             fs::read(installed.join("Contents/MacOS/OmniMic")).unwrap(),
