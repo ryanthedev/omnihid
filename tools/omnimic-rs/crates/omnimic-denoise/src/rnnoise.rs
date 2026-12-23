@@ -69,6 +69,14 @@ impl RnnoiseProcessor {
     pub fn metrics(&self) -> DenoiserMetrics {
         self.timings.snapshot(self.metrics.clone())
     }
+    pub fn health(&self) -> DenoiserHealth {
+        DenoiserHealth {
+            missed_deadlines: self.metrics.missed_deadlines,
+            overloads: self.metrics.overloads,
+            worker_restarts: self.metrics.worker_restarts,
+            faulted: self.metrics.faulted,
+        }
+    }
 }
 impl AudioProcessor for RnnoiseProcessor {
     fn prepare(&mut self, spec: StreamSpec) -> Result<(), PrepareError> {

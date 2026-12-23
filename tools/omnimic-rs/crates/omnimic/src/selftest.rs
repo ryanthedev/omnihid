@@ -5,7 +5,9 @@
 use crate::{
     audio::hal::HalBackend,
     config::{Config, LocalMode},
-    control, driver,
+    control,
+    denoise::{Denoiser, DenoiserConfig, DenoiserKind},
+    driver,
     dsp::{
         BLOCK, Frame, RATE,
         pipeline::{Pipeline, Settings},
@@ -197,6 +199,102 @@ fn speech(n: usize) -> f32 {
     let envelope = 0.55 - 0.45 * (std::f64::consts::TAU * 4. * t).cos();
     (0.25 * wave * envelope) as f32
 }
+/// Verify a denoiser passes the route-generation privacy wipe contract and reports
+/// accurate end-to-end pipeline latency.
+pub fn denoiser_contract(settings: Settings, denoiser: DenoiserConfig) -> Result<(), String> {
+    let kind = denoiser.kind;
+    // 1. Verify reported latency accuracy with an impulse through a unity-gain pipeline.
+    let mut latency_pipe = Pipeline::with_processor(
+        Settings::default(),
+        Denoiser::new(denoiser).map_err(|e| format!("{kind:?}: {e}"))?,
+    )
+    .map_err(|e| format!("{kind:?}: {e}"))?;
+    let reported_latency = latency_pipe.latency_frames();
+    let expected_latency = match kind {
+        DenoiserKind::Off => latency_pipe.limiter().latency_frames(),
+        DenoiserKind::Rnnoise => BLOCK + latency_pipe.limiter().latency_frames(),
+        DenoiserKind::Dfn3 => 4 * BLOCK + latency_pipe.limiter().latency_frames(),
+    };
+    if reported_latency != expected_latency {
+        return Err(format!(
+            "{kind:?}: reported latency {reported_latency} != expected {expected_latency}"
+        ));
+    }
+    let total_hops = (19 + reported_latency).div_ceil(BLOCK) + 2;
+    let mut impulse_audio = vec![0.0_f32; total_hops * BLOCK];
+    impulse_audio[19] = 0.8;
+    for hop in impulse_audio.as_chunks_mut::<BLOCK>().0 {
+        latency_pipe.process(hop);
+        if let Denoiser::Dfn3(worker) = latency_pipe.processor() {
+            worker
+                .wait_offline()
+                .map_err(|e| format!("{kind:?} latency wait: {e}"))?;
+        }
+    }
+    let (peak_idx, peak_val) = impulse_audio
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .ok_or_else(|| format!("{kind:?}: empty impulse buffer"))?;
+    if peak_idx != 19 + reported_latency || peak_val.abs() <= 0.001 {
+        return Err(format!(
+            "{kind:?}: impulse peak at {peak_idx} (val {peak_val}) != expected {}",
+            19 + reported_latency
+        ));
+    }
+    let health = latency_pipe.processor().health();
+    if health.faulted || health.missed_deadlines != 0 {
+        return Err(format!("{kind:?}: unhealthy during latency check: {health:?}"));
+    }
+
+    // 2. Verify route-generation privacy wipe under the caller's `settings`: loud audio on
+    // route_gen=1 must produce exact zero leakage after bumping to route_gen=2.
+    let mut pipeline = Pipeline::with_processor(
+        settings,
+        Denoiser::new(denoiser).map_err(|e| format!("{kind:?}: {e}"))?,
+    )
+    .map_err(|e| format!("{kind:?}: {e}"))?;
+    if pipeline.latency_frames() != reported_latency {
+        return Err(format!("{kind:?}: latency mismatch under settings"));
+    }
+    for block in 0..8 {
+        let mut frame = Frame {
+            route_gen: 1,
+            pcm: std::array::from_fn(|i| speech(block * BLOCK + i)),
+            ..Frame::default()
+        };
+        pipeline.process_frame(&mut frame);
+        if let Denoiser::Dfn3(worker) = pipeline.processor() {
+            worker
+                .wait_offline()
+                .map_err(|e| format!("{kind:?} route 1 wait: {e}"))?;
+        }
+    }
+    for hop in 0..8 {
+        let mut frame = Frame {
+            route_gen: 2,
+            pcm: [0.0; BLOCK],
+            ..Frame::default()
+        };
+        pipeline.process_frame(&mut frame);
+        if let Denoiser::Dfn3(worker) = pipeline.processor() {
+            worker
+                .wait_offline()
+                .map_err(|e| format!("{kind:?} route 2 wait: {e}"))?;
+        }
+        if frame.pcm.iter().any(|x| x.to_bits() != 0) {
+            return Err(format!(
+                "{kind:?}: audio crossed the route_gen fence on hop {hop}"
+            ));
+        }
+    }
+    let health = pipeline.processor().health();
+    if health.faulted || health.missed_deadlines != 0 {
+        return Err(format!("{kind:?}: unhealthy after route_gen wipe: {health:?}"));
+    }
+    Ok(())
+}
+
 /// Check the processing chain with the configured settings, without any device: speech
 /// passes undamaged, silence stays silent, and a new route never hears the previous one.
 pub fn dsp_contract(settings: Settings) -> Result<(), String> {
@@ -236,6 +334,15 @@ pub fn dsp_contract(settings: Settings) -> Result<(), String> {
         if run(2, &|_| 0.) != [0.; BLOCK] {
             return Err("silence is not silent".into());
         }
+    }
+    for kind in [DenoiserKind::Rnnoise, DenoiserKind::Dfn3] {
+        denoiser_contract(
+            settings,
+            DenoiserConfig {
+                kind,
+                ..Default::default()
+            },
+        )?;
     }
     Ok(())
 }

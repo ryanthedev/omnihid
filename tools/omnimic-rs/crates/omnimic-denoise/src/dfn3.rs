@@ -247,6 +247,14 @@ impl AsyncDfn3Processor {
         metrics.overloads += self.shared.dropped.load(Relaxed);
         self.shared.timings.snapshot(metrics)
     }
+    pub fn health(&self) -> DenoiserHealth {
+        DenoiserHealth {
+            missed_deadlines: self.metrics.missed_deadlines,
+            overloads: self.metrics.overloads + self.shared.dropped.load(Relaxed),
+            worker_restarts: self.metrics.worker_restarts,
+            faulted: self.metrics.faulted || self.shared.failed.load(Acquire),
+        }
+    }
     // Snapshot once. A single cursor update discards the obsolete prefix,
     // never chasing a producer or consuming this hop's early result.
     fn previous(&mut self, epoch: u64) -> Option<Hop> {

@@ -5,7 +5,7 @@ mod metrics;
 mod rnnoise;
 pub mod wav;
 pub use dfn3::AsyncDfn3Processor;
-pub use metrics::DenoiserMetrics;
+pub use metrics::{DenoiserHealth, DenoiserMetrics};
 use omnimic_dsp::{
     BLOCK, RATE,
     processor::{AudioProcessor, Bypass, PrepareError, StreamSpec},
@@ -97,6 +97,14 @@ impl Denoiser {
             Self::Off(_) => Default::default(),
             Self::Rnnoise(p) => p.metrics(),
             Self::Dfn3(p) => p.metrics(),
+        }
+    }
+    /// Allocation-free real-time health snapshot.
+    pub fn health(&self) -> DenoiserHealth {
+        match self {
+            Self::Off(_) => DenoiserHealth::default(),
+            Self::Rnnoise(p) => p.health(),
+            Self::Dfn3(p) => p.health(),
         }
     }
     fn processor(&mut self) -> &mut dyn AudioProcessor {

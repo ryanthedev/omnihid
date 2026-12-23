@@ -11,6 +11,7 @@ pub mod log_tail;
 pub mod logger;
 pub mod net;
 pub mod ops;
+pub mod process;
 pub mod router;
 pub mod selftest;
 pub mod sink;
@@ -22,5 +23,6 @@ pub mod transport;
 
 // Workspace components available to the daemon and integration tests.
 pub use omnimic_audio as audio;
+pub use omnimic_denoise as denoise;
 pub use omnimic_dsp as dsp;
 pub use omnimic_proto as proto;

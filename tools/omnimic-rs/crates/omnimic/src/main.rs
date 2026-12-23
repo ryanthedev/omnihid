@@ -17,7 +17,7 @@ fn embedded_plist() {
             .any(|p| p == ["sectname __info_plist", "segname __TEXT"])
     );
 }
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use omnimic::{
     alloc_count::Counting,
     audio::{
@@ -26,9 +26,12 @@ use omnimic::{
         tcc::{REQUEST_TIMEOUT, authorization_status, request_access},
     },
     bench,
-    config::{self, Config},
-    control, deploy, devices, diag, driver, install, net,
+    config::{self, Config, DenoiserKind},
+    control,
+    denoise::DenoiserConfig,
+    deploy, devices, diag, driver, install, net,
     ops::{self, Layout, Ops, System, Timing},
+    process,
     router::{self, Router},
     selftest::{self, Wiring},
     sink,
@@ -45,6 +48,22 @@ use std::{
 /// The DSP path must not use the heap, and `omnimic bench --offline` proves it.
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DenoiserArg {
+    Off,
+    Rnnoise,
+    Dfn3,
+}
+impl From<DenoiserArg> for DenoiserKind {
+    fn from(arg: DenoiserArg) -> Self {
+        match arg {
+            DenoiserArg::Off => Self::Off,
+            DenoiserArg::Rnnoise => Self::Rnnoise,
+            DenoiserArg::Dfn3 => Self::Dfn3,
+        }
+    }
+}
 
 /// Routes the microphone to whichever Mac OmniHID is controlling.
 #[derive(Parser)]
@@ -106,9 +125,56 @@ enum Cmd {
         /// Measure only processing time and heap use, without any remote.
         #[arg(long, conflicts_with = "duration")]
         offline: bool,
+        /// Denoiser mode to benchmark with --offline (defaults to config.json).
+        #[arg(long, value_enum, requires = "offline")]
+        denoiser: Option<DenoiserArg>,
         /// Seconds to watch the running router.
         #[arg(long, value_name = "SECS", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=3600))]
         duration: u64,
+    },
+    /// Process a WAV file offline through the DSP chain, or render an A/B suite.
+    Process {
+        /// Input 48 kHz mono or stereo WAV file.
+        input: PathBuf,
+        /// Output mono float32 WAV file (optional when --ab-dir is set).
+        #[arg(required_unless_present = "ab_dir")]
+        output: Option<PathBuf>,
+        /// Denoiser mode (defaults to config.json).
+        #[arg(long, value_enum)]
+        denoiser: Option<DenoiserArg>,
+        /// DFN3 attenuation limit in dB (0..=60) or "unlimited".
+        #[arg(long, value_name = "DB|unlimited", value_parser = process::parse_attenuation_limit)]
+        attenuation_limit_db: Option<process::AttenuationLimit>,
+        /// Wet/dry mix in 0..=1.
+        #[arg(long, value_name = "0..1")]
+        mix: Option<f64>,
+        /// Output gain in dB (-12..=18).
+        #[arg(long, value_name = "DB", allow_hyphen_values = true)]
+        gain_db: Option<f64>,
+        /// High-pass filter cutoff in Hz (0 or 20..=300).
+        #[arg(long, value_name = "HZ")]
+        hpf_hz: Option<f64>,
+        /// Limiter ceiling in dBFS (-6..=-0.1).
+        #[arg(long, value_name = "DB", allow_hyphen_values = true)]
+        ceiling_dbfs: Option<f64>,
+        /// Render latency-compensated off.wav, rnnoise.wav, dfn3.wav, and report.json here.
+        #[arg(long, value_name = "DIR")]
+        ab_dir: Option<PathBuf>,
+        /// Print machine-readable JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure the live denoiser in config.json.
+    Denoiser {
+        /// Denoiser mode.
+        #[arg(value_enum)]
+        mode: DenoiserArg,
+        /// DFN3 attenuation limit in dB (0..=60) or "unlimited".
+        #[arg(long, value_name = "DB|unlimited", value_parser = process::parse_attenuation_limit)]
+        attenuation_limit_db: Option<process::AttenuationLimit>,
+        /// Wet/dry mix in 0..=1.
+        #[arg(long, value_name = "0..1")]
+        mix: Option<f64>,
     },
     /// Build, inspect, install, or uninstall the OmniMic.driver CoreAudio HAL plug-in.
     Driver {
@@ -311,15 +377,28 @@ fn serve(dir: &Path, args: SinkArgs) -> io::Result<()> {
     Ok(())
 }
 /// Measure, print, and tell whether the result is acceptable.
-fn bench(layout: &Layout, offline: bool, duration: u64) -> io::Result<bool> {
+fn bench(
+    layout: &Layout,
+    offline: bool,
+    denoiser: Option<DenoiserArg>,
+    duration: u64,
+) -> io::Result<bool> {
     let mut out = io::stdout();
     if offline {
-        let config = Config::load_optional(&layout.config())?.unwrap_or_default();
-        let result = bench::offline((&config.dsp).into(), 20_000);
+        let mut config = Config::load_optional(&layout.config())?.unwrap_or_default();
+        if let Some(d) = denoiser {
+            config.dsp.denoiser = d.into();
+        }
+        let denoiser_cfg = DenoiserConfig::from(&config.dsp);
+        let result = bench::offline_with_denoiser((&config.dsp).into(), denoiser_cfg, 20_000)?;
         if cfg!(debug_assertions) {
             writeln!(out, "debug build: times are not representative")?;
         }
-        writeln!(out, "ns/frame {}  (a frame is 10 ms)", result.ns_per_frame)?;
+        writeln!(
+            out,
+            "denoiser {}  ns/frame {}  (a frame is 10 ms)",
+            config.dsp.denoiser, result.ns_per_frame
+        )?;
         match result.heap_calls {
             Some(calls) => writeln!(out, "heap calls {calls}")?,
             None => writeln!(out, "heap calls were not counted")?,
@@ -331,6 +410,52 @@ fn bench(layout: &Layout, offline: bool, duration: u64) -> io::Result<bool> {
         writeln!(out, "{name}\n{}", quality.report())?;
     }
     Ok(!remotes.is_empty() && remotes.values().all(bench::Quality::answered))
+}
+
+fn set_denoiser(
+    layout: &Layout,
+    mode: DenoiserArg,
+    attenuation_limit_db: Option<process::AttenuationLimit>,
+    mix: Option<f64>,
+) -> io::Result<()> {
+    let path = layout.config();
+    let mut config = Config::load_optional(&path)?.unwrap_or_default();
+    config.dsp.denoiser = mode.into();
+    if let Some(atten) = attenuation_limit_db {
+        config.dsp.attenuation_limit_db = atten.0;
+    }
+    if let Some(m) = mix {
+        config.dsp.mix = m;
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    config.save(&path)?;
+    let atten_str = config
+        .dsp
+        .attenuation_limit_db
+        .map_or_else(|| "unlimited".to_string(), |v| format!("{v:.1} dB"));
+    let running = control::request(&layout.socket(), "status")
+        .ok()
+        .is_some_and(|v| v.get("error").is_none());
+    if running {
+        println!(
+            "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2}); router is running — restart with `omnimic stop && omnimic start` to apply",
+            path.display(),
+            config.dsp.denoiser,
+            atten_str,
+            config.dsp.mix
+        );
+    } else {
+        println!(
+            "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2})",
+            path.display(),
+            config.dsp.denoiser,
+            atten_str,
+            config.dsp.mix
+        );
+    }
+    Ok(())
 }
 /// The commands that change or examine the installation.
 fn operate(command: Cmd, layout: &Layout) -> io::Result<ExitCode> {
@@ -379,8 +504,12 @@ fn operate(command: Cmd, layout: &Layout) -> io::Result<ExitCode> {
             let checks = diag::diagnose(&ops, &running()?, authorization_status());
             return Ok(done(diag::report(&ops, &checks)));
         }
-        Cmd::Bench { offline, duration } => {
-            return bench(layout, offline, duration).map(done);
+        Cmd::Bench {
+            offline,
+            denoiser,
+            duration,
+        } => {
+            return bench(layout, offline, denoiser, duration).map(done);
         }
         Cmd::Driver { action } => {
             let is_tty = io::stdin().is_terminal();
@@ -509,6 +638,48 @@ fn execute(command: Cmd) -> io::Result<ExitCode> {
             config::migrate(&layout.config())?;
             return Ok(ExitCode::SUCCESS);
         }
+        Cmd::Process {
+            input,
+            output,
+            denoiser,
+            attenuation_limit_db,
+            mix,
+            gain_db,
+            hpf_hz,
+            ceiling_dbfs,
+            ab_dir,
+            json,
+        } => {
+            let base = Config::load_optional(&layout.config())?
+                .map(|c| c.dsp)
+                .unwrap_or_default();
+            let overrides = process::Overrides {
+                denoiser: denoiser.map(Into::into),
+                attenuation_limit_db: attenuation_limit_db.map(|a| a.0),
+                mix,
+                gain_db,
+                hpf_hz,
+                limiter_ceiling_dbfs: ceiling_dbfs,
+            };
+            let dsp = overrides.apply(base)?;
+            let rendered = process::run_cli(
+                &input,
+                output.as_ref(),
+                ab_dir.as_ref(),
+                &dsp,
+                json,
+            )?;
+            println!("{rendered}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        Cmd::Denoiser {
+            mode,
+            attenuation_limit_db,
+            mix,
+        } => {
+            set_denoiser(&layout, mode, attenuation_limit_db, mix)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         operation @ (Cmd::Deploy(_)
         | Cmd::Install(_)
         | Cmd::Uninstall
@@ -564,7 +735,17 @@ mod tests {
             "omnimic doctor",
             "omnimic bench",
             "omnimic bench --offline",
+            "omnimic bench --offline --denoiser off",
+            "omnimic bench --offline --denoiser rnnoise",
+            "omnimic bench --offline --denoiser dfn3",
             "omnimic bench --duration 5",
+            "omnimic process in.wav out.wav",
+            "omnimic process in.wav out.wav --denoiser dfn3 --attenuation-limit-db unlimited --mix 0.8 --gain-db -3 --hpf-hz 80 --ceiling-dbfs -1.5 --json",
+            "omnimic process in.wav --ab-dir /tmp/ab",
+            "omnimic denoiser off",
+            "omnimic denoiser rnnoise --mix 0.7",
+            "omnimic denoiser dfn3 --attenuation-limit-db 12 --mix 1.0",
+            "omnimic denoiser dfn3 --attenuation-limit-db unlimited",
         ] {
             assert!(accepts(args), "{args}");
         }
@@ -574,7 +755,11 @@ mod tests {
             "omnimic sink --udp --probe-input 3",
             "omnimic sink --probe-input 0",
             "omnimic bench --offline --duration 5",
+            "omnimic bench --denoiser rnnoise",
             "omnimic bench --duration 0",
+            "omnimic process in.wav",
+            "omnimic denoiser invalid",
+            "omnimic denoiser dfn3 --attenuation-limit-db 99",
         ] {
             assert!(!accepts(args), "{args}");
         }

@@ -2,6 +2,7 @@
 use crate::{
     alloc_count::heap_calls,
     control,
+    denoise::{Denoiser, DenoiserConfig, warm_rnnoise_thread},
     dsp::{
         BLOCK, Frame,
         dither::Dither,
@@ -58,7 +59,22 @@ pub struct Offline {
 }
 /// Time what the DSP thread does with each 10 ms frame.
 pub fn offline(settings: Settings, frames: u32) -> Offline {
-    let (mut pipeline, meter) = (Pipeline::new(settings), Meter::new());
+    offline_with_denoiser(settings, DenoiserConfig::default(), frames)
+        .expect("bypass denoiser always prepares")
+}
+
+/// Time what the DSP thread does with each 10 ms frame for a specific denoiser configuration.
+pub fn offline_with_denoiser(
+    settings: Settings,
+    denoiser: DenoiserConfig,
+    frames: u32,
+) -> io::Result<Offline> {
+    let processor = Denoiser::new(denoiser).map_err(io::Error::other)?;
+    let mut pipeline = Pipeline::with_processor(settings, processor).map_err(io::Error::other)?;
+    if matches!(pipeline.processor(), Denoiser::Rnnoise(_)) {
+        warm_rnnoise_thread();
+    }
+    let meter = Meter::new();
     let (mut noise, mut dither) = (Dither::new(7), Dither::new(1));
     let (mut frame, mut pcm) = (Frame::default(), [0_i16; BLOCK]);
     let mut times = Vec::with_capacity(frames as usize);
@@ -71,16 +87,17 @@ pub fn offline(settings: Settings, frames: u32) -> Offline {
             frame.route_gen = n / 500;
             let start = Instant::now();
             pipeline.process_frame(&mut frame);
+            let _health = std::hint::black_box(pipeline.processor().health());
             meter.update(&frame.pcm, pipeline.limiter().is_active());
             dither.process(&frame.pcm, &mut pcm);
             times.push(start.elapsed().as_nanos() as f64);
             std::hint::black_box(&pcm);
         }
     });
-    Offline {
+    Ok(Offline {
         ns_per_frame: Percentiles::of(times).expect("at least one frame"),
         heap_calls,
-    }
+    })
 }
 
 #[derive(Debug, Deserialize)]

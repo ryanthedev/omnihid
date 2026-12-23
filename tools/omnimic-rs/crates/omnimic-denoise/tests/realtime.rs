@@ -64,11 +64,37 @@ fn all_modes_are_realtime_safe() {
                 input[0] = f32::NAN;
                 input[1] = f32::INFINITY;
                 processor.process(&mut input);
+                let _health = std::hint::black_box(processor.health());
                 assert!(input.iter().all(|x| x.is_finite()));
                 if n % 4 == 0 {
                     processor.reset();
                 }
             }
         });
+    }
+}
+
+#[test]
+fn health_accessor_is_zero_alloc() {
+    for kind in [DenoiserKind::Off, DenoiserKind::Rnnoise, DenoiserKind::Dfn3] {
+        let mut processor = Denoiser::new(DenoiserConfig {
+            kind,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut hop = [0.1; BLOCK];
+        processor.process(&mut hop);
+        if let Denoiser::Dfn3(worker) = &processor {
+            worker.wait_offline().unwrap();
+        }
+        let mut health = DenoiserHealth::default();
+        no_alloc(|| {
+            health = processor.health();
+        });
+        let metrics = processor.metrics();
+        assert_eq!(health.missed_deadlines, metrics.missed_deadlines);
+        assert_eq!(health.overloads, metrics.overloads);
+        assert_eq!(health.worker_restarts, metrics.worker_restarts);
+        assert_eq!(health.faulted, metrics.faulted);
     }
 }

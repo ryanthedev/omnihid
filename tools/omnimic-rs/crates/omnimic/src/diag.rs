@@ -248,6 +248,46 @@ fn remote_checks(ops: &Ops<'_>, config: &Config, alias: &str, version: &str) -> 
     };
     vec![parity, device]
 }
+fn dsp_budget_check(config: &Config, status: Option<&Value>) -> Check {
+    let name = "denoiser & DSP budget";
+    let Some(s) = status else {
+        return Check::warn(
+            name,
+            format!(
+                "router not running (configured denoiser={})",
+                config.dsp.denoiser.as_str()
+            ),
+            "run omnimic start, then omnimic diag",
+        );
+    };
+    let denoiser = s["denoiser"]
+        .as_str()
+        .unwrap_or_else(|| config.dsp.denoiser.as_str());
+    let p50 = s["dsp_us_p50"].as_u64().unwrap_or(0);
+    let p95 = s["dsp_us_p95"].as_u64().unwrap_or(0);
+    let max = s["dsp_us_max"].as_u64().unwrap_or(0);
+    let overloads = s["dsp_overloads"].as_u64().unwrap_or(0);
+    let missed = s["denoiser_missed_deadlines"].as_u64().unwrap_or(0);
+    let fault = s["denoiser_fault"].as_bool().unwrap_or(false);
+    let detail = format!(
+        "denoiser {denoiser}  p50 {p50} us  p95 {p95} us  max {max} us  overloads {overloads}  missed {missed}  fault {fault}"
+    );
+    if fault || p95 >= 8_500 {
+        Check::fail(
+            name,
+            detail,
+            "switch to a lighter denoiser (e.g. `omnimic denoiser rnnoise` or `off`) and check CPU load",
+        )
+    } else if p95 > 5_000 || overloads > 0 {
+        Check::warn(
+            name,
+            detail,
+            "monitor DSP headroom or switch to a lighter denoiser (`omnimic denoiser rnnoise`)",
+        )
+    } else {
+        Check::ok(name, detail)
+    }
+}
 fn studio_virtual_mic_check(config: &Config, status: Option<&Value>) -> Check {
     let name = "studio virtual mic";
     if config.privacy.local_mode == LocalMode::Off {
@@ -394,6 +434,7 @@ pub fn diagnose(ops: &Ops<'_>, running: &Path, own: MicAuthorization) -> Vec<Che
     let Some(config) = config else {
         return checks;
     };
+    checks.push(dsp_budget_check(&config, status.as_ref()));
     checks.push(studio_virtual_mic_check(&config, status.as_ref()));
     checks.push(serial_log_check(Path::new(&config.log_path)));
     if let Some(error) = status.as_ref().and_then(|s| s["slot_log_error"].as_str()) {
@@ -442,4 +483,83 @@ pub fn report(ops: &Ops<'_>, checks: &[Check]) -> bool {
     let (failed, warned) = (count(Verdict::Fail), count(Verdict::Warn));
     ops.say(format!("{failed} failed, {warned} warnings"));
     failed == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dsp_budget_check_verdicts() {
+        let cfg = Config::default();
+        assert_eq!(dsp_budget_check(&cfg, None).verdict, Verdict::Warn);
+
+        let ok = json!({
+            "denoiser": "dfn3",
+            "dsp_us_p50": 1200,
+            "dsp_us_p95": 5000,
+            "dsp_us_max": 6000,
+            "dsp_overloads": 0,
+            "denoiser_missed_deadlines": 0,
+            "denoiser_fault": false,
+        });
+        assert_eq!(dsp_budget_check(&cfg, Some(&ok)).verdict, Verdict::Ok);
+
+        let warn_p95 = json!({
+            "denoiser": "dfn3",
+            "dsp_us_p50": 3000,
+            "dsp_us_p95": 5001,
+            "dsp_us_max": 7000,
+            "dsp_overloads": 0,
+            "denoiser_missed_deadlines": 0,
+            "denoiser_fault": false,
+        });
+        assert_eq!(
+            dsp_budget_check(&cfg, Some(&warn_p95)).verdict,
+            Verdict::Warn
+        );
+
+        let warn_overload = json!({
+            "denoiser": "dfn3",
+            "dsp_us_p50": 1000,
+            "dsp_us_p95": 2000,
+            "dsp_us_max": 8200,
+            "dsp_overloads": 1,
+            "denoiser_missed_deadlines": 0,
+            "denoiser_fault": false,
+        });
+        assert_eq!(
+            dsp_budget_check(&cfg, Some(&warn_overload)).verdict,
+            Verdict::Warn
+        );
+
+        let fail_p95 = json!({
+            "denoiser": "dfn3",
+            "dsp_us_p50": 4000,
+            "dsp_us_p95": 8500,
+            "dsp_us_max": 9000,
+            "dsp_overloads": 0,
+            "denoiser_missed_deadlines": 0,
+            "denoiser_fault": false,
+        });
+        assert_eq!(
+            dsp_budget_check(&cfg, Some(&fail_p95)).verdict,
+            Verdict::Fail
+        );
+
+        let fail_fault = json!({
+            "denoiser": "dfn3",
+            "dsp_us_p50": 500,
+            "dsp_us_p95": 1000,
+            "dsp_us_max": 1200,
+            "dsp_overloads": 0,
+            "denoiser_missed_deadlines": 1,
+            "denoiser_fault": true,
+        });
+        assert_eq!(
+            dsp_budget_check(&cfg, Some(&fail_fault)).verdict,
+            Verdict::Fail
+        );
+    }
 }

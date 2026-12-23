@@ -19,6 +19,10 @@ fn migration() {
     assert_eq!(c.remote_sink.unwrap(), "~/.local/bin/omnimic-sink");
     assert!(c.network.prefer_lan);
     assert_eq!(c.dsp.limiter_ceiling_dbfs, -1.);
+    assert_eq!(c.dsp.denoiser, DenoiserKind::Off);
+    assert_eq!(c.dsp.attenuation_limit_db, Some(15.0));
+    assert_eq!(c.dsp.mix, 1.0);
+    assert_eq!(c.dsp.overload_policy, OverloadPolicy::Silence);
     assert_eq!(c.logging.max_bytes, 5 * 1024 * 1024);
     assert_eq!(c.logging.max_files, 3);
     assert_eq!(c.logging.dedup_window_secs, 30);
@@ -44,6 +48,14 @@ fn invalid_config() {
         r#""dsp":{"hpf_hz":301}"#,
         r#""dsp":{"limiter_ceiling_dbfs":0}"#,
         r#""dsp":{"limiter_ceiling_dbfs":-7}"#,
+        r#""dsp":{"denoiser":"bogus"}"#,
+        r#""dsp":{"attenuation_limit_db":-0.1}"#,
+        r#""dsp":{"attenuation_limit_db":60.1}"#,
+        r#""dsp":{"attenuation_limit_db":1e400}"#,
+        r#""dsp":{"mix":-0.01}"#,
+        r#""dsp":{"mix":1.01}"#,
+        r#""dsp":{"mix":1e400}"#,
+        r#""dsp":{"overload_policy":"drop"}"#,
     ] {
         assert!(
             serde_json::from_str::<Config>(&format!("{{{body}}}")).is_err(),
@@ -528,4 +540,35 @@ fn status_includes_driver_local_and_sink_backend_fields() {
         "{text}"
     );
     assert!(text.contains("backend shm_driver"), "{text}");
+}
+
+#[test]
+fn dsp_config_parses_all_denoiser_options_and_status_exposes_telemetry() {
+    let cfg: Config = serde_json::from_str(
+        r#"{"dsp":{"denoiser":"dfn3","attenuation_limit_db":null,"mix":0.75,"overload_policy":"delayed_dry"}}"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.dsp.denoiser, DenoiserKind::Dfn3);
+    assert_eq!(cfg.dsp.attenuation_limit_db, None);
+    assert_eq!(cfg.dsp.mix, 0.75);
+    assert_eq!(cfg.dsp.overload_policy, OverloadPolicy::DelayedDry);
+
+    let dir = tempdir().unwrap();
+    let control = Control::new(cfg, dir.path().join("state.json")).unwrap();
+    let status = control.status();
+    assert_eq!(status["denoiser"], "dfn3");
+    assert!(status["attenuation_limit_db"].is_null());
+    assert_eq!(status["mix"], 0.75);
+    assert_eq!(status["dsp_us_p50"], 0);
+    assert_eq!(status["dsp_us_p95"], 0);
+    assert_eq!(status["dsp_us_max"], 0);
+    assert_eq!(status["dsp_overloads"], 0);
+    assert_eq!(status["denoiser_missed_deadlines"], 0);
+    assert_eq!(status["denoiser_fault"], false);
+
+    let text = pretty(&status);
+    assert!(
+        text.contains("dsp denoiser dfn3  attenuation_limit_db -  mix 0.8  us p50/p95/max 0/0/0  overloads 0  missed 0  fault false"),
+        "{text}"
+    );
 }

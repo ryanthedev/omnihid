@@ -168,16 +168,23 @@ impl Control {
             Switching { from, to, .. } => json!({"state":"switching","from":from,"to":to}),
         };
         let s = self.routing.load();
-        let (capture, remotes, local) = match &self.live {
+        let (capture, remotes, local, dsp) = match &self.live {
             Some(live) => (
                 live.capture_json(),
                 live.remotes_json(),
                 Some(live.local_status()),
+                live.dsp_status(),
             ),
             None => (
                 json!({"running":false,"input_device":self.config.input_device}),
                 json!({}),
                 None,
+                crate::router::DspStatus {
+                    denoiser: self.config.dsp.denoiser,
+                    attenuation_limit_db: self.config.dsp.attenuation_limit_db,
+                    mix: self.config.dsp.mix,
+                    ..Default::default()
+                },
             ),
         };
         let connected: Vec<_> = remotes
@@ -209,6 +216,15 @@ impl Control {
         "driver_clients":driver_clients,
         "local_mode":local_mode,
         "local_active":local_active,
+        "denoiser":dsp.denoiser,
+        "attenuation_limit_db":dsp.attenuation_limit_db,
+        "mix":dsp.mix,
+        "dsp_us_p50":dsp.dsp_us_p50,
+        "dsp_us_p95":dsp.dsp_us_p95,
+        "dsp_us_max":dsp.dsp_us_max,
+        "dsp_overloads":dsp.dsp_overloads,
+        "denoiser_missed_deadlines":dsp.denoiser_missed_deadlines,
+        "denoiser_fault":dsp.denoiser_fault,
         "capture":capture,
         "remotes":remotes
         })
@@ -314,6 +330,20 @@ pub fn pretty(status: &Value) -> String {
             text(&status["local_active"]),
             text(&status["driver_installed"]),
             text(&status["driver_clients"]),
+        );
+    }
+    if status.get("denoiser").is_some() {
+        out += &format!(
+            "\ndsp denoiser {}  attenuation_limit_db {}  mix {}  us p50/p95/max {}/{}/{}  overloads {}  missed {}  fault {}",
+            text(&status["denoiser"]),
+            text(&status["attenuation_limit_db"]),
+            text(&status["mix"]),
+            text(&status["dsp_us_p50"]),
+            text(&status["dsp_us_p95"]),
+            text(&status["dsp_us_max"]),
+            text(&status["dsp_overloads"]),
+            text(&status["denoiser_missed_deadlines"]),
+            text(&status["denoiser_fault"]),
         );
     }
     for (name, r) in status["remotes"].as_object().into_iter().flatten() {

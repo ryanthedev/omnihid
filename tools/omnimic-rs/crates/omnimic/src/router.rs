@@ -7,13 +7,15 @@ use crate::{
         rt::{Qos, set_qos, set_time_constraint},
         supervisor::{CaptureConfig, DeviceSelector, State, Stats, Supervisor},
     },
-    config::{Config, LocalMode},
+    config::{Config, DenoiserKind, Dsp as DspConfig, LocalMode},
     control::{Control, answer, bind},
+    denoise::{Denoiser, DenoiserConfig, DenoiserHealth, warm_rnnoise_thread},
     dsp::{
         BLOCK, Frame, FrameFlags, RATE,
         dither::Dither,
         meter::Meter,
         pipeline::{Pipeline, Settings},
+        processor::PrepareError,
         resample::Resampler,
     },
     log_tail::LogTail,
@@ -35,7 +37,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -58,6 +60,12 @@ const LOCAL_PERIOD_NS: u64 = 5_000_000;
 const LOCAL_TARGET_SAMPLES: usize = 600;
 const LOCAL_FIFO_CAP: usize = 4096;
 const LOCAL_MAX_FILL: usize = 1920;
+/// Fixed-capacity capture-timestamp FIFO (supports >= 10 hops / 100 ms, zero-alloc).
+const TIMESTAMP_FIFO_CAP: usize = 16;
+/// Lock-free DSP step duration ring size.
+const DSP_RING_LEN: usize = 256;
+/// Frame processing time threshold (us) counted as a DSP overload.
+const DSP_OVERLOAD_US: u64 = 8_000;
 
 /// Whether Studio's local virtual mic should be active under `mode`.
 pub fn local_is_active(mode: LocalMode, local_slot: Option<u8>, route: Snapshot) -> bool {
@@ -97,6 +105,90 @@ impl LocalEnergy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DspStatus {
+    pub denoiser: DenoiserKind,
+    pub attenuation_limit_db: Option<f64>,
+    pub mix: f64,
+    pub dsp_us_p50: u64,
+    pub dsp_us_p95: u64,
+    pub dsp_us_max: u64,
+    pub dsp_overloads: u64,
+    pub denoiser_missed_deadlines: u64,
+    pub denoiser_fault: bool,
+}
+
+struct DspTelemetry {
+    denoiser: DenoiserKind,
+    attenuation_limit_db: Option<f64>,
+    mix: f64,
+    samples: [AtomicU32; DSP_RING_LEN],
+    count: AtomicU64,
+    dsp_overloads: AtomicU64,
+    denoiser_missed_deadlines: AtomicU64,
+    denoiser_fault: AtomicBool,
+}
+impl DspTelemetry {
+    fn new(dsp: &DspConfig) -> Self {
+        Self {
+            denoiser: dsp.denoiser,
+            attenuation_limit_db: dsp.attenuation_limit_db,
+            mix: dsp.mix,
+            samples: [const { AtomicU32::new(0) }; DSP_RING_LEN],
+            count: AtomicU64::new(0),
+            dsp_overloads: AtomicU64::new(0),
+            denoiser_missed_deadlines: AtomicU64::new(0),
+            denoiser_fault: AtomicBool::new(false),
+        }
+    }
+    fn record(&self, elapsed_us: u32, health: Option<DenoiserHealth>, prev_overloads: &mut u64) {
+        let n = self.count.load(Ordering::Relaxed);
+        self.samples[(n as usize) % DSP_RING_LEN].store(elapsed_us, Ordering::Relaxed);
+        self.count.store(n.wrapping_add(1), Ordering::Release);
+        let mut overload_delta = 0_u64;
+        if let Some(h) = health {
+            let h_delta = h.overloads.saturating_sub(*prev_overloads);
+            *prev_overloads = h.overloads;
+            overload_delta += h_delta;
+            self.denoiser_missed_deadlines
+                .store(h.missed_deadlines, Ordering::Relaxed);
+            self.denoiser_fault.store(h.faulted, Ordering::Relaxed);
+        }
+        if u64::from(elapsed_us) > DSP_OVERLOAD_US && overload_delta == 0 {
+            overload_delta = 1;
+        }
+        if overload_delta > 0 {
+            self.dsp_overloads
+                .fetch_add(overload_delta, Ordering::Relaxed);
+        }
+    }
+    fn snapshot(&self) -> DspStatus {
+        let count = self.count.load(Ordering::Acquire) as usize;
+        let (p50, p95, max) = if count == 0 {
+            (0, 0, 0)
+        } else {
+            let start = count.saturating_sub(DSP_RING_LEN);
+            let mut vals: Vec<u32> = (start..count)
+                .map(|i| self.samples[i % DSP_RING_LEN].load(Ordering::Relaxed))
+                .collect();
+            vals.sort_unstable();
+            let at = |p: usize| u64::from(vals[(vals.len() * p).div_ceil(100) - 1]);
+            (at(50), at(95), at(100))
+        };
+        DspStatus {
+            denoiser: self.denoiser,
+            attenuation_limit_db: self.attenuation_limit_db,
+            mix: self.mix,
+            dsp_us_p50: p50,
+            dsp_us_p95: p95,
+            dsp_us_max: max,
+            dsp_overloads: self.dsp_overloads.load(Ordering::Relaxed),
+            denoiser_missed_deadlines: self.denoiser_missed_deadlines.load(Ordering::Relaxed),
+            denoiser_fault: self.denoiser_fault.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Default)]
 struct CaptureStatus {
     state: Option<State>,
@@ -111,6 +203,7 @@ pub struct Live {
     shared: Arc<CaptureShared>,
     /// Level after processing, which is what remotes receive.
     output: Meter,
+    dsp: DspTelemetry,
     remotes: Vec<Arc<Remote>>,
     local: Mutex<LocalStatus>,
     local_energy: LocalEnergy,
@@ -154,6 +247,9 @@ impl Live {
     }
     pub fn local_status(&self) -> LocalStatus {
         lock(&self.local).clone()
+    }
+    pub fn dsp_status(&self) -> DspStatus {
+        self.dsp.snapshot()
     }
     pub fn local_energy(&self) -> (f64, u64) {
         self.local_energy.snapshot()
@@ -292,6 +388,8 @@ impl Router {
             _ => {}
         }
         let settings = Settings::from(&config.dsp);
+        let denoiser_config = DenoiserConfig::from(&config.dsp);
+        let dsp_telemetry = DspTelemetry::new(&config.dsp);
         let capture_config = CaptureConfig {
             input: config.input_device.clone().map(DeviceSelector::Name),
             allow_virtual_input: false,
@@ -317,11 +415,22 @@ impl Router {
         }
         let all: Vec<_> = remotes.iter().map(|(_, r)| Arc::clone(r)).collect();
         let (capture_io, reader, shared) = capture_channel();
+        // Prepare the capture DSP pipeline before starting capture or other threads,
+        // propagating PrepareError loudly rather than falling back to `off`.
+        let processed = if test_tone.is_none() {
+            Some(
+                Processed::new(reader, settings, denoiser_config)
+                    .map_err(|e| io::Error::other(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let live = Arc::new(Live {
             test_tone,
             capture: Mutex::default(),
             shared: Arc::clone(&shared),
             output: Meter::new(),
+            dsp: dsp_telemetry,
             remotes: all.clone(),
             local: Mutex::new(LocalStatus {
                 local_mode,
@@ -476,7 +585,7 @@ impl Router {
                         Supervisor::new(backend, clock, capture_config, capture_io, shared);
                     supervise(supervisor, &live, &stop, &log);
                 })?;
-                Source::Capture(Box::new(Processed::new(reader, settings)))
+                Source::Capture(Box::new(processed.expect("capture pipeline prepared")))
             }
         };
         let dsp = Dsp {
@@ -487,6 +596,7 @@ impl Router {
             outputs,
             local_output,
             dither: Dither::new(0x6f6d_6963),
+            prev_denoiser_overloads: 0,
         };
         router.spawn("dsp".into(), move || dsp.run(&stop, &log))?;
         Ok(router)
@@ -644,40 +754,93 @@ impl Tone {
         Some(frame)
     }
 }
+/// Fixed-capacity zero-alloc capture-timestamp FIFO for multi-hop DSP delay compensation.
+struct TimestampFifo {
+    buf: [u64; TIMESTAMP_FIFO_CAP],
+    head: usize,
+    len: usize,
+    window: usize,
+}
+impl TimestampFifo {
+    fn new(latency_frames: usize) -> Self {
+        let window = (latency_frames.div_ceil(BLOCK) + 1).clamp(1, TIMESTAMP_FIFO_CAP);
+        Self {
+            buf: [0; TIMESTAMP_FIFO_CAP],
+            head: 0,
+            len: 0,
+            window,
+        }
+    }
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+    fn push(&mut self, host_ns: u64) {
+        if self.len == self.window {
+            self.buf[self.head] = host_ns;
+            self.head = (self.head + 1) % self.window;
+        } else {
+            let idx = (self.head + self.len) % self.window;
+            self.buf[idx] = host_ns;
+            self.len += 1;
+        }
+    }
+    fn oldest_contributing(&self, host_ns: u64, delay_ns: u64) -> u64 {
+        let expected = host_ns.saturating_sub(delay_ns);
+        if self.len == 0 {
+            return expected;
+        }
+        let front = self.buf[self.head];
+        let age_ns = (self.len as u64 - 1) * FRAME_NS;
+        let oldest = if age_ns >= delay_ns {
+            front.saturating_add(age_ns - delay_ns)
+        } else {
+            front.saturating_sub(delay_ns - age_ns)
+        };
+        oldest.min(expected)
+    }
+}
+
 /// Microphone audio after processing, with the time at which it was captured.
 struct Processed {
     reader: CaptureReader,
-    pipeline: Pipeline,
-    /// When the oldest audio that `pipeline` still holds back was captured.
-    held_ns: Option<u64>,
+    pipeline: Pipeline<Denoiser>,
+    /// Fixed-capacity capture-timestamp FIFO covering `ceil(latency_frames / BLOCK) + 1` hops.
+    ts_fifo: TimestampFifo,
+    route_gen: Option<u32>,
 }
 impl Processed {
-    fn new(reader: CaptureReader, settings: Settings) -> Self {
-        Self {
+    fn new(
+        reader: CaptureReader,
+        settings: Settings,
+        denoiser: DenoiserConfig,
+    ) -> Result<Self, PrepareError> {
+        let processor = Denoiser::new(denoiser)?;
+        let pipeline = Pipeline::with_processor(settings, processor)?;
+        let ts_fifo = TimestampFifo::new(pipeline.latency_frames());
+        Ok(Self {
             reader,
-            pipeline: Pipeline::new(settings),
-            held_ns: None,
-        }
+            pipeline,
+            ts_fifo,
+            route_gen: None,
+        })
     }
     /// The next frame, and a time no later than when its oldest sample was captured.
     fn read(&mut self, now_ns: u64) -> Option<(Frame, u64)> {
         let mut frame = self.reader.read(now_ns)?;
-        // Audio from before an interruption must not come out after it. The sink may have
-        // been replaced in between, and the new one must not hear anything that old.
+        // Audio from before an interruption or route change must not come out after it.
         if frame.flags.contains(FrameFlags::DISCONTINUITY)
             || frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE)
+            || self.route_gen.replace(frame.route_gen) != Some(frame.route_gen)
         {
             self.pipeline.reset();
-            self.held_ns = None;
+            self.ts_fifo.clear();
         }
         // Resets all history first when the route generation changed.
         self.pipeline.process_frame(&mut frame);
         let delay_ns = self.pipeline.latency_frames() as u64 * 1_000_000_000 / u64::from(RATE);
-        // The frame starts with audio that processing held back. Capture times can jump
-        // without a flag, so remember when that audio was really captured.
-        let expected = frame.host_ns.saturating_sub(delay_ns);
-        let captured_ns = self.held_ns.map_or(expected, |held| held.min(expected));
-        self.held_ns = Some(expected + FRAME_NS);
+        self.ts_fifo.push(frame.host_ns);
+        let captured_ns = self.ts_fifo.oldest_contributing(frame.host_ns, delay_ns);
         Some((frame, captured_ns))
     }
 }
@@ -1101,9 +1264,15 @@ struct Dsp {
     outputs: Vec<Output>,
     local_output: Option<LocalShmOutput>,
     dither: Dither,
+    prev_denoiser_overloads: u64,
 }
 impl Dsp {
     fn run(mut self, stop: &AtomicBool, log: &Log) {
+        if let Source::Capture(capture) = &self.source
+            && matches!(capture.pipeline.processor(), Denoiser::Rnnoise(_))
+        {
+            warm_rnnoise_thread();
+        }
         let ms = Duration::from_millis;
         if let Err(e) =
             set_qos(Qos::UserInteractive).and_then(|()| set_time_constraint(ms(10), ms(3), ms(8)))
@@ -1118,15 +1287,22 @@ impl Dsp {
     }
     /// Process one frame. Returns false when none is due.
     fn step(&mut self, clock: &impl Clock) -> bool {
+        let start = Instant::now();
         let route_gen = self.routing.load().route_gen;
         // Read after the route, so that audio from before a change is always older.
         let now_ns = clock.now_ns();
         self.shared.set_route_gen(route_gen, now_ns);
-        let (next, limiting) = match &mut self.source {
-            Source::Tone(tone) => (tone.read(route_gen, now_ns).map(|f| (f, f.host_ns)), false),
+        let (next, limiting, health) = match &mut self.source {
+            Source::Tone(tone) => (
+                tone.read(route_gen, now_ns).map(|f| (f, f.host_ns)),
+                false,
+                None,
+            ),
             Source::Capture(capture) => {
                 let next = capture.read(now_ns);
-                (next, capture.pipeline.limiter().is_active())
+                let limiting = capture.pipeline.limiter().is_active();
+                let health = capture.pipeline.processor().health();
+                (next, limiting, Some(health))
             }
         };
         let Some((frame, captured_ns)) = next else {
@@ -1158,6 +1334,10 @@ impl Dsp {
                 output.waker.wake();
             }
         }
+        let elapsed_us = start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        self.live
+            .dsp
+            .record(elapsed_us, health, &mut self.prev_denoiser_overloads);
         true
     }
 }
@@ -1206,7 +1386,9 @@ mod tests {
             Output { slot, ring, waker }
         });
         let dsp = Dsp {
-            source: Source::Capture(Box::new(Processed::new(reader, Settings::default()))),
+            source: Source::Capture(Box::new(
+                Processed::new(reader, Settings::default(), DenoiserConfig::default()).unwrap(),
+            )),
             shared: Arc::clone(&shared),
             routing: Arc::clone(&routing),
             live: Arc::new(Live {
@@ -1214,6 +1396,7 @@ mod tests {
                 capture: Mutex::default(),
                 shared,
                 output: Meter::new(),
+                dsp: DspTelemetry::new(&DspConfig::default()),
                 remotes: vec![],
                 local: Mutex::default(),
                 local_energy: LocalEnergy::default(),
@@ -1221,6 +1404,7 @@ mod tests {
             outputs: outputs.into(),
             local_output: None,
             dither: Dither::new(1),
+            prev_denoiser_overloads: 0,
         };
         (io, dsp, routing, consumers)
     }
@@ -1713,5 +1897,94 @@ mod tests {
             fenced_gen > active_gen,
             "expected fence generation {fenced_gen} > {active_gen}"
         );
+    }
+
+    #[test]
+    fn timestamp_fifo_propagates_oldest_sample_across_multihop_gaps() {
+        // DFN3 = 4 * 480 + 240 = 2160 frames = 45 ms (5 hops).
+        let delay_frames = 4 * BLOCK + 240;
+        let delay_ns = delay_frames as u64 * 1_000_000_000 / u64::from(RATE);
+        let mut fifo = TimestampFifo::new(delay_frames);
+        assert!(fifo.window == 6 && TIMESTAMP_FIFO_CAP >= 11);
+
+        // Frame 0 at 1000 ms, then an unmarked 20 ms gap before frame 1 at 1020 ms.
+        fifo.push(1000 * MS);
+        assert_eq!(fifo.oldest_contributing(1000 * MS, delay_ns), 955 * MS);
+        for (i, t) in [1020, 1030, 1040, 1050].into_iter().enumerate() {
+            fifo.push(t * MS);
+            let got = fifo.oldest_contributing(t * MS, delay_ns);
+            // Oldest contributing sample is still bounded by frame 0 (1000 ms).
+            assert!(got <= 1000 * MS, "step {i}: {got}");
+        }
+        // Frame 5 at 1060 ms still carries the trailing 5 ms of frame 0 (1005..1010 ms).
+        fifo.push(1060 * MS);
+        assert_eq!(fifo.oldest_contributing(1060 * MS, delay_ns), 1005 * MS);
+        // Frame 6 at 1070 ms starts at frame 1's trailing 5 ms (1025..1030 ms).
+        fifo.push(1070 * MS);
+        assert_eq!(fifo.oldest_contributing(1070 * MS, delay_ns), 1025 * MS);
+
+        // Verify >= 10 hops (100 ms) capacity without truncation.
+        let ten_hop_frames = 10 * BLOCK;
+        let ten_hop_ns = ten_hop_frames as u64 * 1_000_000_000 / u64::from(RATE);
+        let mut big = TimestampFifo::new(ten_hop_frames);
+        assert_eq!(big.window, 11);
+        big.push(1000 * MS);
+        for n in 1..=10 {
+            let t = (1020 + (n - 1) * 10) * MS;
+            big.push(t);
+        }
+        assert_eq!(big.oldest_contributing(1110 * MS, ten_hop_ns), 1000 * MS);
+    }
+
+    #[test]
+    fn processed_propagates_prepare_error_instead_of_falling_back() {
+        let (_io, reader, _shared) = capture_channel();
+        let bad = DenoiserConfig {
+            kind: crate::denoise::DenoiserKind::Dfn3,
+            mix: 2.0,
+            ..Default::default()
+        };
+        assert!(Processed::new(reader, Settings::default(), bad).is_err());
+    }
+
+    #[test]
+    fn dsp_telemetry_computes_percentiles_and_tracks_overloads_and_faults() {
+        let mut dsp_cfg = DspConfig::default();
+        dsp_cfg.denoiser = DenoiserKind::Dfn3;
+        dsp_cfg.attenuation_limit_db = Some(12.0);
+        dsp_cfg.mix = 0.8;
+        let telemetry = DspTelemetry::new(&dsp_cfg);
+        let mut prev_overloads = 0;
+
+        for us in 1..=200_u32 {
+            telemetry.record(us * 10, None, &mut prev_overloads);
+        }
+        let s = telemetry.snapshot();
+        assert_eq!(s.denoiser, DenoiserKind::Dfn3);
+        assert_eq!(s.attenuation_limit_db, Some(12.0));
+        assert_eq!(s.mix, 0.8);
+        assert_eq!((s.dsp_us_p50, s.dsp_us_p95, s.dsp_us_max), (1000, 1900, 2000));
+        assert_eq!(s.dsp_overloads, 0);
+        assert!(!s.denoiser_fault);
+
+        // Exceeding 8_000 us increments dsp_overloads.
+        telemetry.record(8_500, None, &mut prev_overloads);
+        assert_eq!(telemetry.snapshot().dsp_overloads, 1);
+
+        // Denoiser health reports missed deadline, overload, and fault.
+        telemetry.record(
+            500,
+            Some(DenoiserHealth {
+                missed_deadlines: 3,
+                overloads: 2,
+                worker_restarts: 1,
+                faulted: true,
+            }),
+            &mut prev_overloads,
+        );
+        let s2 = telemetry.snapshot();
+        assert_eq!(s2.dsp_overloads, 3);
+        assert_eq!(s2.denoiser_missed_deadlines, 3);
+        assert!(s2.denoiser_fault);
     }
 }

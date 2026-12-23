@@ -132,12 +132,74 @@ impl Config {
             result => result.map(Some),
         }
     }
+    /// Validate and atomically persist the config file.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.dsp.validate().map_err(io::Error::other)?;
+        crate::state::atomic_json(path, self)
+    }
 }
 pub fn migrate(path: &Path) -> io::Result<()> {
     let config = Config::load(path)?;
     crate::state::atomic_json(path, &config)
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoiserKind {
+    #[default]
+    Off,
+    Rnnoise,
+    Dfn3,
+}
+impl DenoiserKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Rnnoise => "rnnoise",
+            Self::Dfn3 => "dfn3",
+        }
+    }
+}
+impl std::fmt::Display for DenoiserKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl From<DenoiserKind> for crate::denoise::DenoiserKind {
+    fn from(kind: DenoiserKind) -> Self {
+        match kind {
+            DenoiserKind::Off => Self::Off,
+            DenoiserKind::Rnnoise => Self::Rnnoise,
+            DenoiserKind::Dfn3 => Self::Dfn3,
+        }
+    }
+}
+impl From<crate::denoise::DenoiserKind> for DenoiserKind {
+    fn from(kind: crate::denoise::DenoiserKind) -> Self {
+        match kind {
+            crate::denoise::DenoiserKind::Off => Self::Off,
+            crate::denoise::DenoiserKind::Rnnoise => Self::Rnnoise,
+            crate::denoise::DenoiserKind::Dfn3 => Self::Dfn3,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverloadPolicy {
+    #[default]
+    Silence,
+    DelayedDry,
+}
+impl From<OverloadPolicy> for crate::denoise::OverloadPolicy {
+    fn from(policy: OverloadPolicy) -> Self {
+        match policy {
+            OverloadPolicy::Silence => Self::Silence,
+            OverloadPolicy::DelayedDry => Self::DelayedDry,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Dsp {
     #[serde(deserialize_with = "gain")]
@@ -146,6 +208,37 @@ pub struct Dsp {
     pub hpf_hz: f64,
     #[serde(deserialize_with = "ceiling")]
     pub limiter_ceiling_dbfs: f64,
+    pub denoiser: DenoiserKind,
+    #[serde(deserialize_with = "attenuation_limit")]
+    pub attenuation_limit_db: Option<f64>,
+    #[serde(deserialize_with = "mix")]
+    pub mix: f64,
+    pub overload_policy: OverloadPolicy,
+}
+impl Dsp {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.gain_db.is_finite() || !(-12.0..=18.0).contains(&self.gain_db) {
+            return Err("gain_db outside [-12,18]".into());
+        }
+        if !self.hpf_hz.is_finite() || (self.hpf_hz != 0. && !(20.0..=300.0).contains(&self.hpf_hz))
+        {
+            return Err("hpf_hz must be zero or 20..300".into());
+        }
+        if !self.limiter_ceiling_dbfs.is_finite()
+            || !(-6.0..=-0.1).contains(&self.limiter_ceiling_dbfs)
+        {
+            return Err("limiter_ceiling_dbfs outside [-6,-0.1]".into());
+        }
+        if let Some(db) = self.attenuation_limit_db
+            && (!db.is_finite() || !(0.0..=60.0).contains(&db))
+        {
+            return Err("attenuation_limit_db outside [0,60]".into());
+        }
+        if !self.mix.is_finite() || !(0.0..=1.0).contains(&self.mix) {
+            return Err("mix outside [0,1]".into());
+        }
+        Ok(())
+    }
 }
 impl From<&Dsp> for crate::dsp::pipeline::Settings {
     fn from(dsp: &Dsp) -> Self {
@@ -156,18 +249,32 @@ impl From<&Dsp> for crate::dsp::pipeline::Settings {
         }
     }
 }
+impl From<&Dsp> for crate::denoise::DenoiserConfig {
+    fn from(dsp: &Dsp) -> Self {
+        Self {
+            kind: dsp.denoiser.into(),
+            attenuation_limit_db: dsp.attenuation_limit_db.map(|x| x as f32),
+            mix: dsp.mix as f32,
+            overload_policy: dsp.overload_policy.into(),
+        }
+    }
+}
 impl Default for Dsp {
     fn default() -> Self {
         Self {
             gain_db: 0.,
             hpf_hz: 0.,
             limiter_ceiling_dbfs: -1.,
+            denoiser: DenoiserKind::Off,
+            attenuation_limit_db: Some(15.0),
+            mix: 1.0,
+            overload_policy: OverloadPolicy::Silence,
         }
     }
 }
 fn gain<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     let x = f64::deserialize(d)?;
-    if (-12.0..=18.0).contains(&x) {
+    if x.is_finite() && (-12.0..=18.0).contains(&x) {
         Ok(x)
     } else {
         Err(D::Error::custom("gain_db outside [-12,18]"))
@@ -175,7 +282,7 @@ fn gain<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
 }
 fn hpf<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     let x = f64::deserialize(d)?;
-    if x == 0. || (20.0..=300.0).contains(&x) {
+    if x.is_finite() && (x == 0. || (20.0..=300.0).contains(&x)) {
         Ok(x)
     } else {
         Err(D::Error::custom("hpf_hz must be zero or 20..300"))
@@ -183,10 +290,27 @@ fn hpf<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
 }
 fn ceiling<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     let x = f64::deserialize(d)?;
-    if (-6.0..=-0.1).contains(&x) {
+    if x.is_finite() && (-6.0..=-0.1).contains(&x) {
         Ok(x)
     } else {
         Err(D::Error::custom("limiter_ceiling_dbfs outside [-6,-0.1]"))
+    }
+}
+fn attenuation_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let x = Option::<f64>::deserialize(d)?;
+    if let Some(v) = x
+        && (!v.is_finite() || !(0.0..=60.0).contains(&v))
+    {
+        return Err(D::Error::custom("attenuation_limit_db outside [0,60]"));
+    }
+    Ok(x)
+}
+fn mix<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let x = f64::deserialize(d)?;
+    if x.is_finite() && (0.0..=1.0).contains(&x) {
+        Ok(x)
+    } else {
+        Err(D::Error::custom("mix outside [0,1]"))
     }
 }
 #[derive(Debug, Serialize, Deserialize)]

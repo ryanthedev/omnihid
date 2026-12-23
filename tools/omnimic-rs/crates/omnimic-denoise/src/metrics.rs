@@ -1,5 +1,14 @@
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
+/// Allocation-free snapshot safe to read on the real-time DSP thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DenoiserHealth {
+    pub missed_deadlines: u64,
+    pub overloads: u64,
+    pub worker_restarts: u64,
+    pub faulted: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DenoiserMetrics {
     pub infer_us_ring: Vec<u64>,
