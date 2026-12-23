@@ -15,7 +15,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -325,111 +325,121 @@ impl Default for ClientTable {
     }
 }
 
-/// Number of preallocated clock snapshot slots (must be a power of two).
-const CLOCK_SLOTS: usize = 8;
-const CLOCK_SLOT_MASK: usize = CLOCK_SLOTS.wrapping_sub(1);
-const CLOCK_MAX_LAG: u64 = (CLOCK_SLOTS as u64).wrapping_sub(1);
+/// Immutable clock anchor snapshot published atomically to the realtime IO thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockSnapshot {
+    pub anchor: u64,
+    pub seed: u64,
+}
 
-struct ClockSlot {
-    anchor_host_time: AtomicU64,
-    clock_seed: AtomicU64,
+/// Wait-free 2-epoch reader guard around an immutable `AtomicPtr<ClockSnapshot>`.
+///
+/// Writers (non-RT `StartIO`) allocate an immutable `ClockSnapshot`, swap `current`,
+/// and drain both epoch phases before freeing the previous snapshot. Readers (RT
+/// `GetZeroTimeStamp`) enter an epoch slot without looping or allocating, load `current`,
+/// copy the immutable `(anchor, seed)` by value, and exit the epoch slot.
+pub struct ClockSlot {
+    current: AtomicPtr<ClockSnapshot>,
+    epoch: AtomicU64,
+    active0: AtomicUsize,
+    active1: AtomicUsize,
+    write_lock: Mutex<u64>,
 }
 
 impl ClockSlot {
-    const fn new() -> Self {
-        Self {
-            anchor_host_time: AtomicU64::new(0),
-            clock_seed: AtomicU64::new(0),
-        }
-    }
-}
-
-/// Wait-free versioned multi-slot snapshot for `(anchor_host_time, clock_seed)`.
-///
-/// Writers are serialized off the IO thread by `write_lock`, write into `slots[next & MASK]`
-/// without touching the currently published slot, and then publish `next` with `SeqCst`.
-/// Readers load `g = published.load(Acquire)`, read `slots[g & MASK]`, and only retry
-/// (bounded) if the writer lapped `CLOCK_SLOTS - 1` full publications mid-read.
-pub struct ClockSnapshotRing {
-    slots: [ClockSlot; CLOCK_SLOTS],
-    published: AtomicU64,
-    write_lock: Mutex<()>,
-}
-
-impl ClockSnapshotRing {
     pub const fn new() -> Self {
         Self {
-            slots: [const { ClockSlot::new() }; CLOCK_SLOTS],
-            published: AtomicU64::new(0),
-            write_lock: Mutex::new(()),
+            current: AtomicPtr::new(null_mut()),
+            epoch: AtomicU64::new(0),
+            active0: AtomicUsize::new(0),
+            active1: AtomicUsize::new(0),
+            write_lock: Mutex::new(0),
         }
     }
 
-    /// Publish a new `(anchor, next_seed)` snapshot into the next ring slot.
+    fn drain_epoch_slot(&self, epoch: u64) {
+        let slot = if epoch & 1 == 0 {
+            &self.active0
+        } else {
+            &self.active1
+        };
+        while slot.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+            std::thread::yield_now();
+        }
+    }
+
+    fn publish_inner<F: FnOnce()>(&self, anchor: u64, on_before_swap: F) {
+        let mut last_seed = match self.write_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seed = last_seed.wrapping_add(1);
+        let boxed = Box::new(ClockSnapshot { anchor, seed });
+        on_before_swap();
+        *last_seed = seed;
+        let new_ptr = Box::into_raw(boxed);
+        let old_ptr = self.current.swap(new_ptr, Ordering::SeqCst);
+        if !old_ptr.is_null() {
+            // Drain both epoch parities so any reader that loaded either parity before
+            // `current.swap` has completed its read of `old_ptr`.
+            let e0 = self.epoch.fetch_add(1, Ordering::SeqCst);
+            self.drain_epoch_slot(e0);
+            let e1 = self.epoch.fetch_add(1, Ordering::SeqCst);
+            self.drain_epoch_slot(e1);
+            // SAFETY: `old_ptr` came from `Box::into_raw`, writers are serialized by
+            // `write_lock`, and both epoch slots have drained after `current` was swapped.
+            drop(unsafe { Box::from_raw(old_ptr) });
+        }
+    }
+
+    /// Publish a new immutable `(anchor, next_seed)` snapshot and retire the previous one.
     pub fn publish(&self, anchor: u64) {
-        let _guard = match self.write_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let cur = self.published.load(Ordering::Relaxed);
-        let next = cur.wrapping_add(1);
-        let idx = (next as usize) & CLOCK_SLOT_MASK;
-        if let Some(slot) = self.slots.get(idx) {
-            slot.anchor_host_time.store(anchor, Ordering::Relaxed);
-            slot.clock_seed.store(next, Ordering::Relaxed);
-        }
-        self.published.store(next, Ordering::SeqCst);
+        self.publish_inner(anchor, || {});
     }
 
-    /// Test hook that invokes `on_mid_write` after writing `anchor_host_time` into the
-    /// next slot but before writing `clock_seed` or advancing `published`.
+    /// Test hook that invokes `on_before_swap` after constructing the new `ClockSnapshot`
+    /// and before swapping `current`.
     #[cfg(test)]
-    pub(crate) fn publish_with_mid_hook<F: FnOnce()>(&self, anchor: u64, on_mid_write: F) {
-        let _guard = match self.write_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let cur = self.published.load(Ordering::Relaxed);
-        let next = cur.wrapping_add(1);
-        let idx = (next as usize) & CLOCK_SLOT_MASK;
-        if let Some(slot) = self.slots.get(idx) {
-            slot.anchor_host_time.store(anchor, Ordering::Relaxed);
-            on_mid_write();
-            slot.clock_seed.store(next, Ordering::Relaxed);
-        }
-        self.published.store(next, Ordering::SeqCst);
+    pub(crate) fn publish_with_mid_hook<F: FnOnce()>(&self, anchor: u64, on_before_swap: F) {
+        self.publish_inner(anchor, on_before_swap);
     }
 
-    /// Wait-free snapshot read on the realtime IO thread.
-    pub fn read(&self) -> (u64, u64) {
-        let mut g = self.published.load(Ordering::Acquire);
-        for _ in 0..CLOCK_SLOTS {
-            let idx = (g as usize) & CLOCK_SLOT_MASK;
-            if let Some(slot) = self.slots.get(idx) {
-                let anchor = slot.anchor_host_time.load(Ordering::Relaxed);
-                let seed = slot.clock_seed.load(Ordering::Relaxed);
-                fence(Ordering::Acquire);
-                let g2 = self.published.load(Ordering::Acquire);
-                if g2.wrapping_sub(g) < CLOCK_MAX_LAG {
-                    return (anchor, seed);
-                }
-                g = g2;
-            }
-        }
-        let idx = (g as usize) & CLOCK_SLOT_MASK;
-        match self.slots.get(idx) {
-            Some(slot) => (
-                slot.anchor_host_time.load(Ordering::Acquire),
-                slot.clock_seed.load(Ordering::Acquire),
-            ),
-            None => (0, 0),
-        }
+    /// Unconditionally coherent, wait-free, allocation-free snapshot read on the IO thread.
+    pub fn read(&self) -> ClockSnapshot {
+        let e = self.epoch.load(Ordering::Acquire);
+        let slot = if e & 1 == 0 {
+            &self.active0
+        } else {
+            &self.active1
+        };
+        slot.fetch_add(1, Ordering::SeqCst);
+        let ptr = self.current.load(Ordering::SeqCst);
+        let snapshot = if ptr.is_null() {
+            ClockSnapshot { anchor: 0, seed: 0 }
+        } else {
+            // SAFETY: `slot` is > 0 across this read, so any writer swapping out `ptr`
+            // must wait for `slot` to drain to 0 before freeing `ptr`.
+            unsafe { *ptr }
+        };
+        slot.fetch_sub(1, Ordering::Release);
+        snapshot
     }
 }
 
-impl Default for ClockSnapshotRing {
+impl Default for ClockSlot {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for ClockSlot {
+    fn drop(&mut self) {
+        let old_ptr = self.current.swap(null_mut(), Ordering::SeqCst);
+        if !old_ptr.is_null() {
+            // SAFETY: `&mut self` guarantees no readers hold a reference to `self`.
+            drop(unsafe { Box::from_raw(old_ptr) });
+        }
     }
 }
 
@@ -440,7 +450,7 @@ pub struct RtState {
     pub clients: ClientTable,
     pub clock: Box<dyn DriverClock>,
     pub timebase: Timebase,
-    pub clock_ring: ClockSnapshotRing,
+    pub clock_slot: ClockSlot,
     pub io_client_count: AtomicU32,
     pub last_session_id: AtomicU64,
     pub poisoned: AtomicBool,
@@ -456,7 +466,7 @@ impl RtState {
             clients: ClientTable::new(),
             clock,
             timebase,
-            clock_ring: ClockSnapshotRing::new(),
+            clock_slot: ClockSlot::new(),
             io_client_count: AtomicU32::new(0),
             last_session_id: AtomicU64::new(0),
             poisoned: AtomicBool::new(false),
@@ -485,11 +495,11 @@ impl RtState {
 
     /// Anchor the clock on `0 -> 1` client transition in `StartIO`.
     ///
-    /// Reads `DriverClock::absolute_ticks()` BEFORE mutating any snapshot slot so a panic
-    /// in the clock implementation cannot wedge publication or readers.
+    /// Reads `DriverClock::absolute_ticks()` BEFORE allocating or mutating any snapshot
+    /// so a panic in the clock implementation leaves the previous snapshot untouched.
     pub fn anchor_clock(&self) {
         let now = self.clock.absolute_ticks();
-        self.clock_ring.publish(now);
+        self.clock_slot.publish(now);
         self.gate.close();
     }
 
@@ -497,7 +507,7 @@ impl RtState {
     ///
     /// Returns `(sample_time, host_time, seed)`.
     pub fn get_zero_time_stamp(&self) -> (f64, u64, u64) {
-        let (anchor, seed) = self.clock_ring.read();
+        let ClockSnapshot { anchor, seed } = self.clock_slot.read();
         let now_ticks = self.clock.absolute_ticks();
         let elapsed_ticks = now_ticks.saturating_sub(anchor);
         let tpp = self.timebase.ticks_per_period();

@@ -1310,8 +1310,8 @@ fn multithreaded_get_zero_timestamp_do_io_and_ring_swap_stress() {
 fn ring_slot_concurrent_swaps_are_internally_serialized() {
     use crate::io::RingSlot;
     use omnimic_ring::RingReader;
-    use std::sync::Barrier;
-    use std::time::Duration;
+    use std::sync::{Barrier, mpsc};
+    use std::time::{Duration, Instant};
 
     struct StopOnDrop<'a>(&'a AtomicBool);
     impl Drop for StopOnDrop<'_> {
@@ -1329,6 +1329,15 @@ fn ring_slot_concurrent_swaps_are_internally_serialized() {
     let reader_a = RingReader::open_readonly(writer_a.name(), uid).expect("open ring A");
     assert!(slot.swap_and_retire(Some(Box::new(reader_a))).is_none());
 
+    // Prepare all fallible replacement shm resources BEFORE spawning threads so the
+    // barrier can never deadlock if shm setup fails.
+    let mut replacements = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let writer = RingWriter::create().expect("create replacement shm ring");
+        let reader = RingReader::open_readonly(writer.name(), uid).expect("open replacement ring");
+        replacements.push((writer, reader));
+    }
+
     let guard = slot.enter();
     assert_eq!(
         guard.ring().expect("ring A attached").session_id(),
@@ -1336,29 +1345,47 @@ fn ring_slot_concurrent_swaps_are_internally_serialized() {
     );
 
     let reclaimed_a = AtomicBool::new(false);
+    let (reclaimed_tx, reclaimed_rx) = mpsc::channel();
     let swaps_started = Barrier::new(3);
     thread::scope(|s| {
         let mut guard = Some(guard);
-        for _ in 0..2 {
-            s.spawn(|| {
-                let writer = RingWriter::create().expect("create replacement shm ring");
-                let reader =
-                    RingReader::open_readonly(writer.name(), uid).expect("open replacement ring");
+        for (_writer, reader) in replacements {
+            let reclaimed_tx = reclaimed_tx.clone();
+            let reclaimed_a = &reclaimed_a;
+            let swaps_started = &swaps_started;
+            let slot = &slot;
+            s.spawn(move || {
+                // Keep `_writer` alive for the duration of the swap.
+                let _keep_writer = _writer;
                 swaps_started.wait();
                 if let Some(old) = slot.swap_and_retire(Some(Box::new(reader)))
                     && old.session_id() == session_a
                 {
                     reclaimed_a.store(true, Ordering::Release);
+                    let _ = reclaimed_tx.send(());
                 }
             });
         }
+        drop(reclaimed_tx);
 
         swaps_started.wait();
-        // Give competing writers time to enter swap_and_retire and hit the epoch wait.
-        thread::sleep(Duration::from_millis(25));
+        // Wait deterministically until a competing writer has swapped `current` off ring A
+        // and is therefore blocked on the epoch wait for `guard` to drop.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while slot.enter().ring().map(|r| r.session_id()) == Some(session_a) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for competing writer to swap current off ring A"
+            );
+            thread::yield_now();
+        }
         assert!(
             !reclaimed_a.load(Ordering::Acquire),
             "ring A was reclaimed while reader guard was still held"
+        );
+        assert!(
+            reclaimed_rx.try_recv().is_err(),
+            "reclamation notification arrived while reader guard was still held"
         );
         // Guard still safely accesses ring A.
         assert_eq!(
@@ -1372,6 +1399,9 @@ fn ring_slot_concurrent_swaps_are_internally_serialized() {
         );
         // Dropping the guard unblocks reclamation.
         drop(guard.take());
+        reclaimed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ring A should be reclaimed promptly once reader guard drops");
     });
     assert!(
         reclaimed_a.load(Ordering::Acquire),
@@ -1491,6 +1521,7 @@ fn omrg_revalidates_heartbeat_before_commit() {
 fn concurrent_stop_start_and_get_zero_timestamp_never_observes_torn_snapshot() {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
 
     struct StopOnDrop<'a>(&'a AtomicBool);
     impl Drop for StopOnDrop<'_> {
@@ -1568,10 +1599,17 @@ fn concurrent_stop_start_and_get_zero_timestamp_never_observes_torn_snapshot() {
 
         start_barrier.wait();
         // Repeatedly StopIO -> advance clock by STEP -> StartIO so seed `k` always anchors at `k * STEP`.
-        for _ in 0..400 {
+        // Perform at least 400 transitions and continue up to a bounded deadline until readers
+        // have observed at least one concurrent seed transition.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut iterations = 0u32;
+        while iterations < 400
+            || (observed_transitions.load(Ordering::Acquire) == 0 && Instant::now() < deadline)
+        {
             assert_eq!(unsafe { (vt.StopIO)(driver.0, OBJ_DEVICE, 1) }, 0);
             clock.advance(STEP);
             assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+            iterations += 1;
             thread::yield_now();
         }
 
@@ -1592,6 +1630,16 @@ fn concurrent_stop_start_and_get_zero_timestamp_never_observes_torn_snapshot() {
 #[test]
 fn get_zero_timestamp_is_wait_free_when_writer_pauses_mid_publication() {
     use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ResumeOnDrop(Option<mpsc::Sender<()>>);
+    impl Drop for ResumeOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
 
     let clock = FakeClock::new(1, 1, 50_000);
     let driver = DriverGuard::new_with_clock(Arc::clone(&clock));
@@ -1602,18 +1650,23 @@ fn get_zero_timestamp_is_wait_free_when_writer_pauses_mid_publication() {
 
     let (paused_tx, paused_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
-    let clock_ring = &unsafe { &*driver.0.cast::<Driver>() }.rt.clock_ring;
+    let clock_slot = &unsafe { &*driver.0.cast::<Driver>() }.rt.clock_slot;
 
     thread::scope(|s| {
+        let mut resume_guard = ResumeOnDrop(Some(resume_tx));
         s.spawn(move || {
-            clock_ring.publish_with_mid_hook(99_000, || {
+            clock_slot.publish_with_mid_hook(99_000, || {
                 paused_tx.send(()).expect("signal mid-publication pause");
-                resume_rx.recv().expect("wait for resume signal");
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("wait for resume signal");
             });
         });
 
-        // Wait until the writer has written the new anchor into slot 2 and paused before publishing.
-        paused_rx.recv().expect("writer reached mid-publication");
+        // Wait until the writer has built the new ClockSnapshot and paused before swapping `current`.
+        paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer reached mid-publication");
 
         // Advance clock to 99_000 while writer is still paused mid-publication.
         clock.abs_ticks.store(99_000, Ordering::Release);
@@ -1636,7 +1689,9 @@ fn get_zero_timestamp_is_wait_free_when_writer_pauses_mid_publication() {
         assert_eq!(ht, 50_000);
         assert_eq!(st, 0.0);
 
-        resume_tx.send(()).expect("resume writer");
+        if let Some(tx) = resume_guard.0.take() {
+            tx.send(()).expect("resume writer");
+        }
     });
 
     // Once writer completes publication, GetZeroTimeStamp observes seed 2 at anchor 99_000.
