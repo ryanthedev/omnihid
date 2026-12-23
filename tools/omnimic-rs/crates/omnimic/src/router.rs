@@ -841,6 +841,7 @@ struct Processed {
     /// Fixed-capacity capture-timestamp FIFO covering `ceil(latency_frames / BLOCK) + 1` hops.
     ts_fifo: TimestampFifo,
     route_gen: Option<u32>,
+    last_capture_ns: Option<u64>,
 }
 impl Processed {
     fn new(
@@ -856,15 +857,22 @@ impl Processed {
             pipeline,
             ts_fifo,
             route_gen: None,
+            last_capture_ns: None,
         })
     }
     /// The next frame, and a time no later than when its oldest sample was captured.
     fn read(&mut self, now_ns: u64) -> Option<(Frame, u64)> {
         let mut frame = self.reader.read(now_ns)?;
-        // Audio from before an interruption or route change must not come out after it.
-        // Update `self.route_gen` unconditionally so flagged frames cannot trigger a second reset.
+        // Audio from before an interruption, route change, or backward clock jump must not
+        // come out after it. Update `self.route_gen` and `self.last_capture_ns` unconditionally
+        // so flagged frames cannot trigger a second reset.
         let route_changed = self.route_gen.replace(frame.route_gen) != Some(frame.route_gen);
+        let clock_jumped_back = self
+            .last_capture_ns
+            .replace(frame.host_ns)
+            .is_some_and(|prev| frame.host_ns < prev);
         if route_changed
+            || clock_jumped_back
             || frame.flags.contains(FrameFlags::DISCONTINUITY)
             || frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE)
         {
@@ -2345,11 +2353,30 @@ mod tests {
         .unwrap();
         shared.set_route_gen(1, 500 * MS);
 
-        // Part 1: Unmarked backward jump on hop 2 (900 ms).
+        // Part 1: Contributing-hop timestamp calculation on TimestampFifo and Processed
+        // with non-uniform monotonic spacing (non-contributing later hops are never extrapolated).
         // DFN3 delay = 45 ms (full_hops=4, rem=240).
-        // On hop 5 (1050 ms), ONLY hop 0 (1000 ms) and hop 1 (1010 ms) contribute -> 1005 ms.
-        // Hop 2 (900 ms) does NOT contribute until hop 6 (1060 ms -> 900 ms) and hop 7 (1070 ms -> 905 ms).
+        let mut fifo = TimestampFifo::new(4 * BLOCK + 240);
         let timestamps = [1000, 1010, 900, 1030, 1040, 1050, 1060, 1070, 1080];
+        let mut fifo_out = Vec::new();
+        for &t_ms in &timestamps {
+            fifo.push(t_ms * MS);
+            fifo_out.push(fifo.oldest_contributing(t_ms * MS));
+        }
+        assert_eq!(
+            fifo_out[5],
+            1005 * MS,
+            "non-contributing hop 2 must not be extrapolated"
+        );
+        assert_eq!(fifo_out[6], 900 * MS, "hop 2 contributes starting at hop 6");
+        assert_eq!(fifo_out[7], 905 * MS, "hop 2 tail contributes at hop 7");
+        assert_eq!(
+            fifo_out[8],
+            1035 * MS,
+            "hop 3 tail and hop 4 head contribute at hop 8"
+        );
+
+        // In Processed, an unmarked backward timestamp jump resets pipeline + ts_fifo immediately.
         let mut captured = Vec::new();
         for &t_ms in &timestamps {
             feed(&mut io, 0.1, t_ms * MS);
@@ -2360,11 +2387,11 @@ mod tests {
             }
         }
         assert_eq!(
-            captured[5],
-            1005 * MS,
-            "non-contributing hop 2 must not be extrapolated"
+            captured[2],
+            855 * MS,
+            "backward jump at hop 2 resets fifo so pre-fill bound is 900 - 45 = 855 ms"
         );
-        assert_eq!(captured[6], 900 * MS, "hop 2 contributes starting at hop 6");
+        assert_eq!(captured[6], 895 * MS, "hop 2 (900 ms) minus 5 ms rem");
         assert_eq!(captured[7], 905 * MS, "hop 2 tail contributes at hop 7");
         assert_eq!(
             captured[8],
@@ -2429,5 +2456,86 @@ mod tests {
             accepted.iter().any(|&x| x < -0.1),
             "post-reconnect -0.25 audio was not delivered"
         );
+    }
+
+    #[test]
+    fn wet_denoiser_backward_timestamp_jump_resets_state_and_gates_transport_live() {
+        for kind in [
+            crate::denoise::DenoiserKind::Rnnoise,
+            crate::denoise::DenoiserKind::Dfn3,
+        ] {
+            let (mut io, reader, shared) = capture_channel();
+            let mut processed = Processed::new(
+                reader,
+                Settings::default(),
+                DenoiserConfig {
+                    kind,
+                    mix: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            shared.set_route_gen(1, 500 * MS);
+
+            // Populate wet RNN/STFT state with a strong 1 kHz tone before the jump.
+            let mut tone = [0.0_f32; BLOCK];
+            for (i, sample) in tone.iter_mut().enumerate() {
+                *sample =
+                    0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / RATE as f32).sin();
+            }
+            for step in 0..8_u64 {
+                let ts = (1000 + step * 10) * MS;
+                io.capture(
+                    &[BufferRef {
+                        data: &tone,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let _ = processed.read(ts + 10 * MS).unwrap();
+                if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+
+            // Unmarked backward timestamp jump (1070 ms -> 900 ms) followed by silence.
+            // Both wet RNN/STFT state and dry lookahead must reset immediately so zero
+            // pre-jump audio leaks into any post-jump frame (including frames accepted by
+            // transport::live after ready_ns = 900 ms).
+            let silence = [0.0_f32; BLOCK];
+            let ready_ns = 900 * MS;
+            let mut live_frames = 0_usize;
+            for step in 0..8_u64 {
+                let ts = (900 + step * 10) * MS;
+                io.capture(
+                    &[BufferRef {
+                        data: &silence,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let now_ns = ts + 10 * MS;
+                let (frame, captured_ns) = processed.read(now_ns).unwrap();
+                let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+                assert!(
+                    peak < 1e-6,
+                    "{kind:?} leaked pre-jump wet audio at post-jump step {step}: peak={peak}"
+                );
+                if crate::transport::live(captured_ns, ready_ns, now_ns) {
+                    live_frames += 1;
+                    assert!(
+                        captured_ns >= ready_ns,
+                        "{kind:?} live frame captured_ns {captured_ns} < ready_ns {ready_ns}"
+                    );
+                }
+                if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+            assert!(
+                live_frames > 0,
+                "{kind:?} must accept post-jump frames via transport::live once latency clears"
+            );
+        }
     }
 }

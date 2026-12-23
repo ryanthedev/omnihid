@@ -13,11 +13,11 @@ use std::{
     collections::HashSet,
     fs,
     io::{self, BufWriter, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     time::Instant,
 };
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 
 /// Maximum mono float32 WAV frame count that fits within the 32-bit RIFF container limit.
 /// RIFF chunk size = (header - 8) + frames * 4 <= u32::MAX (header <= 64 bytes for IEEE float WAV).
@@ -209,10 +209,20 @@ fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
-/// Re-check that `dest` does not currently share `(dev, ino)` with any protected path
-/// (the input or another planned destination), then atomically rename `tmp` into `dest`.
-fn persist_checked(
-    tmp: NamedTempFile,
+/// Create a private `0700` staging directory inside `parent` so sibling processes cannot
+/// tamper with staged files before atomic rename.
+fn create_staging_dir(parent: &Path) -> io::Result<TempDir> {
+    fs::create_dir_all(parent)?;
+    let dir = tempfile::Builder::new()
+        .prefix(".omnimic-stage-")
+        .tempdir_in(parent)?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// Verify that `dest` does not currently share `(dev, ino)` with the input or any other
+/// planned destination.
+fn check_destination_safe(
     dest: &Path,
     input_id: Option<(u64, u64)>,
     other_destinations: &[&Path],
@@ -240,7 +250,59 @@ fn persist_checked(
             }
         }
     }
-    tmp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Re-check all planned destination `(dev, ino)` identities against `input_id` and against
+/// each other before publishing any staged file.
+fn check_all_destinations_safe(input_id: Option<(u64, u64)>, planned: &[&Path]) -> io::Result<()> {
+    for (idx, dest) in planned.iter().enumerate() {
+        let others: Vec<&Path> = planned
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (i != idx).then_some(*p))
+            .collect();
+        check_destination_safe(dest, input_id, &others)?;
+    }
+    Ok(())
+}
+
+/// Re-check that `dest` does not share `(dev, ino)` with `input_id` or `other_destinations`,
+/// then atomically rename the staged file into `dest`.
+fn publish_staged(
+    staged: &Path,
+    dest: &Path,
+    input_id: Option<(u64, u64)>,
+    other_destinations: &[&Path],
+) -> io::Result<()> {
+    check_destination_safe(dest, input_id, other_destinations)?;
+    fs::rename(staged, dest)?;
+    Ok(())
+}
+
+fn write_wav_file(path: &Path, audio: &[f32]) -> io::Result<()> {
+    let file = fs::File::create(path)?;
+    let mut writer = WavWriter::new(
+        BufWriter::new(file),
+        WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: 32,
+            sample_format: SampleFormat::Float,
+        },
+    )
+    .map_err(io::Error::other)?;
+    for &x in audio {
+        writer.write_sample(x).map_err(io::Error::other)?;
+    }
+    writer.finalize().map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn write_bytes_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
     Ok(())
 }
 
@@ -312,13 +374,7 @@ fn percentiles(values: &[u64]) -> (u64, u64, u64) {
     (at(50), at(95), at(100))
 }
 
-fn render_samples(
-    source: &[f32],
-    output: &Path,
-    dsp: &Dsp,
-    input_id: Option<(u64, u64)>,
-    other_destinations: &[&Path],
-) -> io::Result<ModeReport> {
+fn render_mode(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<(Vec<f32>, ModeReport)> {
     dsp.validate().map_err(io::Error::other)?;
     let frames = source.len();
     validate_wav_frame_count(frames)?;
@@ -344,29 +400,9 @@ fn render_samples(
     if health.faulted || health.missed_deadlines != 0 {
         return Err(io::Error::other("denoiser failed during offline render"));
     }
-    let audio = &rendered[latency..latency + frames];
-    let parent = parent_dir(output);
-    fs::create_dir_all(parent)?;
-    let tmp = NamedTempFile::new_in(parent)?;
-    {
-        let mut writer = WavWriter::new(
-            BufWriter::new(tmp.as_file()),
-            WavSpec {
-                channels: 1,
-                sample_rate: RATE,
-                bits_per_sample: 32,
-                sample_format: SampleFormat::Float,
-            },
-        )
-        .map_err(io::Error::other)?;
-        for &x in audio {
-            writer.write_sample(x).map_err(io::Error::other)?;
-        }
-        writer.finalize().map_err(io::Error::other)?;
-    }
-    persist_checked(tmp, output, input_id, other_destinations)?;
+    let audio = rendered[latency..latency + frames].to_vec();
     let (frame_us_p50, frame_us_p95, frame_us_max) = percentiles(&times);
-    Ok(ModeReport {
+    let report = ModeReport {
         denoiser: dsp.denoiser,
         output: output.display().to_string(),
         attenuation_limit_db: dsp.attenuation_limit_db,
@@ -385,9 +421,10 @@ fn render_samples(
         frame_us_p95,
         frame_us_max,
         input_rms_dbfs: rms_dbfs(source),
-        output_rms_dbfs: rms_dbfs(audio),
-        peak_dbfs: peak_dbfs(audio),
-    })
+        output_rms_dbfs: rms_dbfs(&audio),
+        peak_dbfs: peak_dbfs(&audio),
+    };
+    Ok((audio, report))
 }
 
 /// Process a single WAV file with the resolved DSP settings.
@@ -396,56 +433,35 @@ pub fn process_single(input: &Path, output: &Path, dsp: &Dsp) -> io::Result<Mode
     let input_id = file_id(input);
     let source = read_wav(input)?;
     validate_wav_frame_count(source.len())?;
-    render_samples(&source, output, dsp, input_id, &[])
-}
-
-fn write_atomic_bytes(
-    dest: &Path,
-    bytes: &[u8],
-    input_id: Option<(u64, u64)>,
-    other_destinations: &[&Path],
-) -> io::Result<()> {
-    let parent = parent_dir(dest);
-    fs::create_dir_all(parent)?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.flush()?;
-    persist_checked(tmp, dest, input_id, other_destinations)
-}
-
-fn copy_atomic_checked(
-    src: &Path,
-    dest: &Path,
-    input_id: Option<(u64, u64)>,
-    other_destinations: &[&Path],
-) -> io::Result<()> {
-    let parent = parent_dir(dest);
-    fs::create_dir_all(parent)?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    let mut reader = fs::File::open(src)?;
-    io::copy(&mut reader, &mut tmp)?;
-    tmp.flush()?;
-    persist_checked(tmp, dest, input_id, other_destinations)
+    let (audio, report) = render_mode(&source, output, dsp)?;
+    let stage = create_staging_dir(parent_dir(output))?;
+    let staged_wav = stage.path().join("output.wav");
+    write_wav_file(&staged_wav, &audio)?;
+    publish_staged(&staged_wav, output, input_id, &[])?;
+    Ok(report)
 }
 
 /// Render latency-compensated, sample-aligned `off.wav`, `rnnoise.wav`, `dfn3.wav`,
 /// and `report.json` in one pass into `ab_dir`. If `extra_output` is also provided,
-/// copies the rendered file matching `dsp.denoiser` to `extra_output`.
+/// writes the rendered samples matching `dsp.denoiser` to `extra_output` directly from
+/// staging without reopening any published destination path.
 pub fn process_ab(
     input: &Path,
     ab_dir: &Path,
     extra_output: Option<&Path>,
     dsp: &Dsp,
 ) -> io::Result<AbReport> {
-    process_ab_with_hook(input, ab_dir, extra_output, dsp, |_| {})
+    process_ab_with_hooks(input, ab_dir, extra_output, dsp, |_| {}, |_| {}, |_| {})
 }
 
-fn process_ab_with_hook(
+fn process_ab_with_hooks(
     input: &Path,
     ab_dir: &Path,
     extra_output: Option<&Path>,
     dsp: &Dsp,
     mut before_mode: impl FnMut(DenoiserKind),
+    mut before_publish: impl FnMut(&Path),
+    mut before_publish_mode: impl FnMut(DenoiserKind),
 ) -> io::Result<AbReport> {
     let off_path = ab_dir.join("off.wav");
     let rnnoise_path = ab_dir.join("rnnoise.wav");
@@ -459,28 +475,34 @@ fn process_ab_with_hook(
     let input_id = file_id(input);
     let source = read_wav(input)?;
     validate_wav_frame_count(source.len())?;
-    fs::create_dir_all(ab_dir)?;
+
+    // Stage all rendered outputs inside private 0700 directories before touching any destination.
+    let ab_stage = create_staging_dir(ab_dir)?;
+    let extra_stage = match extra_output {
+        Some(extra) => Some(create_staging_dir(parent_dir(extra))?),
+        None => None,
+    };
+    let staged_off = ab_stage.path().join("off.wav");
+    let staged_rnnoise = ab_stage.path().join("rnnoise.wav");
+    let staged_dfn3 = ab_stage.path().join("dfn3.wav");
+    let staged_report = ab_stage.path().join("report.json");
+    let staged_extra = extra_stage.as_ref().map(|d| d.path().join("extra.wav"));
+
     let mut modes = Vec::with_capacity(3);
-    for (out_path, kind) in [
-        (&off_path, DenoiserKind::Off),
-        (&rnnoise_path, DenoiserKind::Rnnoise),
-        (&dfn3_path, DenoiserKind::Dfn3),
+    for (staged_path, out_path, kind) in [
+        (&staged_off, &off_path, DenoiserKind::Off),
+        (&staged_rnnoise, &rnnoise_path, DenoiserKind::Rnnoise),
+        (&staged_dfn3, &dfn3_path, DenoiserKind::Dfn3),
     ] {
         before_mode(kind);
-        let others: Vec<&Path> = planned
-            .iter()
-            .copied()
-            .filter(|p| *p != out_path.as_path())
-            .collect();
         let mut mode_dsp = dsp.clone();
         mode_dsp.denoiser = kind;
-        let report = render_samples(&source, out_path, &mode_dsp, input_id, &others)?;
-        if let Some(extra) = extra_output
+        let (audio, report) = render_mode(&source, out_path, &mode_dsp)?;
+        write_wav_file(staged_path, &audio)?;
+        if let Some(ref extra_staged_path) = staged_extra
             && kind == dsp.denoiser
         {
-            let extra_others: Vec<&Path> =
-                planned.iter().copied().filter(|p| *p != extra).collect();
-            copy_atomic_checked(out_path, extra, input_id, &extra_others)?;
+            write_wav_file(extra_staged_path, &audio)?;
         }
         modes.push(report);
     }
@@ -490,17 +512,48 @@ fn process_ab_with_hook(
         modes,
     };
     let json = serde_json::to_string_pretty(&ab).map_err(io::Error::other)?;
+    write_bytes_file(&staged_report, format!("{json}\n").as_bytes())?;
+
+    // Hook for verifying complete staging before any destination is touched.
+    before_publish(ab_stage.path());
+
+    // Validate all final destination (dev, ino) identities against input and each other
+    // before modifying any published file.
+    check_all_destinations_safe(input_id, &planned)?;
+
+    // Remove any stale pre-existing report.json before overwriting mode WAVs so a failed
+    // rerender mid-publish can never leave a stale report describing old files.
+    match fs::remove_file(&report_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    for (staged_path, out_path, kind) in [
+        (&staged_off, &off_path, DenoiserKind::Off),
+        (&staged_rnnoise, &rnnoise_path, DenoiserKind::Rnnoise),
+        (&staged_dfn3, &dfn3_path, DenoiserKind::Dfn3),
+    ] {
+        before_publish_mode(kind);
+        let others: Vec<&Path> = planned
+            .iter()
+            .copied()
+            .filter(|p| *p != out_path.as_path())
+            .collect();
+        publish_staged(staged_path, out_path, input_id, &others)?;
+    }
+    if let (Some(extra), Some(extra_staged_path)) = (extra_output, staged_extra.as_deref()) {
+        let extra_others: Vec<&Path> = planned.iter().copied().filter(|p| *p != extra).collect();
+        publish_staged(extra_staged_path, extra, input_id, &extra_others)?;
+    }
+
+    // Publish report.json last once all WAVs are in place.
     let report_others: Vec<&Path> = planned
         .iter()
         .copied()
         .filter(|p| *p != report_path.as_path())
         .collect();
-    write_atomic_bytes(
-        &report_path,
-        format!("{json}\n").as_bytes(),
-        input_id,
-        &report_others,
-    )?;
+    publish_staged(&staged_report, &report_path, input_id, &report_others)?;
     Ok(ab)
 }
 
@@ -728,33 +781,53 @@ mod tests {
         let original_bytes = fs::read(&input).unwrap();
 
         // Case 1: Destination is swapped to a hard-link of `input` mid-render.
-        // Pre-persist (dev, ino) check rejects it, input stays intact, and no inconsistent report.json is written.
+        // Pre-publish (dev, ino) check rejects it before publishing anything, input stays intact,
+        // and no mode WAVs or report.json are published.
         let ab_swapped_input = dir.path().join("ab_swap_input");
         let dfn3_dest = ab_swapped_input.join("dfn3.wav");
-        let err = process_ab_with_hook(&input, &ab_swapped_input, None, &Dsp::default(), |kind| {
-            if kind == DenoiserKind::Dfn3 {
-                fs::hard_link(&input, &dfn3_dest).unwrap();
-            }
-        })
+        let err = process_ab_with_hooks(
+            &input,
+            &ab_swapped_input,
+            None,
+            &Dsp::default(),
+            |kind| {
+                if kind == DenoiserKind::Dfn3 {
+                    fs::hard_link(&input, &dfn3_dest).unwrap();
+                }
+            },
+            |_| {},
+            |_| {},
+        )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read(&input).unwrap(), original_bytes);
         assert!(
+            !ab_swapped_input.join("off.wav").exists(),
+            "off.wav must not be published when pre-publish validation fails"
+        );
+        assert!(
             !ab_swapped_input.join("report.json").exists(),
-            "report.json must not be written when a mode output fails to persist"
+            "report.json must not be written when pre-publish validation fails"
         );
 
         // Case 2: Destination is replaced by an unrelated file mid-render.
         // Atomic rename replaces it cleanly, source stays intact, and report.json matches rendered files.
         let ab_swapped_other = dir.path().join("ab_swap_other");
         let rnnoise_dest = ab_swapped_other.join("rnnoise.wav");
-        let report =
-            process_ab_with_hook(&input, &ab_swapped_other, None, &Dsp::default(), |kind| {
+        let report = process_ab_with_hooks(
+            &input,
+            &ab_swapped_other,
+            None,
+            &Dsp::default(),
+            |kind| {
                 if kind == DenoiserKind::Rnnoise {
                     fs::write(&rnnoise_dest, b"stale unrelated bytes").unwrap();
                 }
-            })
-            .unwrap();
+            },
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(fs::read(&input).unwrap(), original_bytes);
         let parsed: AbReport = serde_json::from_str(
             &fs::read_to_string(ab_swapped_other.join("report.json")).unwrap(),
@@ -769,5 +842,89 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rnnoise_samples.len(), 480);
+    }
+
+    #[test]
+    fn ab_stages_complete_suite_in_0700_dir_before_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.wav");
+        write_impulse_wav(&input, 480, 100);
+        let ab_dir = dir.path().join("ab_staged");
+        let extra = dir.path().join("extra.wav");
+        let mut verified = false;
+
+        process_ab_with_hooks(
+            &input,
+            &ab_dir,
+            Some(&extra),
+            &Dsp::default(),
+            |_| {},
+            |stage_dir| {
+                let mode = fs::metadata(stage_dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "staging dir must be private 0700");
+                for name in ["off.wav", "rnnoise.wav", "dfn3.wav", "report.json"] {
+                    assert!(
+                        stage_dir.join(name).is_file(),
+                        "{name} must be staged before publish"
+                    );
+                    assert!(
+                        !ab_dir.join(name).exists(),
+                        "{name} must not be published before pre-publish validation"
+                    );
+                }
+                assert!(
+                    !extra.exists(),
+                    "extra output must not be published before pre-publish validation"
+                );
+                verified = true;
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(verified);
+        assert!(extra.is_file());
+        assert!(ab_dir.join("report.json").is_file());
+    }
+
+    #[test]
+    fn failed_rerender_over_existing_ab_dir_removes_stale_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let input1 = dir.path().join("in1.wav");
+        let input2 = dir.path().join("in2.wav");
+        write_impulse_wav(&input1, 480, 100);
+        write_impulse_wav(&input2, 960, 200);
+        let ab_dir = dir.path().join("ab_rerender");
+
+        // Initial successful A/B render.
+        let first = process_ab(&input1, &ab_dir, None, &Dsp::default()).unwrap();
+        assert_eq!(first.frames, 480);
+        assert!(ab_dir.join("report.json").is_file());
+
+        // Rerender with input2 fails mid-publish when dfn3.wav is swapped to a hard-link of input2
+        // after off.wav has already been overwritten. Stale report.json must be gone.
+        let dfn3_dest = ab_dir.join("dfn3.wav");
+        let input2_bytes = fs::read(&input2).unwrap();
+        let err = process_ab_with_hooks(
+            &input2,
+            &ab_dir,
+            None,
+            &Dsp::default(),
+            |_| {},
+            |_| {},
+            |kind| {
+                if kind == DenoiserKind::Dfn3 {
+                    fs::remove_file(&dfn3_dest).unwrap();
+                    fs::hard_link(&input2, &dfn3_dest).unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&input2).unwrap(), input2_bytes);
+        assert!(
+            !ab_dir.join("report.json").exists(),
+            "stale report.json must be removed before overwriting mode WAVs on rerender"
+        );
     }
 }

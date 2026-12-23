@@ -52,8 +52,10 @@ impl fmt::Display for Percentiles {
     }
 }
 
-/// Maximum time to wait for an async denoiser worker to complete a hop during offline benchmarking.
+/// Maximum time to wait for an async denoiser worker to complete a steady-state hop during offline benchmarking.
 const OFFLINE_SYNC_TIMEOUT: Duration = Duration::from_millis(100);
+/// Longer timeout for the first hop after a `route_gen` bump (when DFN3 swaps/rebuilds its standby model).
+const OFFLINE_ROUTE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Allocation-free bounded wait for an async denoiser worker between offline benchmark frames.
 /// Returns `Some(elapsed_us)` when ready, or `None` if `timeout` expired.
@@ -103,7 +105,8 @@ pub fn offline_with_denoiser(
     let (mut frame, mut pcm) = (Frame::default(), [0_i16; BLOCK]);
     let mut times = Vec::with_capacity(frames as usize);
     let mut worker_wait_us_max = 0_u64;
-    let mut sync_timed_out = false;
+    let mut sync_timed_out_ms: Option<u128> = None;
+    let mut prev_route_gen: Option<u32> = None;
     let heap_calls = heap_calls(|| {
         for n in 0..frames {
             for x in &mut frame.pcm {
@@ -111,6 +114,12 @@ pub fn offline_with_denoiser(
             }
             // The route moves now and then, which resets the chain.
             frame.route_gen = n / 500;
+            let route_changed = prev_route_gen.replace(frame.route_gen) != Some(frame.route_gen);
+            let sync_timeout = if route_changed {
+                OFFLINE_ROUTE_CHANGE_TIMEOUT
+            } else {
+                OFFLINE_SYNC_TIMEOUT
+            };
             let start = Instant::now();
             pipeline.process_frame(&mut frame);
             let _health = std::hint::black_box(pipeline.processor().health());
@@ -120,23 +129,20 @@ pub fn offline_with_denoiser(
             std::hint::black_box(&pcm);
             match wait_for_async_sync(
                 || pipeline.processor().awaiting_async_output(),
-                OFFLINE_SYNC_TIMEOUT,
+                sync_timeout,
             ) {
                 Some(wait_us) => worker_wait_us_max = worker_wait_us_max.max(wait_us),
                 None => {
-                    sync_timed_out = true;
+                    sync_timed_out_ms = Some(sync_timeout.as_millis());
                     break;
                 }
             }
         }
     });
-    if sync_timed_out {
+    if let Some(ms) = sync_timed_out_ms {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!(
-                "offline denoiser worker stalled for >= {} ms while syncing a hop",
-                OFFLINE_SYNC_TIMEOUT.as_millis()
-            ),
+            format!("offline denoiser worker stalled for >= {ms} ms while syncing a hop"),
         ));
     }
     let health = pipeline.processor().health();
@@ -274,6 +280,19 @@ mod tests {
         assert_eq!(res.missed_deadlines, 0);
         assert!(!res.faulted);
         assert!(res.worker_wait_us_max < OFFLINE_SYNC_TIMEOUT.as_micros() as u64);
+    }
+
+    #[test]
+    fn offline_dfn3_bench_crosses_two_route_gen_bumps_without_missed_deadlines() {
+        let cfg = DenoiserConfig {
+            kind: crate::denoise::DenoiserKind::Dfn3,
+            ..Default::default()
+        };
+        // 1010 frames crosses route_gen 0 -> 1 (at n=500) and 1 -> 2 (at n=1000).
+        let res = offline_with_denoiser(Settings::default(), cfg, 1010).unwrap();
+        assert_eq!(res.missed_deadlines, 0);
+        assert!(!res.faulted);
+        assert!(res.worker_wait_us_max < OFFLINE_ROUTE_CHANGE_TIMEOUT.as_micros() as u64);
     }
 
     #[test]
