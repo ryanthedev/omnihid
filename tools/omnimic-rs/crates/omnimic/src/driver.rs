@@ -341,13 +341,24 @@ struct PlutilBoundedOutput {
 }
 
 /// Run `/usr/bin/plutil` on already-read bounded `Info.plist` bytes over stdin, enforcing
-/// a strict per-stream output cap (`PLUTIL_OUTPUT_CAP`) and execution deadline
-/// (`PLUTIL_TIMEOUT`). Kills the child immediately if either limit is exceeded.
-fn run_plutil_bounded(args: &[&str], stdin_bytes: &[u8]) -> io::Result<PlutilBoundedOutput> {
+/// a strict per-stream output cap (`PLUTIL_OUTPUT_CAP`) and a shared execution `deadline`.
+/// Kills the child immediately if either limit is exceeded or `try_wait` fails.
+fn run_plutil_bounded(
+    args: &[&str],
+    stdin_bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<PlutilBoundedOutput> {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("plutil timed out after {}s", PLUTIL_TIMEOUT.as_secs()),
+        ));
+    }
 
     let mut child = Command::new("/usr/bin/plutil")
         .args(args)
@@ -404,8 +415,8 @@ fn run_plutil_bounded(args: &[&str], stdin_bytes: &[u8]) -> io::Result<PlutilBou
         Ok(buf)
     });
 
-    let started = Instant::now();
     let mut timed_out = false;
+    let mut wait_err: Option<io::Error> = None;
     let mut status = None;
     loop {
         if cap_exceeded.load(Ordering::Acquire) {
@@ -413,11 +424,20 @@ fn run_plutil_bounded(args: &[&str], stdin_bytes: &[u8]) -> io::Result<PlutilBou
             let _ = child.wait();
             break;
         }
-        if let Some(st) = child.try_wait()? {
-            status = Some(st);
-            break;
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                status = Some(st);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                wait_err = Some(e);
+                break;
+            }
         }
-        if started.elapsed() >= PLUTIL_TIMEOUT {
+        if Instant::now() >= deadline {
             timed_out = true;
             let _ = child.kill();
             let _ = child.wait();
@@ -427,12 +447,17 @@ fn run_plutil_bounded(args: &[&str], stdin_bytes: &[u8]) -> io::Result<PlutilBou
     }
 
     let _ = writer.join();
-    let stdout_buf = stdout_reader
-        .join()
-        .map_err(|_| io::Error::other("plutil stdout reader thread panicked"))??;
-    let stderr_buf = stderr_reader
-        .join()
-        .map_err(|_| io::Error::other("plutil stderr reader thread panicked"))??;
+    let stdout_res = stdout_reader.join();
+    let stderr_res = stderr_reader.join();
+
+    if let Some(e) = wait_err {
+        return Err(e);
+    }
+
+    let stdout_buf =
+        stdout_res.map_err(|_| io::Error::other("plutil stdout reader thread panicked"))??;
+    let stderr_buf =
+        stderr_res.map_err(|_| io::Error::other("plutil stderr reader thread panicked"))??;
 
     if cap_exceeded.load(Ordering::Acquire)
         || stdout_buf.len() > PLUTIL_OUTPUT_CAP
@@ -592,10 +617,57 @@ fn parse_extracted_plist_integer(xml_bytes: &[u8]) -> io::Result<Option<u64>> {
     }
 }
 
-fn extract_plist_key_xml(plist_bytes: &[u8], key: &str) -> io::Result<Option<Vec<u8>>> {
+fn plutil_key_type(plist_bytes: &[u8], key: &str, deadline: Instant) -> io::Result<Option<String>> {
+    let out = run_plutil_bounded(&["-type", key, "--", "-"], plist_bytes, deadline)?;
+    if out.status.success() {
+        let ty = std::str::from_utf8(&out.stdout)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-UTF-8 plutil -type output for {key}: {e}"),
+                )
+            })?
+            .trim()
+            .to_owned();
+        return Ok(Some(ty));
+    }
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if combined.contains("No value at that key path") {
+        return Ok(None);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "plutil -type {key} failed ({}): {}",
+            out.status,
+            combined.trim()
+        ),
+    ))
+}
+
+fn extract_plist_key_xml(
+    plist_bytes: &[u8],
+    key: &str,
+    expected_type: &str,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(actual_type) = plutil_key_type(plist_bytes, key, deadline)? else {
+        return Ok(None);
+    };
+    if actual_type != expected_type {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Info.plist key {key} has type '{actual_type}', expected '{expected_type}'"),
+        ));
+    }
     let out = run_plutil_bounded(
         &["-extract", key, "xml1", "-o", "-", "--", "-"],
         plist_bytes,
+        deadline,
     )?;
     if out.status.success() {
         return Ok(Some(out.stdout));
@@ -619,12 +691,14 @@ fn extract_plist_key_xml(plist_bytes: &[u8], key: &str) -> io::Result<Option<Vec
 }
 
 /// Parse top-level `CFBundleShortVersionString` and `OmniMicProducerUID` from already-read
-/// bounded `Info.plist` bytes by validating with `plutil -lint -s -- -` and extracting each
-/// required scalar key independently via `plutil -extract <KEY> xml1 -o - -- -` under strict
-/// output-size and timeout caps. Supports both XML and binary plists, allows unrelated `<date>` /
-/// `<data>` keys, and enforces exact `CFBundle` key semantics without touching any path on disk.
+/// bounded `Info.plist` bytes by validating with `plutil -lint -s -- -`, verifying each key's
+/// scalar type via `plutil -type <KEY> -- -` BEFORE serializing, and extracting each scalar key
+/// independently via `plutil -extract <KEY> xml1 -o - -- -` under strict output-size caps and a
+/// single shared execution deadline. Supports both XML and binary plists, allows unrelated
+/// `<date>` / `<data>` keys, and rejects non-scalar collections without ever serializing them.
 fn parse_info_plist_fields(plist_bytes: &[u8]) -> io::Result<(Option<String>, Option<u64>)> {
-    let lint = run_plutil_bounded(&["-lint", "-s", "--", "-"], plist_bytes)?;
+    let deadline = Instant::now() + PLUTIL_TIMEOUT;
+    let lint = run_plutil_bounded(&["-lint", "-s", "--", "-"], plist_bytes, deadline)?;
     if !lint.status.success() {
         let combined = format!(
             "{} {}",
@@ -637,21 +711,24 @@ fn parse_info_plist_fields(plist_bytes: &[u8]) -> io::Result<(Option<String>, Op
         ));
     }
 
-    let version = match extract_plist_key_xml(plist_bytes, "CFBundleShortVersionString")? {
+    let version = match extract_plist_key_xml(
+        plist_bytes,
+        "CFBundleShortVersionString",
+        "string",
+        deadline,
+    )? {
         Some(xml) => parse_extracted_plist_string(&xml)?,
         None => None,
     };
-    let producer_uid = match extract_plist_key_xml(plist_bytes, "OmniMicProducerUID")? {
-        Some(xml) => parse_extracted_plist_integer(&xml)?,
-        None => None,
-    };
+    let producer_uid =
+        match extract_plist_key_xml(plist_bytes, "OmniMicProducerUID", "integer", deadline)? {
+            Some(xml) => parse_extracted_plist_integer(&xml)?,
+            None => None,
+        };
     Ok((version, producer_uid))
 }
 
-/// Read `Contents/MacOS/OmniMic` and `Contents/Info.plist` ONCE through pinned `openat`
-/// (`O_NOFOLLOW | O_NONBLOCK`) + `fstat` bounded readers, deriving both the normalized
-/// SHA-256 fingerprint and parsed `Info.plist` fields from the same snapshot.
-pub fn read_bounded_bundle_snapshot(bundle: &Path) -> io::Result<BundleSnapshot> {
+fn read_bounded_bundle_files(bundle: &Path) -> io::Result<(String, Vec<u8>)> {
     let root_fd = open_dir_pinned(bundle)?;
     let contents_fd = openat_dir(&root_fd, c"Contents", "Contents")?;
     let macos_fd = openat_dir(&contents_fd, c"MacOS", "Contents/MacOS")?;
@@ -675,6 +752,14 @@ pub fn read_bounded_bundle_snapshot(bundle: &Path) -> io::Result<BundleSnapshot>
     combined.extend_from_slice(&(plist_bytes.len() as u64).to_le_bytes());
     combined.extend_from_slice(&plist_bytes);
     let sha256 = sha256_hex(&combined);
+    Ok((sha256, plist_bytes))
+}
+
+/// Read `Contents/MacOS/OmniMic` and `Contents/Info.plist` ONCE through pinned `openat`
+/// (`O_NOFOLLOW | O_NONBLOCK`) + `fstat` bounded readers, deriving both the normalized
+/// SHA-256 fingerprint and parsed `Info.plist` fields from the same snapshot.
+pub fn read_bounded_bundle_snapshot(bundle: &Path) -> io::Result<BundleSnapshot> {
+    let (sha256, plist_bytes) = read_bounded_bundle_files(bundle)?;
     let (version, producer_uid) = parse_info_plist_fields(&plist_bytes)?;
 
     Ok(BundleSnapshot {
@@ -948,6 +1033,8 @@ pub struct DriverStatus {
     pub poisoned: bool,
     #[serde(default)]
     pub hal_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_error: Option<String>,
 }
 
 /// Inspect the installed bundle's signing policy (`developer_id`, `adhoc`, or `invalid`) and
@@ -993,20 +1080,22 @@ pub fn local_status(
     hal: Result<HalProbeResult, String>,
 ) -> Value {
     let installed = bundle_path.exists();
-    let snapshot = if installed {
-        read_bounded_bundle_snapshot(bundle_path).ok()
+    let (sha256, version, producer_uid, bundle_error) = if installed {
+        match read_bounded_bundle_files(bundle_path) {
+            Ok((sha, plist_bytes)) => match parse_info_plist_fields(&plist_bytes) {
+                Ok((ver, uid)) => (Some(sha), ver, uid, None),
+                Err(e) => (Some(sha), None, None, Some(e.to_string())),
+            },
+            Err(e) => (None, None, None, Some(e.to_string())),
+        }
     } else {
-        None
+        (None, None, None, None)
     };
-    let sha256 = snapshot.as_ref().map(|s| s.sha256.clone());
     let (signing, signing_verified) = if installed {
         inspect_bundle_signing(ops, bundle_path)
     } else {
         (None, false)
     };
-    let (version, producer_uid) = snapshot
-        .map(|s| (s.version, s.producer_uid))
-        .unwrap_or((None, None));
     let (
         hal_live,
         hal_healthy,
@@ -1051,6 +1140,7 @@ pub fn local_status(
         session_id,
         poisoned,
         hal_error,
+        bundle_error,
     };
     serde_json::to_value(status).unwrap_or_else(|_| json!({}))
 }
@@ -1138,7 +1228,7 @@ fn format_one_status(v: &Value) -> String {
     if let Some(err) = v["error"].as_str() {
         return format!("error: {err}");
     }
-    format!(
+    let mut line = format!(
         "installed={} hal_live={} version={} producer_uid={} clients={} attached={} poisoned={} sha256={}",
         v["installed"],
         v["hal_live"],
@@ -1153,7 +1243,11 @@ fn format_one_status(v: &Value) -> String {
             .as_str()
             .map(|s| &s[..s.len().min(12)])
             .unwrap_or("-"),
-    )
+    );
+    if let Some(err) = v["bundle_error"].as_str() {
+        line.push_str(&format!(" bundle_error={err:?}"));
+    }
+    line
 }
 
 /// Whether `installed_status` already matches `candidate_sha256` and `expected_uid` with a
@@ -1177,6 +1271,7 @@ pub fn is_idempotent_match(
         && installed.hal_healthy
         && !installed.poisoned
         && installed.signing_verified
+        && installed.bundle_error.is_none()
         && installed.sha256.as_deref() == Some(candidate_sha256)
         && installed.producer_uid == Some(u64::from(expected_uid))
         && signing_ok
@@ -4420,15 +4515,79 @@ mod tests {
         assert_eq!(ver.as_deref(), Some("0.2.3"));
         assert_eq!(uid, Some(507));
 
-        // (b) Shared nested objects directly under OmniMicProducerUID expand well past
-        //     PLUTIL_OUTPUT_CAP (4 KiB) and must fail cleanly due to the output cap.
-        let bomb = build_shared_object_bplist(10, true);
+        // (b) Deep shared nested collection (2^24 leaves => >1 GiB if serialized) directly
+        //     under OmniMicProducerUID must be rejected immediately by `plutil -type` as a
+        //     non-integer type WITHOUT ever invoking `-extract` / serializing the collection.
+        let bomb = build_shared_object_bplist(24, true);
         assert!(bomb.len() < 512, "bplist should be compact on disk");
         let err = parse_info_plist_fields(&bomb).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
         assert!(
-            err.to_string().contains("cap"),
-            "expected output-cap error, got: {err}"
+            msg.contains("has type 'array'") && msg.contains("expected 'integer'"),
+            "expected -type rejection before extraction, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn local_status_preserves_sha256_and_surfaces_bundle_error_on_bad_plist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = make_bundle(&tmp.path().join("bad_plist"), "0.1.0", 501, b"driver-bin");
+        fs::write(bundle.join("Contents/Info.plist"), b"not a valid plist").unwrap();
+
+        let runner = MockRunner::new(|call| {
+            if call.program == "/usr/bin/codesign" {
+                return Ok(ok_reply(VALID_CODESIGN_DVV));
+            }
+            panic!("unexpected call: {call:?}");
+        });
+        let layout = Layout {
+            home: tmp.path().into(),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        let hal = Ok(HalProbeResult {
+            live: true,
+            input_channels: 1,
+            output_channels: 0,
+            sample_rate: 48_000.0,
+            driver_clients: 0,
+            attached: false,
+            session_id: 0,
+            poisoned: false,
+        });
+
+        let status = local_status(&ops, &bundle, hal);
+        assert_eq!(status["installed"], true);
+        let sha = status["sha256"]
+            .as_str()
+            .expect("sha256 must be preserved when plist decoding fails");
+        assert_eq!(sha.len(), 64);
+        assert!(status["version"].is_null());
+        assert!(status["producer_uid"].is_null());
+        let bundle_err = status["bundle_error"]
+            .as_str()
+            .expect("bundle_error must be present in JSON");
+        assert!(bundle_err.contains("invalid Info.plist"), "{bundle_err}");
+
+        let pretty = format_status(&status, false);
+        assert!(
+            pretty.contains(&sha[..12]),
+            "pretty missing sha256: {pretty}"
+        );
+        assert!(
+            pretty.contains("bundle_error="),
+            "pretty missing bundle_error: {pretty}"
+        );
+        assert!(
+            !is_idempotent_match(&status, sha, 501, false),
+            "bundle_error must prevent idempotent skip"
         );
     }
 
