@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     control,
-    ops::{Call, Input, LABEL, Ops, utf8},
+    ops::{Call, Input, LABEL, Layout, Ops, utf8},
     router,
     state::{atomic_json, atomic_write},
 };
@@ -75,6 +75,27 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         result => result.map(Some),
     }
 }
+/// Serialize config and installation changes across concurrent `omnimic` commands.
+pub fn acquire_operation_lock(layout: &Layout, say: impl Fn(&str)) -> io::Result<File> {
+    fs::create_dir_all(layout.dir())?;
+    let path = layout.operation_lock();
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(at(&path))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            say("waiting for another omnimic command to finish");
+            file.lock()?;
+        }
+        Err(TryLockError::Error(e)) => return Err(e),
+    }
+    Ok(file)
+}
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -145,24 +166,7 @@ impl Ops<'_> {
     /// Keep other commands from changing the installation until the result is dropped. Every
     /// process that the holder waits for has a deadline, so this ends.
     fn exclusive(&self) -> io::Result<File> {
-        fs::create_dir_all(self.layout.dir())?;
-        let path = self.layout.operation_lock();
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(at(&path))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                self.say("waiting for another omnimic command to finish");
-                file.lock()?;
-            }
-            Err(TryLockError::Error(e)) => return Err(e),
-        }
-        Ok(file)
+        acquire_operation_lock(self.layout, |msg| self.say(msg))
     }
     /// Which version a LaunchAgent starts, or `None` if it is neither.
     fn agent_owner(&self, plist: &[u8]) -> io::Result<Option<Owner>> {

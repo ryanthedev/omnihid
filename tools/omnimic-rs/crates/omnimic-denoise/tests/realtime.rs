@@ -88,9 +88,12 @@ fn health_accessor_is_zero_alloc() {
             worker.wait_offline().unwrap();
         }
         let mut health = DenoiserHealth::default();
+        let mut awaiting = false;
         no_alloc(|| {
             health = processor.health();
+            awaiting = processor.awaiting_async_output();
         });
+        assert!(!awaiting);
         let metrics = processor.metrics();
         assert_eq!(health.missed_deadlines, metrics.missed_deadlines);
         assert_eq!(health.overloads, metrics.overloads);

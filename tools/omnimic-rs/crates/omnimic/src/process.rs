@@ -10,10 +10,15 @@ use crate::{
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Instant,
 };
+
+/// Maximum mono float32 WAV frame count that fits within the 32-bit RIFF container limit.
+/// RIFF chunk size = (header - 8) + frames * 4 <= u32::MAX (header <= 64 bytes for IEEE float WAV).
+const MAX_WAV_FLOAT32_FRAMES: usize = ((u32::MAX as u64 - 64) / 4) as usize;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModeReport {
@@ -101,6 +106,82 @@ fn finite(x: f32) -> f32 {
     if x.is_finite() { x } else { 0. }
 }
 
+/// Normalize a path for collision detection, resolving symlinks on existing ancestors
+/// and lexically collapsing `.`/`..` components even when output directories do not yet exist.
+fn normalize_path(path: &Path) -> io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Reject any output path that collides with `input` or with another planned destination.
+fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
+    let input_norm = normalize_path(input)?;
+    let mut seen = HashSet::with_capacity(outputs.len());
+    for out in outputs {
+        let out_norm = normalize_path(out)?;
+        if out_norm == input_norm {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "output path {} collides with input {}",
+                    out.display(),
+                    input.display()
+                ),
+            ));
+        }
+        if !seen.insert(out_norm) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "duplicate output destination {} would clobber another output",
+                    out.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a mono float32 WAV of `frames` samples fits within the 32-bit RIFF limit.
+fn validate_wav_frame_count(frames: usize) -> io::Result<()> {
+    if frames > MAX_WAV_FLOAT32_FRAMES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "WAV output exceeds 32-bit RIFF byte limit ({frames} frames > max {MAX_WAV_FLOAT32_FRAMES})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn read_wav(path: &Path) -> io::Result<Vec<f32>> {
     let mut reader = WavReader::open(path).map_err(io::Error::other)?;
     let spec = reader.spec();
@@ -159,6 +240,7 @@ fn percentiles(values: &[u64]) -> (u64, u64, u64) {
 fn render_samples(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<ModeReport> {
     dsp.validate().map_err(io::Error::other)?;
     let frames = source.len();
+    validate_wav_frame_count(frames)?;
     let processor = Denoiser::new(DenoiserConfig::from(dsp)).map_err(io::Error::other)?;
     let mut pipeline =
         Pipeline::with_processor(Settings::from(dsp), processor).map_err(io::Error::other)?;
@@ -228,7 +310,9 @@ fn render_samples(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<ModeRe
 
 /// Process a single WAV file with the resolved DSP settings.
 pub fn process_single(input: &Path, output: &Path, dsp: &Dsp) -> io::Result<ModeReport> {
+    validate_destinations(input, &[output])?;
     let source = read_wav(input)?;
+    validate_wav_frame_count(source.len())?;
     render_samples(&source, output, dsp)
 }
 
@@ -241,28 +325,36 @@ pub fn process_ab(
     extra_output: Option<&Path>,
     dsp: &Dsp,
 ) -> io::Result<AbReport> {
+    let off_path = ab_dir.join("off.wav");
+    let rnnoise_path = ab_dir.join("rnnoise.wav");
+    let dfn3_path = ab_dir.join("dfn3.wav");
+    let report_path = ab_dir.join("report.json");
+    let mut planned: Vec<&Path> = vec![&off_path, &rnnoise_path, &dfn3_path, &report_path];
+    if let Some(extra) = extra_output {
+        planned.push(extra);
+    }
+    validate_destinations(input, &planned)?;
     let source = read_wav(input)?;
+    validate_wav_frame_count(source.len())?;
     fs::create_dir_all(ab_dir)?;
     let mut modes = Vec::with_capacity(3);
-    for (filename, kind) in [
-        ("off.wav", DenoiserKind::Off),
-        ("rnnoise.wav", DenoiserKind::Rnnoise),
-        ("dfn3.wav", DenoiserKind::Dfn3),
+    for (out_path, kind) in [
+        (&off_path, DenoiserKind::Off),
+        (&rnnoise_path, DenoiserKind::Rnnoise),
+        (&dfn3_path, DenoiserKind::Dfn3),
     ] {
         let mut mode_dsp = dsp.clone();
         mode_dsp.denoiser = kind;
-        let out_path = ab_dir.join(filename);
-        let report = render_samples(&source, &out_path, &mode_dsp)?;
+        let report = render_samples(&source, out_path, &mode_dsp)?;
         if let Some(extra) = extra_output
             && kind == dsp.denoiser
-            && extra != out_path
         {
             if let Some(parent) = extra.parent()
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&out_path, extra)?;
+            fs::copy(out_path, extra)?;
         }
         modes.push(report);
     }
@@ -272,7 +364,7 @@ pub fn process_ab(
         modes,
     };
     let json = serde_json::to_string_pretty(&ab).map_err(io::Error::other)?;
-    fs::write(ab_dir.join("report.json"), format!("{json}\n"))?;
+    fs::write(&report_path, format!("{json}\n"))?;
     Ok(ab)
 }
 
@@ -405,5 +497,56 @@ mod tests {
         assert!(parse_attenuation_limit("61").is_err());
         assert!(parse_attenuation_limit("NaN").is_err());
         assert!(parse_attenuation_limit("inf").is_err());
+    }
+
+    #[test]
+    fn rejects_input_output_and_ab_destination_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.wav");
+        write_impulse_wav(&input, 480, 100);
+        let original_bytes = fs::read(&input).unwrap();
+
+        // Direct input == output collision (including via parent `..` traversal).
+        let aliased = dir.path().join("sub").join("..").join("in.wav");
+        let err = process_single(&input, &aliased, &Dsp::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&input).unwrap(), original_bytes);
+
+        // Input inside ab_dir named off.wav must not be clobbered.
+        let ab_dir = dir.path().join("ab");
+        fs::create_dir_all(&ab_dir).unwrap();
+        let ab_input = ab_dir.join("off.wav");
+        write_impulse_wav(&ab_input, 480, 50);
+        let ab_orig = fs::read(&ab_input).unwrap();
+        let err = process_ab(&ab_input, &ab_dir, None, &Dsp::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&ab_input).unwrap(), ab_orig);
+        assert!(!ab_dir.join("report.json").exists());
+
+        // `output` colliding with another mode file in `--ab-dir` (e.g. denoiser=off, output=ab/rnnoise.wav).
+        let fresh_ab = dir.path().join("ab_collide");
+        let colliding_extra = fresh_ab.join("rnnoise.wav");
+        let err =
+            process_ab(&input, &fresh_ab, Some(&colliding_extra), &Dsp::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            !fresh_ab.exists(),
+            "ab_dir must not be created on collision"
+        );
+
+        // `output` colliding with `report.json` in `--ab-dir`.
+        let colliding_report = fresh_ab.join("report.json");
+        let err =
+            process_ab(&input, &fresh_ab, Some(&colliding_report), &Dsp::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn wav_frame_count_guards_32bit_riff_limit() {
+        assert!(validate_wav_frame_count(0).is_ok());
+        assert!(validate_wav_frame_count(MAX_WAV_FLOAT32_FRAMES).is_ok());
+        let err = validate_wav_frame_count(MAX_WAV_FLOAT32_FRAMES + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(validate_wav_frame_count(usize::MAX).is_err());
     }
 }

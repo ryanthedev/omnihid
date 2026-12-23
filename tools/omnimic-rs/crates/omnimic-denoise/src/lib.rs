@@ -107,6 +107,13 @@ impl Denoiser {
             Self::Dfn3(p) => p.health(),
         }
     }
+    /// Whether an async denoiser hop is in flight and its result is not yet in the output ring.
+    pub fn awaiting_async_output(&self) -> bool {
+        match self {
+            Self::Off(_) | Self::Rnnoise(_) => false,
+            Self::Dfn3(p) => p.awaiting_async_output(),
+        }
+    }
     fn processor(&mut self) -> &mut dyn AudioProcessor {
         match self {
             Self::Off(p) => p,

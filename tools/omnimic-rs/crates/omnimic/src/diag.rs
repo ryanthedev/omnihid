@@ -260,15 +260,33 @@ fn dsp_budget_check(config: &Config, status: Option<&Value>) -> Check {
             "run omnimic start, then omnimic diag",
         );
     };
-    let denoiser = s["denoiser"]
-        .as_str()
-        .unwrap_or_else(|| config.dsp.denoiser.as_str());
-    let p50 = s["dsp_us_p50"].as_u64().unwrap_or(0);
-    let p95 = s["dsp_us_p95"].as_u64().unwrap_or(0);
-    let max = s["dsp_us_max"].as_u64().unwrap_or(0);
-    let overloads = s["dsp_overloads"].as_u64().unwrap_or(0);
-    let missed = s["denoiser_missed_deadlines"].as_u64().unwrap_or(0);
-    let fault = s["denoiser_fault"].as_bool().unwrap_or(false);
+    let (
+        Some(denoiser),
+        Some(p50),
+        Some(p95),
+        Some(max),
+        Some(overloads),
+        Some(missed),
+        Some(fault),
+    ) = (
+        s.get("denoiser").and_then(Value::as_str),
+        s.get("dsp_us_p50").and_then(Value::as_u64),
+        s.get("dsp_us_p95").and_then(Value::as_u64),
+        s.get("dsp_us_max").and_then(Value::as_u64),
+        s.get("dsp_overloads").and_then(Value::as_u64),
+        s.get("denoiser_missed_deadlines").and_then(Value::as_u64),
+        s.get("denoiser_fault").and_then(Value::as_bool),
+    )
+    else {
+        return Check::warn(
+            name,
+            format!(
+                "router status missing denoiser telemetry (configured denoiser={})",
+                config.dsp.denoiser.as_str()
+            ),
+            "restart the router (`omnimic stop && omnimic start`) or upgrade it so it reports denoiser telemetry",
+        );
+    };
     let detail = format!(
         "denoiser {denoiser}  p50 {p50} us  p95 {p95} us  max {max} us  overloads {overloads}  missed {missed}  fault {fault}"
     );
@@ -560,6 +578,30 @@ mod tests {
         assert_eq!(
             dsp_budget_check(&cfg, Some(&fail_fault)).verdict,
             Verdict::Fail
+        );
+
+        let legacy_status = json!({
+            "route_gen": 1,
+            "muted": false,
+            "capturing": true,
+        });
+        assert_eq!(
+            dsp_budget_check(&cfg, Some(&legacy_status)).verdict,
+            Verdict::Warn
+        );
+
+        let malformed_status = json!({
+            "denoiser": "dfn3",
+            "dsp_us_p50": 100,
+            "dsp_us_p95": "not-a-number",
+            "dsp_us_max": 200,
+            "dsp_overloads": 0,
+            "denoiser_missed_deadlines": 0,
+            "denoiser_fault": false,
+        });
+        assert_eq!(
+            dsp_budget_check(&cfg, Some(&malformed_status)).verdict,
+            Verdict::Warn
         );
     }
 }

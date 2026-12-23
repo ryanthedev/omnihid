@@ -46,7 +46,9 @@ use std::{
 const LOG_POLL: Duration = Duration::from_millis(20);
 const SUPERVISE: Duration = Duration::from_millis(20);
 /// How often the DSP thread looks for a finished capture frame.
-const DSP_POLL: Duration = Duration::from_millis(2);
+const DSP_POLL: Duration = Duration::from_millis(1);
+/// Maximum time (ns) to defer popping the next queued burst block while an async DFN3 hop is in flight.
+const DFN3_BURST_WAIT_NS: u64 = 6_000_000;
 /// Duration of one frame.
 const FRAME_NS: u64 = 10_000_000;
 /// Frames queued to a transport. It drains them every few milliseconds.
@@ -597,6 +599,7 @@ impl Router {
             local_output,
             dither: Dither::new(0x6f6d_6963),
             prev_denoiser_overloads: 0,
+            last_async_submit_ns: None,
         };
         router.spawn("dsp".into(), move || dsp.run(&stop, &log))?;
         Ok(router)
@@ -786,18 +789,18 @@ impl TimestampFifo {
         }
     }
     fn oldest_contributing(&self, host_ns: u64, delay_ns: u64) -> u64 {
-        let expected = host_ns.saturating_sub(delay_ns);
-        if self.len == 0 {
-            return expected;
+        let mut oldest = host_ns.saturating_sub(delay_ns);
+        for i in 0..self.len {
+            let ts = self.buf[(self.head + i) % self.window];
+            let age_ns = (self.len - 1 - i) as u64 * FRAME_NS;
+            let candidate = if age_ns >= delay_ns {
+                ts.saturating_add(age_ns - delay_ns)
+            } else {
+                ts.saturating_sub(delay_ns - age_ns)
+            };
+            oldest = oldest.min(candidate);
         }
-        let front = self.buf[self.head];
-        let age_ns = (self.len as u64 - 1) * FRAME_NS;
-        let oldest = if age_ns >= delay_ns {
-            front.saturating_add(age_ns - delay_ns)
-        } else {
-            front.saturating_sub(delay_ns - age_ns)
-        };
-        oldest.min(expected)
+        oldest
     }
 }
 
@@ -829,9 +832,11 @@ impl Processed {
     fn read(&mut self, now_ns: u64) -> Option<(Frame, u64)> {
         let mut frame = self.reader.read(now_ns)?;
         // Audio from before an interruption or route change must not come out after it.
-        if frame.flags.contains(FrameFlags::DISCONTINUITY)
+        // Update `self.route_gen` unconditionally so flagged frames cannot trigger a second reset.
+        let route_changed = self.route_gen.replace(frame.route_gen) != Some(frame.route_gen);
+        if route_changed
+            || frame.flags.contains(FrameFlags::DISCONTINUITY)
             || frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE)
-            || self.route_gen.replace(frame.route_gen) != Some(frame.route_gen)
         {
             self.pipeline.reset();
             self.ts_fifo.clear();
@@ -1265,8 +1270,25 @@ struct Dsp {
     local_output: Option<LocalShmOutput>,
     dither: Dither,
     prev_denoiser_overloads: u64,
+    last_async_submit_ns: Option<u64>,
 }
 impl Dsp {
+    fn awaiting_async_output(&self) -> bool {
+        matches!(
+            &self.source,
+            Source::Capture(capture) if capture.pipeline.processor().awaiting_async_output()
+        )
+    }
+    fn should_wait_for_async(&self, now_ns: u64) -> bool {
+        if !self.awaiting_async_output() {
+            return false;
+        }
+        self.last_async_submit_ns
+            .is_some_and(|submitted| now_ns.saturating_sub(submitted) < DFN3_BURST_WAIT_NS)
+    }
+    fn drain(&mut self, clock: &impl Clock) {
+        while !self.should_wait_for_async(clock.now_ns()) && self.step(clock) {}
+    }
     fn run(mut self, stop: &AtomicBool, log: &Log) {
         if let Source::Capture(capture) = &self.source
             && matches!(capture.pipeline.processor(), Denoiser::Rnnoise(_))
@@ -1281,7 +1303,7 @@ impl Dsp {
         }
         let clock = MachClock::new();
         while !stop.load(Ordering::Relaxed) {
-            while self.step(&clock) {}
+            self.drain(&clock);
             thread::sleep(DSP_POLL);
         }
     }
@@ -1308,6 +1330,9 @@ impl Dsp {
         let Some((frame, captured_ns)) = next else {
             return false;
         };
+        if matches!(self.source, Source::Capture(_)) {
+            self.last_async_submit_ns = Some(now_ns);
+        }
         self.live.output.update(&frame.pcm, limiting);
         let route = self.routing.load();
         if route.route_gen == frame.route_gen {
@@ -1405,6 +1430,7 @@ mod tests {
             local_output: None,
             dither: Dither::new(1),
             prev_denoiser_overloads: 0,
+            last_async_submit_ns: None,
         };
         (io, dsp, routing, consumers)
     }
@@ -1991,5 +2017,182 @@ mod tests {
         assert_eq!(s2.dsp_overloads, 3);
         assert_eq!(s2.denoiser_missed_deadlines, 3);
         assert!(s2.denoiser_fault);
+    }
+
+    #[test]
+    fn flagged_route_switch_does_not_double_reset() {
+        for kind in [
+            crate::denoise::DenoiserKind::Off,
+            crate::denoise::DenoiserKind::Dfn3,
+        ] {
+            let (mut io, reader, shared) = capture_channel();
+            let mut processed = Processed::new(
+                reader,
+                Settings::default(),
+                DenoiserConfig {
+                    kind,
+                    mix: 0.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let wait_worker = |p: &Processed| {
+                if let Denoiser::Dfn3(worker) = p.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            };
+
+            // Route gen 1: prime with one frame, then queue a stale gen-1 frame so
+            // switching to route gen 2 drops it and flags the first gen-2 frame with DISCONTINUITY.
+            shared.set_route_gen(1, 1000 * MS);
+            feed(&mut io, 0.0, 1000 * MS);
+            let _ = processed.read(1010 * MS).unwrap();
+            wait_worker(&processed);
+            feed(&mut io, 0.0, 1010 * MS);
+
+            // Route gen 2 with DISCONTINUITY + impulse at sample 300.
+            shared.set_route_gen(2, 1020 * MS);
+            let mut impulse_block = [0.0_f32; BLOCK];
+            impulse_block[300] = 0.5;
+            io.capture(
+                &[BufferRef {
+                    data: &impulse_block,
+                    channels: 1,
+                }],
+                1020 * MS,
+            );
+            let (f1, _) = processed.read(1030 * MS).unwrap();
+            assert!(f1.flags.contains(FrameFlags::DISCONTINUITY));
+            assert_eq!(processed.route_gen, Some(2));
+            assert_eq!(processed.ts_fifo.len, 1);
+            wait_worker(&processed);
+
+            // Second frame on route gen 2 (unflagged): must NOT reset pipeline or ts_fifo again.
+            let mut collected = Vec::new();
+            collected.extend_from_slice(&f1.pcm);
+            let latency = processed.pipeline.latency_frames();
+            let extra_hops = latency.div_ceil(BLOCK) + 1;
+            for hop in 1..=extra_hops {
+                let ts = (1020 + hop as u64 * 10) * MS;
+                feed(&mut io, 0.0, ts);
+                let (frame, _) = processed.read(ts + 10 * MS).unwrap();
+                if hop == 1 {
+                    assert_eq!(
+                        processed.ts_fifo.len, 2,
+                        "{kind:?}: second unflagged frame spuriously reset ts_fifo"
+                    );
+                }
+                collected.extend_from_slice(&frame.pcm);
+                wait_worker(&processed);
+            }
+            let expected_idx = 300 + latency;
+            assert!(
+                collected[expected_idx].abs() > 0.1,
+                "{kind:?}: impulse from flagged route-switch frame was wiped by a double reset (val={})",
+                collected[expected_idx]
+            );
+            assert_eq!(processed.pipeline.processor().health().missed_deadlines, 0);
+        }
+    }
+
+    #[test]
+    fn dfn3_burst_drains_without_missed_deadlines() {
+        let (mut io, reader, shared) = capture_channel();
+        let routing = Arc::new(Routing::new(false));
+        routing.publish(Some(0), None, false, false, true);
+        let (ring, mut consumer) = RingBuffer::new(RING);
+        let (waker, _wakeup) = waker().unwrap();
+        let dsp_cfg = DspConfig {
+            denoiser: DenoiserKind::Dfn3,
+            ..Default::default()
+        };
+        let mut dsp = Dsp {
+            source: Source::Capture(Box::new(
+                Processed::new(
+                    reader,
+                    Settings::from(&dsp_cfg),
+                    DenoiserConfig::from(&dsp_cfg),
+                )
+                .unwrap(),
+            )),
+            shared: Arc::clone(&shared),
+            routing: Arc::clone(&routing),
+            live: Arc::new(Live {
+                test_tone: None,
+                capture: Mutex::default(),
+                shared: Arc::clone(&shared),
+                output: Meter::new(),
+                dsp: DspTelemetry::new(&dsp_cfg),
+                remotes: vec![],
+                local: Mutex::default(),
+                local_energy: LocalEnergy::default(),
+            }),
+            outputs: vec![Output {
+                slot: 0,
+                ring,
+                waker,
+            }],
+            local_output: None,
+            dither: Dither::new(1),
+            prev_denoiser_overloads: 0,
+            last_async_submit_ns: None,
+        };
+        let clock = MachClock::new();
+        let now = clock.now_ns();
+        shared.set_route_gen(routing.load().route_gen, now);
+        // Publish 3 back-to-back 480-sample blocks in one burst (simulating a large CoreAudio callback).
+        let burst = [0.25_f32; 3 * BLOCK];
+        io.capture(
+            &[BufferRef {
+                data: &burst,
+                channels: 1,
+            }],
+            now,
+        );
+        let mut received = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received < 3 && Instant::now() < deadline {
+            dsp.drain(&clock);
+            while consumer.pop().is_ok() {
+                received += 1;
+            }
+            thread::sleep(DSP_POLL);
+        }
+        assert_eq!(received, 3);
+        let snap = dsp.live.dsp.snapshot();
+        assert_eq!(snap.denoiser_missed_deadlines, 0);
+        assert!(!snap.denoiser_fault);
+    }
+
+    #[test]
+    fn processed_reflects_non_monotonic_interior_timestamp() {
+        let (mut io, reader, shared) = capture_channel();
+        let mut processed = Processed::new(
+            reader,
+            Settings::default(),
+            DenoiserConfig {
+                kind: crate::denoise::DenoiserKind::Dfn3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        shared.set_route_gen(1, 500 * MS);
+        // Feed 6 hops (DFN3 window = 6) with an unmarked backward jump on interior hop 2 (900 ms).
+        let timestamps = [1000, 1010, 900, 1030, 1040, 1050];
+        let mut last_captured = u64::MAX;
+        for &t_ms in &timestamps {
+            feed(&mut io, 0.1, t_ms * MS);
+            let (_, captured_ns) = processed.read(1060 * MS).unwrap();
+            last_captured = captured_ns;
+            if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                worker.wait_offline().unwrap();
+            }
+        }
+        // Hop 2 (900 ms) is an interior contributing hop (age = 30 ms vs 45 ms delay -> 885 ms).
+        assert!(
+            last_captured <= 900 * MS,
+            "expected captured_ns <= 900 ms to reflect interior backward jump, got {last_captured}"
+        );
+        assert_eq!(last_captured, 885 * MS);
     }
 }

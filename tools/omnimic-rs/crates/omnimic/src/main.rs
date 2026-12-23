@@ -396,14 +396,14 @@ fn bench(
         }
         writeln!(
             out,
-            "denoiser {}  ns/frame {}  (a frame is 10 ms)",
-            config.dsp.denoiser, result.ns_per_frame
+            "denoiser {}  ns/frame {}  (a frame is 10 ms)  missed_deadlines {}  faulted {}",
+            config.dsp.denoiser, result.ns_per_frame, result.missed_deadlines, result.faulted
         )?;
         match result.heap_calls {
             Some(calls) => writeln!(out, "heap calls {calls}")?,
             None => writeln!(out, "heap calls were not counted")?,
         }
-        return Ok(result.heap_calls == Some(0));
+        return Ok(result.heap_calls == Some(0) && result.missed_deadlines == 0 && !result.faulted);
     }
     let remotes = bench::live(&layout.socket(), Duration::from_secs(duration))?;
     for (name, quality) in &remotes {
@@ -418,6 +418,7 @@ fn set_denoiser(
     attenuation_limit_db: Option<process::AttenuationLimit>,
     mix: Option<f64>,
 ) -> io::Result<()> {
+    let _lock = install::acquire_operation_lock(layout, |msg| eprintln!("{msg}"))?;
     let path = layout.config();
     let mut config = Config::load_optional(&path)?.unwrap_or_default();
     config.dsp.denoiser = mode.into();
@@ -431,29 +432,54 @@ fn set_denoiser(
         std::fs::create_dir_all(parent)?;
     }
     config.save(&path)?;
+    drop(_lock);
     let atten_str = config
         .dsp
         .attenuation_limit_db
         .map_or_else(|| "unlimited".to_string(), |v| format!("{v:.1} dB"));
-    let running = control::request(&layout.socket(), "status")
-        .ok()
-        .is_some_and(|v| v.get("error").is_none());
-    if running {
-        println!(
-            "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2}); router is running — restart with `omnimic stop && omnimic start` to apply",
-            path.display(),
-            config.dsp.denoiser,
-            atten_str,
-            config.dsp.mix
-        );
-    } else {
-        println!(
-            "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2})",
-            path.display(),
-            config.dsp.denoiser,
-            atten_str,
-            config.dsp.mix
-        );
+    match control::request(&layout.socket(), "status") {
+        Ok(v) if v.get("error").is_none() => {
+            println!(
+                "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2}); router is running — restart with `omnimic stop && omnimic start` to apply",
+                path.display(),
+                config.dsp.denoiser,
+                atten_str,
+                config.dsp.mix
+            );
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            println!(
+                "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2})",
+                path.display(),
+                config.dsp.denoiser,
+                atten_str,
+                config.dsp.mix
+            );
+        }
+        Ok(v) => {
+            println!(
+                "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2}); router status indeterminate ({}) — restart with `omnimic stop && omnimic start` if running to apply",
+                path.display(),
+                config.dsp.denoiser,
+                atten_str,
+                config.dsp.mix,
+                v["error"]
+            );
+        }
+        Err(e) => {
+            println!(
+                "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2}); could not confirm router status ({e}) — restart with `omnimic stop && omnimic start` if running to apply",
+                path.display(),
+                config.dsp.denoiser,
+                atten_str,
+                config.dsp.mix
+            );
+        }
     }
     Ok(())
 }

@@ -56,6 +56,8 @@ pub struct Offline {
     pub ns_per_frame: Percentiles,
     /// Heap calls while processing. `None` if they could not be counted.
     pub heap_calls: Option<u64>,
+    pub missed_deadlines: u64,
+    pub faulted: bool,
 }
 /// Time what the DSP thread does with each 10 ms frame.
 pub fn offline(settings: Settings, frames: u32) -> Offline {
@@ -92,11 +94,17 @@ pub fn offline_with_denoiser(
             dither.process(&frame.pcm, &mut pcm);
             times.push(start.elapsed().as_nanos() as f64);
             std::hint::black_box(&pcm);
+            while pipeline.processor().awaiting_async_output() {
+                thread::yield_now();
+            }
         }
     });
+    let health = pipeline.processor().health();
     Ok(Offline {
         ns_per_frame: Percentiles::of(times).expect("at least one frame"),
         heap_calls,
+        missed_deadlines: health.missed_deadlines,
+        faulted: health.faulted,
     })
 }
 
@@ -213,5 +221,16 @@ mod tests {
     #[test]
     fn an_absent_counter_proves_nothing() {
         assert_eq!(offline(Settings::default(), 10).heap_calls, None);
+    }
+
+    #[test]
+    fn offline_dfn3_bench_completes_without_missed_deadlines() {
+        let cfg = DenoiserConfig {
+            kind: crate::denoise::DenoiserKind::Dfn3,
+            ..Default::default()
+        };
+        let res = offline_with_denoiser(Settings::default(), cfg, 40).unwrap();
+        assert_eq!(res.missed_deadlines, 0);
+        assert!(!res.faulted);
     }
 }

@@ -167,6 +167,7 @@ pub struct AsyncDfn3Processor {
     dry: Box<[Hop; 4]>,
     dry_index: usize,
     seq: u64,
+    awaiting_seq: Option<u64>,
     streak: u8,
     metrics: DenoiserMetrics,
 }
@@ -201,6 +202,7 @@ impl AsyncDfn3Processor {
             dry: Box::new([[0.; BLOCK]; 4]),
             dry_index: 0,
             seq: 0,
+            awaiting_seq: None,
             streak: 0,
             metrics: Default::default(),
         };
@@ -229,6 +231,7 @@ impl AsyncDfn3Processor {
     fn fence(&mut self) {
         self.shared.epoch.fetch_add(1, AcqRel);
         self.seq = 0;
+        self.awaiting_seq = None;
         self.streak = 0;
         let n = self.output.slots();
         if let Ok(chunk) = self.output.read_chunk(n) {
@@ -254,6 +257,21 @@ impl AsyncDfn3Processor {
             worker_restarts: self.metrics.worker_restarts,
             faulted: self.metrics.faulted || self.shared.failed.load(Acquire),
         }
+    }
+    /// Whether an asynchronous hop is in flight and its matching result is not yet in the output ring.
+    /// Zero-alloc and non-blocking; safe to call on the real-time DSP thread.
+    pub fn awaiting_async_output(&self) -> bool {
+        let Some(expected_seq) = self.awaiting_seq else {
+            return false;
+        };
+        if self.shared.failed.load(Acquire) || self.output.is_abandoned() {
+            return false;
+        }
+        let epoch = self.shared.epoch.load(Acquire);
+        !self
+            .output
+            .peek()
+            .is_ok_and(|p| p.epoch == epoch && p.seq == expected_seq)
     }
     // Snapshot once. A single cursor update discards the obsolete prefix,
     // never chasing a producer or consuming this hop's early result.
@@ -336,6 +354,7 @@ impl AudioProcessor for AsyncDfn3Processor {
         let result = self.previous(epoch);
         let ack = self.shared.ack.load(Acquire) == epoch;
         let first = self.seq == 0;
+        self.awaiting_seq = sent.then_some(self.seq);
         self.seq = self.seq.wrapping_add(1);
         if first && sent {
             self.unavailable(pcm, &dry);
@@ -380,6 +399,7 @@ mod tests {
                 dry: Box::new([[0.; BLOCK]; 4]),
                 dry_index: 0,
                 seq: 0,
+                awaiting_seq: None,
                 streak: 0,
                 metrics: Default::default(),
             },
@@ -480,5 +500,21 @@ mod tests {
             p.reset();
             assert_eq!(*p.dry, [[0.; BLOCK]; 4]);
         }
+    }
+
+    #[test]
+    fn awaiting_async_output_tracks_inflight_hop() {
+        let (mut p, mut ports) = controlled(OverloadPolicy::Silence);
+        assert!(!p.awaiting_async_output());
+        let mut pcm = [0.5; BLOCK];
+        p.process(&mut pcm);
+        assert!(p.awaiting_async_output());
+        let packet = ports.input.pop().unwrap();
+        ports.output.push(packet).unwrap();
+        assert!(!p.awaiting_async_output());
+        p.process(&mut [0.5; BLOCK]);
+        assert!(p.awaiting_async_output());
+        p.reset();
+        assert!(!p.awaiting_async_output());
     }
 }
