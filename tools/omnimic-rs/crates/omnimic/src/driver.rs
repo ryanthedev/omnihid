@@ -34,11 +34,16 @@ pub const STAGE_DIR: &str = "/Library/Application Support/OmniMic/stage";
 pub const DRIVER_LOCK: &str = "/Library/Application Support/OmniMic/driver.lock";
 pub const DRIVER_TEAM_ID: &str = "L766335HP7";
 pub const DRIVER_TARGET: &str = "aarch64-apple-darwin";
-pub const COREAUDIOD_SERVICE: &str = "system/com.apple.audio.coreaudiod";
 pub const DRIVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const VERIFY_POLL: Duration = Duration::from_millis(150);
+/// How long `coreaudiod` may take to exit after SIGTERM before SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(1);
+/// Proves that `sudo -n true` succeeded on a remote host. Some SSH transports report exit 0
+/// for a failed remote command, so the exit status alone proves nothing.
+const REMOTE_SUDO_TOKEN: &str = "OMNIMIC_SUDO_OK";
+const REMOTE_SUDO_PROBE: &str = "sudo -n true 2>/dev/null && printf OMNIMIC_SUDO_OK";
 const MAX_BUNDLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_INFO_PLIST_BYTES: u64 = 1024 * 1024;
 const MAX_BUNDLE_FILES: usize = 32;
@@ -1334,6 +1339,78 @@ pub fn run_local_sudo(ops: &Ops<'_>, sudo_args: &[String], is_tty: bool) -> io::
     ))
 }
 
+/// Whether `alias` permits `sudo` without a password: exit 0 AND the token on stdout.
+fn remote_sudo_ready(ops: &Ops<'_>, alias: &str) -> io::Result<bool> {
+    let probe = ops.runner.run(&Call::ssh(
+        alias,
+        REMOTE_SUDO_PROBE.into(),
+        Duration::from_secs(15),
+    ))?;
+    Ok(probe.ok() && probe.stdout.trim() == REMOTE_SUDO_TOKEN)
+}
+
+/// Run `driver status --json` on `alias` with `bin`, which must already be a shell word.
+/// Any failure to obtain JSON is an error.
+fn remote_driver_status(ops: &Ops<'_>, alias: &str, bin: &str) -> io::Result<Value> {
+    let reply = ops.check(&Call::ssh(
+        alias,
+        format!("{bin} driver status --json"),
+        Duration::from_secs(20),
+    ))?;
+    serde_json::from_str(reply.stdout.trim()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid driver status JSON {:?}: {e}", reply.stdout.trim()),
+        )
+    })
+}
+
+/// Confirm independently of `apply-root`'s exit status that the candidate is live on `alias`.
+fn verify_remote_installed(
+    ops: &Ops<'_>,
+    alias: &str,
+    bin: &str,
+    candidate_sha: &str,
+    remote_uid: u32,
+    allow_adhoc: bool,
+) -> io::Result<()> {
+    let status = remote_driver_status(ops, alias, bin).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("post-install verification failed: cannot read driver status: {e}"),
+        )
+    })?;
+    if is_idempotent_match(&status, candidate_sha, remote_uid, allow_adhoc) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "post-install verification failed: expected a healthy driver with sha256={candidate_sha} \
+         producer_uid={remote_uid} allow_adhoc={allow_adhoc}, but remote status is {status}"
+    )))
+}
+
+/// Confirm independently of `uninstall-root`'s exit status that the driver is gone from `alias`.
+/// Reads the raw JSON because `DriverStatus` defaults missing fields to "absent", and rejects
+/// `hal_error` because `hal_live` is also false when the HAL could not be probed.
+fn verify_remote_uninstalled(ops: &Ops<'_>, alias: &str, bin: &str) -> io::Result<()> {
+    let status = remote_driver_status(ops, alias, bin).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("post-uninstall verification failed: cannot read driver status: {e}"),
+        )
+    })?;
+    if status["installed"].as_bool() == Some(false)
+        && status["hal_live"].as_bool() == Some(false)
+        && status["hal_error"].is_null()
+    {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "post-uninstall verification failed: expected installed=false and hal_live=false, \
+         but remote status is {status}"
+    )))
+}
+
 /// Probe `sudo -n true` on `alias`; run via `ssh -oBatchMode=yes` if permitted, interactive
 /// `ssh -t` if TTY, or fail immediately with the exact runnable command if headless.
 pub fn run_remote_sudo(
@@ -1359,12 +1436,7 @@ fn run_remote_sudo_with_retry(
             quote(&format!("sudo {remote_cmd}"))
         )
     });
-    let probe = ops.runner.run(&Call::ssh(
-        alias,
-        "sudo -n true".into(),
-        Duration::from_secs(15),
-    ))?;
-    if probe.ok() {
+    if remote_sudo_ready(ops, alias)? {
         ops.check(&Call::ssh(
             alias,
             format!("sudo -n {remote_cmd}"),
@@ -1707,44 +1779,29 @@ fn install_remote(
             let prebuilt_sha = if let Some(path) = &opts.bundle {
                 let snap = read_bounded_bundle_snapshot(path)?;
                 validate_snapshot_producer_uid(path, snap.producer_uid, remote_uid)?;
-                if !opts.force {
-                    let st_call = Call::ssh(
-                        &alias,
-                        format!("{remote_bin_configured} driver status --json"),
-                        Duration::from_secs(20),
-                    );
-                    if let Ok(reply) = ops.runner.run(&st_call)
-                        && reply.ok()
-                        && let Ok(val) = serde_json::from_str::<Value>(reply.stdout.trim())
-                        && is_idempotent_match(&val, &snap.sha256, remote_uid, opts.allow_adhoc)
-                    {
-                        ops.say(format!(
-                            "{alias}: OmniMic.driver already installed and live ({})",
-                            &snap.sha256[..12]
-                        ));
-                        return Ok(());
-                    }
+                if !opts.force
+                    && let Ok(val) = remote_driver_status(ops, &alias, &remote_bin_configured)
+                    && is_idempotent_match(&val, &snap.sha256, remote_uid, opts.allow_adhoc)
+                {
+                    ops.say(format!(
+                        "{alias}: OmniMic.driver already installed and live ({})",
+                        &snap.sha256[..12]
+                    ));
+                    return Ok(());
                 }
                 Some(snap.sha256)
             } else {
                 None
             };
 
-            if !opts.is_tty {
-                let probe = ops.runner.run(&Call::ssh(
-                    &alias,
-                    "sudo -n true".into(),
-                    Duration::from_secs(15),
-                ))?;
-                if !probe.ok() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "remote sudo on {alias} requires a password in non-interactive mode. \
-                             Run interactively:\n  {persistent_retry}"
-                        ),
-                    ));
-                }
+            if !opts.is_tty && !remote_sudo_ready(ops, &alias)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "remote sudo on {alias} requires a password in non-interactive mode. \
+                         Run interactively:\n  {persistent_retry}"
+                    ),
+                ));
             }
 
             let _tmp_dir;
@@ -1780,24 +1837,16 @@ fn install_remote(
                 ));
             };
 
-            if !opts.force {
-                let st_call = Call::ssh(
-                    &alias,
-                    format!("{} driver status --json", quote(&stage.bin)),
-                    Duration::from_secs(20),
-                );
-                if let Ok(reply) = ops.runner.run(&st_call)
-                    && reply.ok()
-                    && let Ok(val) = serde_json::from_str::<Value>(reply.stdout.trim())
-                    && is_idempotent_match(&val, &candidate_sha, remote_uid, opts.allow_adhoc)
-                {
-                    cleanup();
-                    ops.say(format!(
-                        "{alias}: OmniMic.driver already installed and live ({})",
-                        &candidate_sha[..12]
-                    ));
-                    return Ok(());
-                }
+            if !opts.force
+                && let Ok(val) = remote_driver_status(ops, &alias, &quote(&stage.bin))
+                && is_idempotent_match(&val, &candidate_sha, remote_uid, opts.allow_adhoc)
+            {
+                cleanup();
+                ops.say(format!(
+                    "{alias}: OmniMic.driver already installed and live ({})",
+                    &candidate_sha[..12]
+                ));
+                return Ok(());
             }
 
             let remote_bundle = stage
@@ -1829,8 +1878,19 @@ fn install_remote(
                 opts.is_tty,
                 Some(&persistent_retry),
             );
+            // Verify with the staged binary, so before it is cleaned up.
+            let verified = apply_res.and_then(|()| {
+                verify_remote_installed(
+                    ops,
+                    &alias,
+                    &quote(&stage.bin),
+                    &candidate_sha,
+                    remote_uid,
+                    opts.allow_adhoc,
+                )
+            });
             cleanup();
-            apply_res?;
+            verified?;
             ops.say(format!("{alias}: OmniMic.driver installed and verified"));
             Ok(())
         })();
@@ -1855,6 +1915,8 @@ pub struct ApplyPaths {
     pub require_root: bool,
     pub verify_timeout: Duration,
     pub verify_poll: Duration,
+    /// How long `coreaudiod` may take to exit after SIGTERM before SIGKILL.
+    pub term_grace: Duration,
 }
 impl ApplyPaths {
     pub fn system() -> Self {
@@ -1866,6 +1928,7 @@ impl ApplyPaths {
             require_root: true,
             verify_timeout: VERIFY_TIMEOUT,
             verify_poll: VERIFY_POLL,
+            term_grace: TERM_GRACE,
         }
     }
 }
@@ -2160,54 +2223,97 @@ fn acquire_driver_lock(lock_path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn coreaudiod_pid(ops: &Ops<'_>) -> Option<u32> {
+/// PIDs of every running `coreaudiod`; empty when there is none.
+fn coreaudiod_pids(ops: &Ops<'_>) -> io::Result<Vec<u32>> {
     let reply = ops
         .runner
-        .run(&Call::new("/usr/bin/pgrep", ["-x", "coreaudiod"]))
-        .ok()?;
-    if !reply.ok() {
-        return None;
+        .run(&Call::new("/usr/bin/pgrep", ["-x", "coreaudiod"]))?;
+    match reply.code {
+        Some(0) => reply
+            .stdout
+            .split_whitespace()
+            .map(|pid| {
+                pid.parse().map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("pgrep reported an invalid coreaudiod pid {pid:?}: {e}"),
+                    )
+                })
+            })
+            .collect(),
+        // pgrep exits 1 when nothing matched, and higher when it failed.
+        Some(1) => Ok(Vec::new()),
+        _ => Err(io::Error::other(format!(
+            "pgrep coreaudiod failed: {}",
+            reply.explain()
+        ))),
     }
-    let mut lines = reply.stdout.lines().filter(|l| !l.trim().is_empty());
-    let first = lines.next()?.trim().parse::<u32>().ok()?;
-    if lines.next().is_some() {
-        return None;
-    }
-    Some(first)
 }
 
-fn verify_coreaudiod_and_hal(
+/// Signal `coreaudiod` by name. That it is not running is not an error.
+fn killall_coreaudiod(ops: &Ops<'_>, signal: Option<&str>) -> io::Result<()> {
+    let args = signal.into_iter().chain(["coreaudiod"]);
+    let reply = ops.runner.run(&Call::new("/usr/bin/killall", args))?;
+    if reply.ok() || reply.explain().contains("No matching processes") {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "killall coreaudiod failed: {}",
+        reply.explain()
+    )))
+}
+
+/// Restart `coreaudiod` and wait until launchd has respawned it and `ready` succeeds.
+///
+/// System Integrity Protection forbids `launchctl kickstart -k` on this service, but root may
+/// still signal the process. Sends SIGTERM, then SIGKILL if the old process outlives
+/// `paths.term_grace`. After that, `ready` has `paths.verify_timeout` to succeed, and is only
+/// tried while a single new PID is stable, never against the outgoing process.
+/// `what` names the operation in the timeout error.
+fn restart_coreaudiod(
     ops: &Ops<'_>,
     paths: &ApplyPaths,
-    hal_probe: &dyn Fn() -> Result<HalProbeResult, String>,
+    what: &str,
+    ready: &dyn Fn() -> Result<(), String>,
 ) -> io::Result<()> {
-    ops.check(&Call::new(
-        "/bin/launchctl",
-        ["kickstart", "-kp", COREAUDIOD_SERVICE],
-    ))?;
+    let old = coreaudiod_pids(ops)?;
+    killall_coreaudiod(ops, None)?;
+    let grace = Instant::now() + paths.term_grace;
+    // launchd may respawn at once, so wait for the old PID to go, not for a gap.
+    while coreaudiod_pids(ops)?.iter().any(|pid| old.contains(pid)) {
+        if Instant::now() >= grace {
+            killall_coreaudiod(ops, Some("-9"))?;
+            break;
+        }
+        thread::sleep(paths.verify_poll.min(paths.term_grace));
+    }
+
     let deadline = Instant::now() + paths.verify_timeout;
-    let mut stable_pid: Option<(u32, u32)> = None;
+    let mut previous: Option<u32> = None;
     let mut last_reason = String::from("coreaudiod did not stabilize");
     while Instant::now() < deadline {
-        if let Some(pid) = coreaudiod_pid(ops) {
-            match stable_pid {
-                Some((prev, count)) if prev == pid => stable_pid = Some((pid, count + 1)),
-                _ => stable_pid = Some((pid, 1)),
-            }
-        } else {
-            stable_pid = None;
-            last_reason = "coreaudiod not running".into();
-        }
-        if stable_pid.is_some_and(|(_, count)| count >= 2) {
-            match hal_probe() {
-                Ok(h) if h.healthy() => return Ok(()),
-                Ok(h) => {
-                    last_reason = format!(
-                        "OmniMic_UID not healthy (live={}, rate={}, in={}, out={}, poisoned={})",
-                        h.live, h.sample_rate, h.input_channels, h.output_channels, h.poisoned
-                    );
+        let current = match coreaudiod_pids(ops) {
+            Ok(pids) => match pids[..] {
+                [] => Err("coreaudiod not running".into()),
+                [pid] if old.contains(&pid) => {
+                    Err(format!("old coreaudiod (pid {pid}) has not exited"))
                 }
-                Err(e) => last_reason = format!("HAL probe failed: {e}"),
+                [pid] => Ok(pid),
+                _ => Err(format!(
+                    "several coreaudiod processes are running: {pids:?}"
+                )),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        match current {
+            Ok(pid) if previous == Some(pid) => match ready() {
+                Ok(()) => return Ok(()),
+                Err(reason) => last_reason = reason,
+            },
+            Ok(pid) => previous = Some(pid),
+            Err(reason) => {
+                previous = None;
+                last_reason = reason;
             }
         }
         thread::sleep(paths.verify_poll);
@@ -2215,10 +2321,25 @@ fn verify_coreaudiod_and_hal(
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
         format!(
-            "driver verification failed after {:?}: {last_reason}",
+            "{what} failed after {:?}: {last_reason}",
             paths.verify_timeout
         ),
     ))
+}
+
+fn verify_coreaudiod_and_hal(
+    ops: &Ops<'_>,
+    paths: &ApplyPaths,
+    hal_probe: &dyn Fn() -> Result<HalProbeResult, String>,
+) -> io::Result<()> {
+    restart_coreaudiod(ops, paths, "driver verification", &|| match hal_probe() {
+        Ok(h) if h.healthy() => Ok(()),
+        Ok(h) => Err(format!(
+            "OmniMic_UID not healthy (live={}, rate={}, in={}, out={}, poisoned={})",
+            h.live, h.sample_rate, h.input_channels, h.output_channels, h.poisoned
+        )),
+        Err(e) => Err(format!("HAL probe failed: {e}")),
+    })
 }
 
 /// Hidden transactional root installer:
@@ -2327,7 +2448,7 @@ pub fn apply_root(
     // Staging directory is now empty; clean it up.
     drop(stage_guard);
 
-    // 3. Kickstart coreaudiod and verify stable PID + live OmniMic_UID within 5s.
+    // 3. Restart coreaudiod and verify a new stable PID + live OmniMic_UID.
     let verify = verify_coreaudiod_and_hal(ops, paths, hal_probe);
 
     if let Err(err) = verify {
@@ -2367,11 +2488,10 @@ pub fn apply_root(
                         "failed to restore backup from {}: {e}",
                         backup_bundle.display()
                     ));
-                    if let Err(ke) = ops.check(&Call::new(
-                        "/bin/launchctl",
-                        ["kickstart", "-kp", COREAUDIOD_SERVICE],
-                    )) {
-                        rollback_errors.push(format!("rollback coreaudiod kickstart failed: {ke}"));
+                    if let Err(ke) =
+                        restart_coreaudiod(ops, paths, "coreaudiod restart", &|| Ok(()))
+                    {
+                        rollback_errors.push(format!("rollback coreaudiod restart failed: {ke}"));
                     }
                 }
             }
@@ -2381,11 +2501,8 @@ pub fn apply_root(
             {
                 rollback_errors.push(format!("failed to remove unverified bundle: {e}"));
             }
-            if let Err(e) = ops.check(&Call::new(
-                "/bin/launchctl",
-                ["kickstart", "-kp", COREAUDIOD_SERVICE],
-            )) {
-                rollback_errors.push(format!("rollback coreaudiod kickstart failed: {e}"));
+            if let Err(e) = restart_coreaudiod(ops, paths, "coreaudiod restart", &|| Ok(())) {
+                rollback_errors.push(format!("rollback coreaudiod restart failed: {e}"));
             }
         }
         if !rollback_errors.is_empty() {
@@ -2400,7 +2517,7 @@ pub fn apply_root(
 }
 
 /// Hidden transactional root uninstaller: `omnimic driver uninstall-root`.
-/// Acquires the same `DRIVER_LOCK` as `apply_root`, removes the bundle, kickstarts
+/// Acquires the same `DRIVER_LOCK` as `apply_root`, removes the bundle, restarts
 /// `coreaudiod`, and verifies `OmniMic_UID` is no longer live in HAL.
 pub fn uninstall_root(
     ops: &Ops<'_>,
@@ -2423,46 +2540,16 @@ pub fn uninstall_root(
     if paths.hal_bundle.exists() {
         fs::remove_dir_all(&paths.hal_bundle)?;
     }
-    ops.check(&Call::new(
-        "/bin/launchctl",
-        ["kickstart", "-kp", COREAUDIOD_SERVICE],
-    ))?;
-
-    let deadline = Instant::now() + paths.verify_timeout;
-    let mut stable_pid: Option<(u32, u32)> = None;
-    let mut last_reason = String::from("coreaudiod did not stabilize after uninstall");
-    while Instant::now() < deadline {
-        if let Some(pid) = coreaudiod_pid(ops) {
-            match stable_pid {
-                Some((prev, count)) if prev == pid => stable_pid = Some((pid, count + 1)),
-                _ => stable_pid = Some((pid, 1)),
-            }
-        } else {
-            stable_pid = None;
-            last_reason = "coreaudiod not running".into();
+    restart_coreaudiod(ops, paths, "driver uninstall verification", &|| {
+        if paths.hal_bundle.exists() {
+            return Err(format!("{} still exists", paths.hal_bundle.display()));
         }
-        if stable_pid.is_some_and(|(_, count)| count >= 2) {
-            if paths.hal_bundle.exists() {
-                last_reason = format!("{} still exists", paths.hal_bundle.display());
-            } else {
-                match hal_probe() {
-                    Ok(h) if !h.live => return Ok(()),
-                    Ok(_) => {
-                        last_reason = "OmniMic_UID is still live in HAL after uninstall".into();
-                    }
-                    Err(e) => last_reason = format!("HAL probe failed: {e}"),
-                }
-            }
+        match hal_probe() {
+            Ok(h) if !h.live => Ok(()),
+            Ok(_) => Err("OmniMic_UID is still live in HAL after uninstall".into()),
+            Err(e) => Err(format!("HAL probe failed: {e}")),
         }
-        thread::sleep(paths.verify_poll);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!(
-            "driver uninstall verification failed after {:?}: {last_reason}",
-            paths.verify_timeout
-        ),
-    ))
+    })
 }
 
 /// `omnimic driver uninstall [--remote <alias|all>]`
@@ -2488,21 +2575,14 @@ pub fn uninstall(
         for alias in aliases {
             let result = (|| -> io::Result<()> {
                 let persistent_retry = format_uninstall_retry_cmd(running, Some(&alias));
-                if !is_tty {
-                    let probe = ops.runner.run(&Call::ssh(
-                        &alias,
-                        "sudo -n true".into(),
-                        Duration::from_secs(15),
-                    ))?;
-                    if !probe.ok() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "remote sudo on {alias} requires a password in non-interactive mode. \
-                                 Run interactively:\n  {persistent_retry}"
-                            ),
-                        ));
-                    }
+                if !is_tty && !remote_sudo_ready(ops, &alias)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "remote sudo on {alias} requires a password in non-interactive mode. \
+                             Run interactively:\n  {persistent_retry}"
+                        ),
+                    ));
                 }
                 let stage = upload_verified_temp_installer(
                     ops,
@@ -2531,7 +2611,8 @@ pub fn uninstall(
                     &uninstall_cmd,
                     is_tty,
                     Some(&persistent_retry),
-                );
+                )
+                .and_then(|()| verify_remote_uninstalled(ops, &alias, &quote(&stage.bin)));
                 cleanup();
                 res
             })();
@@ -2575,7 +2656,10 @@ pub fn uninstall_local(
 mod tests {
     use super::*;
     use crate::ops::{Layout, Reply, Runner, Timing};
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    };
 
     type MockHandler = Box<dyn Fn(&Call) -> io::Result<Reply> + Sync + Send>;
     struct MockRunner {
@@ -2611,6 +2695,56 @@ mod tests {
             stderr: stderr.into(),
         }
     }
+
+    /// `coreaudiod` under launchd, as seen through `pgrep` and `killall`. Each kill replaces the
+    /// process with one that has a new PID.
+    struct FakeCoreaudiod {
+        /// 0 while stopped.
+        pid: AtomicU32,
+        ignores_term: bool,
+    }
+    impl FakeCoreaudiod {
+        fn running() -> Self {
+            Self {
+                pid: AtomicU32::new(1234),
+                ignores_term: false,
+            }
+        }
+        fn reply(&self, call: &Call) -> Reply {
+            let args: Vec<&str> = call.args.iter().map(String::as_str).collect();
+            let pid = self.pid.load(Ordering::SeqCst);
+            match (call.program.as_str(), &args[..]) {
+                ("/usr/bin/pgrep", ["-x", "coreaudiod"]) if pid == 0 => fail_reply(1, ""),
+                ("/usr/bin/pgrep", ["-x", "coreaudiod"]) => ok_reply(&format!("{pid}\n")),
+                ("/usr/bin/killall", ["coreaudiod"]) if self.ignores_term => ok_reply(""),
+                ("/usr/bin/killall", ["coreaudiod"] | ["-9", "coreaudiod"]) => {
+                    self.pid.store(pid.max(1234) + 1, Ordering::SeqCst);
+                    if pid == 0 {
+                        fail_reply(1, "No matching processes belonging to you were found")
+                    } else {
+                        ok_reply("")
+                    }
+                }
+                _ => panic!("unexpected coreaudiod call: {call:?}"),
+            }
+        }
+    }
+
+    /// What `driver status --json` prints once `sha` is installed for `uid` and live.
+    fn installed_status(sha: &str, uid: u32, signing: &str) -> String {
+        json!({
+            "installed": true,
+            "hal_live": true,
+            "hal_healthy": true,
+            "poisoned": false,
+            "sha256": sha,
+            "producer_uid": uid,
+            "signing": signing,
+            "signing_verified": true,
+        })
+        .to_string()
+    }
+    const ABSENT_STATUS: &str = r#"{"installed":false,"hal_live":false,"hal_healthy":false}"#;
 
     fn make_bundle(dir: &Path, version: &str, uid: u32, bin_bytes: &[u8]) -> PathBuf {
         let bundle = dir.join("OmniMic.driver");
@@ -2712,7 +2846,7 @@ mod tests {
                 return Ok(fail_reply(1, "sudo: a password is required"));
             }
             if call.program == "/usr/bin/ssh"
-                && call.args.last().map(String::as_str) == Some("sudo -n true")
+                && call.args.last().map(String::as_str) == Some(REMOTE_SUDO_PROBE)
             {
                 return Ok(fail_reply(1, "sudo: a password is required"));
             }
@@ -2774,17 +2908,16 @@ mod tests {
         let cand_dir = tmp.path().join("cand");
         let candidate = make_bundle(&cand_dir, "0.1.0", 501, b"new-driver");
 
-        let runner = MockRunner::new(|call| match call.program.as_str() {
+        let daemon = FakeCoreaudiod::running();
+        let runner = MockRunner::new(move |call| match call.program.as_str() {
             "/usr/bin/codesign" if call.args.first().map(String::as_str) == Some("-dvv") => {
                 Ok(ok_reply(VALID_CODESIGN_DVV))
             }
             "/usr/bin/plutil" if call.args.first().map(String::as_str) == Some("-convert") => Ok(
                 ok_reply(r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":501}"#),
             ),
-            "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" | "/bin/launchctl" => {
-                Ok(ok_reply(""))
-            }
-            "/usr/bin/pgrep" => Ok(ok_reply("1234\n")),
+            "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" => Ok(ok_reply("")),
+            "/usr/bin/pgrep" | "/usr/bin/killall" => Ok(daemon.reply(call)),
             _ => panic!("unexpected call: {call:?}"),
         });
         let layout = Layout {
@@ -2806,6 +2939,7 @@ mod tests {
             require_root: false,
             verify_timeout: Duration::from_millis(80),
             verify_poll: Duration::from_millis(10),
+            term_grace: Duration::from_millis(20),
         };
 
         // Fail HAL verification for new-driver, succeed after rollback restores old-driver.
@@ -3072,7 +3206,9 @@ mod tests {
         let fake_bin = tmp.path().join("omnimic");
         fs::write(&fake_bin, b"fake-omnimic-bin").unwrap();
 
-        let runner = MockRunner::new(|call| {
+        let live = installed_status(&bundle_sha256(&bundle).unwrap(), 502, "adhoc");
+        let applied = AtomicBool::new(false);
+        let runner = MockRunner::new(move |call| {
             if call.program == "/usr/bin/plutil" {
                 return Ok(ok_reply(
                     r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":502}"#,
@@ -3092,12 +3228,22 @@ mod tests {
                 if cmd.contains("mktemp -d /tmp/omnimic-driver.XXXXXXXX") {
                     return Ok(ok_reply("/tmp/omnimic-driver.AbCdEf12\n"));
                 }
-                if cmd == "sudo -n true" || cmd.contains("apply-root") || cmd.starts_with("rm -rf")
-                {
+                if cmd == REMOTE_SUDO_PROBE {
+                    return Ok(ok_reply(REMOTE_SUDO_TOKEN));
+                }
+                if cmd.contains("apply-root") {
+                    applied.store(true, Ordering::SeqCst);
+                    return Ok(ok_reply(""));
+                }
+                if cmd.starts_with("rm -rf") {
                     return Ok(ok_reply(""));
                 }
                 if cmd.contains("driver status --json") {
-                    return Ok(ok_reply(r#"{"installed":false,"hal_healthy":false}"#));
+                    return Ok(ok_reply(if applied.load(Ordering::SeqCst) {
+                        &live
+                    } else {
+                        ABSENT_STATUS
+                    }));
                 }
             }
             panic!("unexpected call in remote install test: {call:?}");
@@ -3218,6 +3364,7 @@ mod tests {
             require_root: false,
             verify_timeout: Duration::from_millis(50),
             verify_poll: Duration::from_millis(10),
+            term_grace: Duration::from_millis(20),
         };
         let err =
             apply_root(&ops, &cand, 501, false, &paths, &|| Err("unused".into())).unwrap_err();
@@ -3238,8 +3385,7 @@ mod tests {
         let cand_v2 = make_bundle(&tmp.path().join("c2"), "0.1.0", 501, b"v2");
         let cand_v3 = make_bundle(&tmp.path().join("c3"), "0.1.0", 501, b"v3");
 
-        let kickstarts = std::sync::atomic::AtomicUsize::new(0);
-        let fail_rollback_kickstart = std::sync::atomic::AtomicBool::new(false);
+        let daemon = FakeCoreaudiod::running();
         let runner = MockRunner::new(move |call| match call.program.as_str() {
             "/usr/bin/codesign" if call.args.first().map(String::as_str) == Some("-dvv") => {
                 Ok(ok_reply(VALID_CODESIGN_DVV))
@@ -3247,15 +3393,8 @@ mod tests {
             "/usr/bin/plutil" if call.args.first().map(String::as_str) == Some("-convert") => Ok(
                 ok_reply(r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":501}"#),
             ),
-            "/bin/launchctl" => {
-                let n = kickstarts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if fail_rollback_kickstart.load(std::sync::atomic::Ordering::SeqCst) && n >= 3 {
-                    return Ok(fail_reply(1, "launchctl kickstart failed"));
-                }
-                Ok(ok_reply(""))
-            }
             "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" => Ok(ok_reply("")),
-            "/usr/bin/pgrep" => Ok(ok_reply("1234\n")),
+            "/usr/bin/pgrep" | "/usr/bin/killall" => Ok(daemon.reply(call)),
             _ => panic!("unexpected call: {call:?}"),
         });
         let layout = Layout {
@@ -3277,6 +3416,7 @@ mod tests {
             require_root: false,
             verify_timeout: Duration::from_millis(60),
             verify_poll: Duration::from_millis(10),
+            term_grace: Duration::from_millis(20),
         };
         let healthy = || {
             Ok(HalProbeResult {
@@ -3309,9 +3449,10 @@ mod tests {
         assert!(backups.contains(&b"v1".to_vec()), "{backups:?}");
         assert!(backups.contains(&b"v2".to_vec()), "{backups:?}");
 
-        // Now test rollback failure reporting when launchctl kickstart fails during rollback.
+        // Now test rollback failure reporting when killall fails during rollback.
         let runner2 = MockRunner::new({
-            let count = std::sync::atomic::AtomicUsize::new(0);
+            let daemon = FakeCoreaudiod::running();
+            let count = AtomicU32::new(0);
             move |call| match call.program.as_str() {
                 "/usr/bin/codesign" if call.args.first().map(String::as_str) == Some("-dvv") => {
                     Ok(ok_reply(VALID_CODESIGN_DVV))
@@ -3321,15 +3462,11 @@ mod tests {
                         r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":501}"#,
                     ))
                 }
-                "/bin/launchctl" => {
-                    if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                        Ok(ok_reply(""))
-                    } else {
-                        Ok(fail_reply(1, "rollback kickstart denied"))
-                    }
+                "/usr/bin/killall" if count.fetch_add(1, Ordering::SeqCst) > 0 => {
+                    Ok(fail_reply(1, "rollback killall denied"))
                 }
                 "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" => Ok(ok_reply("")),
-                "/usr/bin/pgrep" => Ok(ok_reply("1234\n")),
+                "/usr/bin/pgrep" | "/usr/bin/killall" => Ok(daemon.reply(call)),
                 _ => panic!("unexpected call: {call:?}"),
             }
         });
@@ -3345,7 +3482,7 @@ mod tests {
         .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("rollback failed"), "{msg}");
-        assert!(msg.contains("rollback kickstart denied"), "{msg}");
+        assert!(msg.contains("rollback killall denied"), "{msg}");
         // Previous v3 bundle must still have been restored to HAL.
         assert_eq!(
             fs::read(installed.join("Contents/MacOS/OmniMic")).unwrap(),
@@ -3359,17 +3496,16 @@ mod tests {
         let installed = make_bundle(&tmp.path().join("hal"), "0.1.0", 501, b"old-driver");
         let candidate = make_bundle(&tmp.path().join("cand"), "0.1.0", 501, b"new-driver");
 
-        let runner = MockRunner::new(|call| match call.program.as_str() {
+        let daemon = FakeCoreaudiod::running();
+        let runner = MockRunner::new(move |call| match call.program.as_str() {
             "/usr/bin/codesign" if call.args.first().map(String::as_str) == Some("-dvv") => {
                 Ok(ok_reply(VALID_CODESIGN_DVV))
             }
             "/usr/bin/plutil" if call.args.first().map(String::as_str) == Some("-convert") => Ok(
                 ok_reply(r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":501}"#),
             ),
-            "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" | "/bin/launchctl" => {
-                Ok(ok_reply(""))
-            }
-            "/usr/bin/pgrep" => Ok(ok_reply("1234\n")),
+            "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" => Ok(ok_reply("")),
+            "/usr/bin/pgrep" | "/usr/bin/killall" => Ok(daemon.reply(call)),
             _ => panic!("unexpected call: {call:?}"),
         });
         let layout = Layout {
@@ -3391,9 +3527,10 @@ mod tests {
             require_root: false,
             verify_timeout: Duration::from_millis(60),
             verify_poll: Duration::from_millis(10),
+            term_grace: Duration::from_millis(20),
         };
 
-        // Both candidate AND restored previous bundle report unhealthy HAL after kickstart.
+        // Both candidate AND restored previous bundle report unhealthy HAL after the restart.
         let err = apply_root(&ops, &candidate, 501, false, &paths, &|| {
             Ok(HalProbeResult {
                 live: false,
@@ -3430,7 +3567,7 @@ mod tests {
                 ok_reply(r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":501}"#),
             ),
             "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" => Ok(ok_reply("")),
-            _ => panic!("should not reach launchctl on UID mismatch: {call:?}"),
+            _ => panic!("should not restart coreaudiod on UID mismatch: {call:?}"),
         });
         let layout = Layout {
             home: tmp.path().into(),
@@ -3451,6 +3588,7 @@ mod tests {
             require_root: false,
             verify_timeout: Duration::from_millis(50),
             verify_poll: Duration::from_millis(10),
+            term_grace: Duration::from_millis(20),
         };
         let err = apply_root(&ops, &candidate, 502, false, &paths, &|| {
             Err("unused".into())
@@ -3508,11 +3646,7 @@ mod tests {
 
     #[test]
     fn uninstall_root_serializes_with_apply_root_on_driver_lock() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
+        use std::sync::{Arc, mpsc};
 
         let tmp = tempfile::tempdir().unwrap();
         let installed = make_bundle(&tmp.path().join("hal"), "0.1.0", 501, b"v1");
@@ -3534,7 +3668,8 @@ mod tests {
         let backup_a = backup_dir.clone();
         let stage_a = stage_dir.clone();
         let apply_thread = thread::spawn(move || {
-            let runner = MockRunner::new(|call| match call.program.as_str() {
+            let daemon = FakeCoreaudiod::running();
+            let runner = MockRunner::new(move |call| match call.program.as_str() {
                 "/usr/bin/codesign" if call.args.first().map(String::as_str) == Some("-dvv") => {
                     Ok(ok_reply(VALID_CODESIGN_DVV))
                 }
@@ -3543,10 +3678,8 @@ mod tests {
                         r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":501}"#,
                     ))
                 }
-                "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" | "/bin/launchctl" => {
-                    Ok(ok_reply(""))
-                }
-                "/usr/bin/pgrep" => Ok(ok_reply("1234\n")),
+                "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" => Ok(ok_reply("")),
+                "/usr/bin/pgrep" | "/usr/bin/killall" => Ok(daemon.reply(call)),
                 _ => panic!("unexpected call: {call:?}"),
             });
             let layout = Layout {
@@ -3568,6 +3701,7 @@ mod tests {
                 require_root: false,
                 verify_timeout: Duration::from_secs(2),
                 verify_poll: Duration::from_millis(10),
+                term_grace: Duration::from_millis(20),
             };
             apply_root(&ops, &candidate, 501, false, &paths, &|| {
                 let _ = entered_tx.send(());
@@ -3594,9 +3728,9 @@ mod tests {
         let installed_u = installed.clone();
         let lock_u = lock_file.clone();
         let uninstall_thread = thread::spawn(move || {
-            let runner = MockRunner::new(|call| match call.program.as_str() {
-                "/bin/launchctl" => Ok(ok_reply("")),
-                "/usr/bin/pgrep" => Ok(ok_reply("1234\n")),
+            let daemon = FakeCoreaudiod::running();
+            let runner = MockRunner::new(move |call| match call.program.as_str() {
+                "/usr/bin/pgrep" | "/usr/bin/killall" => Ok(daemon.reply(call)),
                 _ => panic!("unexpected call in uninstall_root: {call:?}"),
             });
             let layout = Layout {
@@ -3618,6 +3752,7 @@ mod tests {
                 require_root: false,
                 verify_timeout: Duration::from_secs(2),
                 verify_poll: Duration::from_millis(10),
+                term_grace: Duration::from_millis(20),
             };
             uninstall_root(&ops, &paths, &|| {
                 uninstall_saw_bg.store(apply_done.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -3664,6 +3799,12 @@ mod tests {
                 let cmd = call.args.last().map(String::as_str).unwrap_or("");
                 if cmd.contains("mktemp -d /tmp/omnimic-driver.XXXXXXXX") {
                     return Ok(ok_reply("/tmp/omnimic-driver.UnInst01\n"));
+                }
+                if cmd == REMOTE_SUDO_PROBE {
+                    return Ok(ok_reply(REMOTE_SUDO_TOKEN));
+                }
+                if cmd.contains("driver status --json") {
+                    return Ok(ok_reply(ABSENT_STATUS));
                 }
                 return Ok(ok_reply(""));
             }
@@ -3855,7 +3996,7 @@ mod tests {
         )
         .unwrap();
 
-        // Part B: First `sudo -n true` succeeds, second `sudo -n true` (after upload) expires ->
+        // Part B: First sudo probe succeeds, second sudo probe (after upload) expires ->
         // error must return the persistent `driver install --remote 'ska'` command, NEVER `/tmp/omnimic-driver.`.
         let sudo_probes = std::sync::atomic::AtomicUsize::new(0);
         let runner_b = MockRunner::new(move |call| {
@@ -3878,9 +4019,9 @@ mod tests {
                 if cmd.contains("driver status --json") {
                     return Ok(ok_reply(r#"{"installed":false,"hal_healthy":false}"#));
                 }
-                if cmd == "sudo -n true" {
+                if cmd == REMOTE_SUDO_PROBE {
                     if sudo_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                        return Ok(ok_reply(""));
+                        return Ok(ok_reply(REMOTE_SUDO_TOKEN));
                     }
                     return Ok(fail_reply(1, "sudo: a password is required"));
                 }
@@ -4021,7 +4162,9 @@ mod tests {
         let fake_bin = tmp.path().join("omnimic");
         fs::write(&fake_bin, b"clean-host-installer").unwrap();
 
-        let runner = MockRunner::new(|call| {
+        let live = installed_status(&bundle_sha256(&bundle).unwrap(), 502, "developer_id");
+        let applied = AtomicBool::new(false);
+        let runner = MockRunner::new(move |call| {
             if call.program == "/usr/bin/tar" {
                 return Ok(ok_reply(""));
             }
@@ -4041,12 +4184,20 @@ mod tests {
                     return Ok(ok_reply("/tmp/omnimic-driver.Clean001\n"));
                 }
                 if cmd.contains("driver status --json") {
-                    return Ok(ok_reply(r#"{"installed":false,"hal_healthy":false}"#));
+                    return Ok(ok_reply(if applied.load(Ordering::SeqCst) {
+                        &live
+                    } else {
+                        ABSENT_STATUS
+                    }));
                 }
-                if cmd == "sudo -n true"
-                    || cmd.starts_with("sudo -n /bin/sh -c")
-                    || cmd.starts_with("rm -rf")
-                {
+                if cmd == REMOTE_SUDO_PROBE {
+                    return Ok(ok_reply(REMOTE_SUDO_TOKEN));
+                }
+                if cmd.starts_with("sudo -n /bin/sh -c") {
+                    applied.store(cmd.contains("'apply-root'"), Ordering::SeqCst);
+                    return Ok(ok_reply(""));
+                }
+                if cmd.starts_with("rm -rf") {
                     return Ok(ok_reply(""));
                 }
             }
@@ -4289,6 +4440,7 @@ mod tests {
         assert!(!is_idempotent_match(&legacy_status, &sha, 502, true));
 
         let legacy_json = legacy_status.to_string();
+        let live = installed_status(&sha, 502, "developer_id");
         let applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let applied_bg = std::sync::Arc::clone(&applied);
         let runner = MockRunner::new(move |call| {
@@ -4304,9 +4456,16 @@ mod tests {
                     return Ok(ok_reply("502\n"));
                 }
                 if cmd.contains("driver status --json") {
-                    return Ok(ok_reply(&legacy_json));
+                    return Ok(ok_reply(if applied_bg.load(Ordering::SeqCst) {
+                        &live
+                    } else {
+                        &legacy_json
+                    }));
                 }
-                if cmd == "sudo -n true" || cmd.starts_with("rm -rf") {
+                if cmd == REMOTE_SUDO_PROBE {
+                    return Ok(ok_reply(REMOTE_SUDO_TOKEN));
+                }
+                if cmd.starts_with("rm -rf") {
                     return Ok(ok_reply(""));
                 }
                 if cmd.contains("mktemp -d /tmp/omnimic-driver.XXXXXXXX") {
@@ -4782,9 +4941,9 @@ mod tests {
 
         // 3. uninstall_root retries HAL errors until deadline and fails if errors persist.
         let tmp = tempfile::tempdir().unwrap();
-        let runner = MockRunner::new(|call| match call.program.as_str() {
-            "/bin/launchctl" => Ok(ok_reply("")),
-            "/usr/bin/pgrep" => Ok(ok_reply("1234\n")),
+        let daemon = FakeCoreaudiod::running();
+        let runner = MockRunner::new(move |call| match call.program.as_str() {
+            "/usr/bin/pgrep" | "/usr/bin/killall" => Ok(daemon.reply(call)),
             _ => panic!("unexpected call: {call:?}"),
         });
         let layout = Layout {
@@ -4806,6 +4965,7 @@ mod tests {
             require_root: false,
             verify_timeout: Duration::from_millis(80),
             verify_poll: Duration::from_millis(10),
+            term_grace: Duration::from_millis(20),
         };
         let err = uninstall_root(&ops, &paths, &|| Err("CoreAudio busy".into())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -4830,5 +4990,404 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    fn hal(live: bool) -> Result<HalProbeResult, String> {
+        Ok(HalProbeResult {
+            live,
+            input_channels: 1,
+            output_channels: 0,
+            sample_rate: 48_000.0,
+            driver_clients: 0,
+            attached: false,
+            session_id: 0,
+            poisoned: false,
+        })
+    }
+
+    fn restart_paths(root: &Path) -> ApplyPaths {
+        ApplyPaths {
+            hal_bundle: root.join("hal/OmniMic.driver"),
+            backup_dir: root.join("backup"),
+            stage_dir: root.join("stage"),
+            lock_file: root.join("driver.lock"),
+            require_root: false,
+            verify_timeout: Duration::from_millis(80),
+            verify_poll: Duration::from_millis(5),
+            term_grace: Duration::from_millis(30),
+        }
+    }
+
+    /// Run `verify_coreaudiod_and_hal` against `handler`. Returns its result, the `killall`
+    /// arguments, and the number of HAL probes.
+    fn restart_against(
+        paths: &ApplyPaths,
+        handler: impl Fn(&Call) -> io::Result<Reply> + Sync + Send + 'static,
+    ) -> (io::Result<()>, Vec<Vec<String>>, u32) {
+        let runner = MockRunner::new(handler);
+        let layout = Layout {
+            home: PathBuf::from("/nonexistent"),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        let probes = AtomicU32::new(0);
+        let result = verify_coreaudiod_and_hal(&ops, paths, &|| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            hal(true)
+        });
+        let calls = runner.calls.lock().unwrap();
+        let kills = calls
+            .iter()
+            .filter(|c| c.program == "/usr/bin/killall")
+            .map(|c| c.args.clone())
+            .collect();
+        (result, kills, probes.into_inner())
+    }
+
+    #[test]
+    fn restart_waits_for_a_new_stable_pid_before_probing_hal() {
+        let mut paths = restart_paths(Path::new("/nonexistent"));
+        paths.term_grace = Duration::from_secs(5);
+        paths.verify_timeout = Duration::from_secs(5);
+        // Recorded, lingering after SIGTERM, gone, a short-lived respawn, then the stable one.
+        const SEEN: [&str; 8] = ["1234", "1234", "1234", "", "", "77", "78", "78"];
+        let polls = std::sync::Arc::new(AtomicU32::new(0));
+        let polls_bg = std::sync::Arc::clone(&polls);
+        let (result, kills, probes) = restart_against(&paths, move |call| {
+            if call.program == "/usr/bin/killall" {
+                return Ok(ok_reply(""));
+            }
+            let n = polls_bg.fetch_add(1, Ordering::SeqCst) as usize;
+            Ok(match SEEN.get(n) {
+                Some(&"") => fail_reply(1, ""),
+                Some(pid) => ok_reply(pid),
+                None => panic!("polled again after pid 78 was stable"),
+            })
+        });
+        result.unwrap();
+        assert_eq!(kills, [["coreaudiod"]], "SIGTERM sufficed");
+        assert_eq!(polls.load(Ordering::SeqCst) as usize, SEEN.len());
+        assert_eq!(probes, 1, "HAL must be probed only once pid 78 is stable");
+    }
+
+    #[test]
+    fn restart_escalates_to_sigkill_when_old_pid_survives_the_grace_period() {
+        let paths = restart_paths(Path::new("/nonexistent"));
+        let daemon = FakeCoreaudiod {
+            ignores_term: true,
+            ..FakeCoreaudiod::running()
+        };
+        let started = Instant::now();
+        let (result, kills, probes) = restart_against(&paths, move |call| Ok(daemon.reply(call)));
+        result.unwrap();
+        assert!(started.elapsed() >= paths.term_grace);
+        assert_eq!(kills, [vec!["coreaudiod"], vec!["-9", "coreaudiod"]]);
+        assert_eq!(probes, 1);
+    }
+
+    #[test]
+    fn restart_never_accepts_the_old_pid() {
+        // Both signals are reported as sent, yet the old process stays.
+        let paths = restart_paths(Path::new("/nonexistent"));
+        let (result, kills, probes) = restart_against(&paths, |call| {
+            Ok(ok_reply(if call.program == "/usr/bin/pgrep" {
+                "1234\n"
+            } else {
+                ""
+            }))
+        });
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("pid 1234"), "{err}");
+        assert_eq!(kills.len(), 2);
+        assert_eq!(probes, 0, "HAL must not be probed through the old process");
+    }
+
+    #[test]
+    fn restart_tolerates_already_stopped_coreaudiod_but_not_other_failures() {
+        let paths = restart_paths(Path::new("/nonexistent"));
+        let daemon = FakeCoreaudiod {
+            pid: AtomicU32::new(0),
+            ignores_term: false,
+        };
+        let (result, kills, probes) = restart_against(&paths, move |call| Ok(daemon.reply(call)));
+        result.unwrap();
+        assert_eq!(kills, [["coreaudiod"]]);
+        assert_eq!(probes, 1);
+
+        // It never comes back.
+        let (result, _, probes) = restart_against(&paths, |call| {
+            Ok(if call.program == "/usr/bin/pgrep" {
+                fail_reply(1, "")
+            } else {
+                fail_reply(1, "No matching processes were found")
+            })
+        });
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("coreaudiod not running"), "{err}");
+        assert_eq!(probes, 0);
+
+        // A refused signal is fatal at once.
+        let (result, kills, probes) = restart_against(&paths, |call| {
+            Ok(if call.program == "/usr/bin/pgrep" {
+                ok_reply("1234\n")
+            } else {
+                fail_reply(1, "Operation not permitted")
+            })
+        });
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("Operation not permitted"), "{err}");
+        assert_eq!((kills.len(), probes), (1, 0));
+
+        // Without knowing the old PID, nothing is signalled.
+        let (result, kills, _) =
+            restart_against(&paths, |_| Ok(fail_reply(3, "pgrep: internal error")));
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("internal error"), "{err}");
+        assert!(kills.is_empty());
+    }
+
+    #[test]
+    fn apply_root_reports_restart_failure_when_rolling_back_a_first_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let candidate = make_bundle(&tmp.path().join("cand"), "0.1.0", 501, b"new-driver");
+        let daemon = FakeCoreaudiod::running();
+        let kills = AtomicU32::new(0);
+        let runner = MockRunner::new(move |call| match call.program.as_str() {
+            "/usr/bin/codesign" if call.args.first().map(String::as_str) == Some("-dvv") => {
+                Ok(ok_reply(VALID_CODESIGN_DVV))
+            }
+            "/usr/bin/xattr" | "/usr/bin/codesign" | "/usr/bin/plutil" => Ok(ok_reply("")),
+            "/usr/bin/killall" if kills.fetch_add(1, Ordering::SeqCst) > 0 => {
+                Ok(fail_reply(1, "rollback killall denied"))
+            }
+            "/usr/bin/pgrep" | "/usr/bin/killall" => Ok(daemon.reply(call)),
+            _ => panic!("unexpected call: {call:?}"),
+        });
+        let layout = Layout {
+            home: tmp.path().into(),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        let paths = restart_paths(tmp.path());
+        let err = apply_root(&ops, &candidate, 501, false, &paths, &|| hal(false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rollback coreaudiod restart failed"), "{err}");
+        assert!(err.contains("rollback killall denied"), "{err}");
+        assert!(!paths.hal_bundle.exists());
+    }
+
+    /// Install (`Some(bundle)`) or uninstall on a remote host whose SSH reports exit 0 for every
+    /// privileged command. `probe` is the stdout of the sudo probe, and `after` the reply to
+    /// `driver status` once a privileged command was sent. Returns the result, what was said, and
+    /// the SSH commands.
+    fn remote_run(
+        bundle: Option<&Path>,
+        probe: &'static str,
+        after: Reply,
+    ) -> (io::Result<()>, Vec<String>, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("omnimic");
+        fs::write(&fake_bin, b"fake-omnimic-bin").unwrap();
+        let mutated = AtomicBool::new(false);
+        let runner = MockRunner::new(move |call| {
+            if call.program == "/usr/bin/tar" {
+                return Ok(ok_reply(""));
+            }
+            if call.args == ["--version"] {
+                return Ok(ok_reply("omnimic 0.1.0+test\n"));
+            }
+            assert_eq!(call.program, "/usr/bin/ssh", "unexpected call: {call:?}");
+            let cmd = call.args.last().map(String::as_str).unwrap_or("");
+            Ok(match cmd {
+                "id -u" => ok_reply("502\n"),
+                REMOTE_SUDO_PROBE => ok_reply(probe),
+                _ if cmd.contains("mktemp -d /tmp/omnimic-driver.XXXXXXXX") => {
+                    ok_reply("/tmp/omnimic-driver.Swallow1\n")
+                }
+                _ if cmd.contains("driver status --json") => {
+                    if mutated.load(Ordering::SeqCst) {
+                        after.clone()
+                    } else {
+                        ok_reply(ABSENT_STATUS)
+                    }
+                }
+                _ if cmd.starts_with("sudo -n /bin/sh -c") => {
+                    mutated.store(true, Ordering::SeqCst);
+                    ok_reply("")
+                }
+                _ if cmd.starts_with("rm -rf") => ok_reply(""),
+                _ => panic!("unexpected ssh command: {cmd}"),
+            })
+        });
+        let layout = Layout {
+            home: tmp.path().into(),
+            uid: 501,
+        };
+        let said = Mutex::new(Vec::<String>::new());
+        let say = |s: &str| said.lock().unwrap().push(s.to_owned());
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        let cfg: Config = serde_json::from_str(
+            r#"{"slots":{"0":{"name":"ska","ssh":"ska"},"1":{"name":"mac","ssh":null}}}"#,
+        )
+        .unwrap();
+        let result = match bundle {
+            Some(bundle) => install(
+                &ops,
+                Some(&cfg),
+                &fake_bin,
+                InstallOpts {
+                    bundle: Some(bundle.into()),
+                    remote: Some("ska".into()),
+                    force: true,
+                    allow_adhoc: false,
+                    is_tty: false,
+                },
+            ),
+            None => uninstall(&ops, Some(&cfg), &fake_bin, Some("ska"), false),
+        };
+        let calls = runner.calls.lock().unwrap();
+        let ssh = calls
+            .iter()
+            .filter(|c| c.program == "/usr/bin/ssh")
+            .filter_map(|c| c.args.last().cloned())
+            .collect();
+        (result, said.into_inner().unwrap(), ssh)
+    }
+
+    /// The staged binary reports the status after the privileged command and before cleanup.
+    fn assert_status_between_mutation_and_cleanup(ssh: &[String]) {
+        let [.., mutate, status, cleanup] = ssh else {
+            panic!("too few ssh commands: {ssh:?}");
+        };
+        assert!(mutate.starts_with("sudo -n /bin/sh -c"), "{mutate}");
+        assert_eq!(
+            status,
+            "'/tmp/omnimic-driver.Swallow1/omnimic' driver status --json"
+        );
+        assert_eq!(cleanup, "rm -rf '/tmp/omnimic-driver.Swallow1'");
+    }
+
+    #[test]
+    fn remote_sudo_probe_requires_the_token_when_ssh_swallows_exit_codes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = make_bundle(&tmp.path().join("cand"), "0.1.0", 502, b"driver");
+        // Exit 0 every time: nothing printed, unrelated output, and an echo of the command.
+        for stdout in ["", "Welcome\n", REMOTE_SUDO_PROBE] {
+            for bundle in [Some(bundle.as_path()), None] {
+                let (result, _, ssh) = remote_run(bundle, stdout, ok_reply(""));
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("requires a password"), "{err}");
+                assert_eq!(
+                    ssh.last().map(String::as_str),
+                    Some(REMOTE_SUDO_PROBE),
+                    "nothing may be uploaded or run after a failed probe: {ssh:?}"
+                );
+            }
+            let runner = MockRunner::new(move |_| Ok(ok_reply(stdout)));
+            let layout = Layout {
+                home: tmp.path().into(),
+                uid: 501,
+            };
+            let say = |_: &str| {};
+            let ops = Ops {
+                runner: &runner,
+                layout: &layout,
+                timing: Timing::default(),
+                say: &say,
+            };
+            let err = run_remote_sudo(&ops, "ska", "/usr/bin/true", false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        }
+        // The probe command prints exactly the token, and only if `sudo` succeeds.
+        for (sudo, expected) in [("true", REMOTE_SUDO_TOKEN), ("false", "")] {
+            let script = REMOTE_SUDO_PROBE.replace("sudo -n true", sudo);
+            let out = Command::new("/bin/sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn install_remote_verifies_status_after_apply_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = make_bundle(&tmp.path().join("cand"), "0.1.0", 502, b"driver");
+        let sha = bundle_sha256(&bundle).unwrap();
+        let live = installed_status(&sha, 502, "developer_id");
+
+        let (result, said, ssh) = remote_run(Some(&bundle), REMOTE_SUDO_TOKEN, ok_reply(&live));
+        result.unwrap();
+        assert_status_between_mutation_and_cleanup(&ssh);
+        assert!(said.iter().any(|s| s.contains("installed and verified")));
+
+        for after in [
+            ok_reply(ABSENT_STATUS),
+            ok_reply(&installed_status("0ld", 502, "developer_id")),
+            ok_reply(&installed_status(&sha, 501, "developer_id")),
+            ok_reply(&installed_status(&sha, 502, "adhoc")),
+            ok_reply(&live.replace(r#""hal_healthy":true"#, r#""hal_healthy":false"#)),
+            ok_reply(""),
+            fail_reply(127, "omnimic: command not found"),
+        ] {
+            let shown = format!("{after:?}");
+            let (result, said, ssh) = remote_run(Some(&bundle), REMOTE_SUDO_TOKEN, after);
+            let err = result.expect_err(&shown).to_string();
+            assert!(err.contains("post-install verification failed"), "{err}");
+            assert_status_between_mutation_and_cleanup(&ssh);
+            assert!(
+                !said.iter().any(|s| s.contains("installed and verified")),
+                "{said:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_remote_verifies_status_after_uninstall_root() {
+        let (result, said, ssh) = remote_run(None, REMOTE_SUDO_TOKEN, ok_reply(ABSENT_STATUS));
+        result.unwrap();
+        assert_status_between_mutation_and_cleanup(&ssh);
+        assert!(said.iter().any(|s| s.contains("driver uninstalled")));
+
+        for after in [
+            ok_reply(r#"{"installed":true,"hal_live":false}"#),
+            ok_reply(r#"{"installed":false,"hal_live":true}"#),
+            // `hal_live` is false here only because the HAL could not be asked.
+            ok_reply(r#"{"installed":false,"hal_live":false,"hal_error":"busy"}"#),
+            // Absent fields are not proof of absence.
+            ok_reply("{}"),
+            ok_reply(""),
+            fail_reply(255, "connection lost"),
+        ] {
+            let shown = format!("{after:?}");
+            let (result, said, ssh) = remote_run(None, REMOTE_SUDO_TOKEN, after);
+            let err = result.expect_err(&shown).to_string();
+            assert!(err.contains("post-uninstall verification failed"), "{err}");
+            assert_status_between_mutation_and_cleanup(&ssh);
+            assert!(
+                !said.iter().any(|s| s.contains("driver uninstalled")),
+                "{said:?}"
+            );
+        }
     }
 }
