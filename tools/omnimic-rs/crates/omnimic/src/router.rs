@@ -774,11 +774,11 @@ struct TimestampFifo {
     len: usize,
     window: usize,
     latency_frames: usize,
-    wet_active: bool,
+    has_stateful_history: bool,
     epoch_oldest_ns: Option<u64>,
 }
 impl TimestampFifo {
-    fn new(latency_frames: usize, wet_active: bool) -> Self {
+    fn new(latency_frames: usize, has_stateful_history: bool) -> Self {
         let window = (latency_frames.div_ceil(BLOCK) + 1).clamp(1, TIMESTAMP_FIFO_CAP);
         Self {
             buf: [0; TIMESTAMP_FIFO_CAP],
@@ -786,7 +786,7 @@ impl TimestampFifo {
             len: 0,
             window,
             latency_frames,
-            wet_active,
+            has_stateful_history,
             epoch_oldest_ns: None,
         }
     }
@@ -842,11 +842,11 @@ impl TimestampFifo {
     fn epoch_oldest_ns(&self) -> Option<u64> {
         self.epoch_oldest_ns
     }
-    /// Lower bound on ALL audio present in the pipeline's wet denoiser state epoch.
-    /// When wet denoising is active, equals `epoch_oldest_ns.min(window_oldest)`;
-    /// when `Off` or `mix == 0.0`, equals `window_oldest`.
+    /// Lower bound on ALL audio present in the pipeline's stateful DSP history epoch.
+    /// When wet denoising or a nonzero HPF is active, equals `epoch_oldest_ns.min(window_oldest)`;
+    /// otherwise equals `window_oldest`.
     fn state_epoch_oldest(&self, window_oldest: u64) -> u64 {
-        if self.wet_active
+        if self.has_stateful_history
             && let Some(epoch_oldest) = self.epoch_oldest_ns
         {
             window_oldest.min(epoch_oldest)
@@ -903,9 +903,10 @@ impl Processed {
         reconnect: Arc<ReconnectSignal>,
     ) -> Result<Self, PrepareError> {
         let wet_active = denoiser.kind != crate::denoise::DenoiserKind::Off && denoiser.mix > 0.0;
+        let has_stateful_history = wet_active || settings.hpf_hz > 0.0;
         let processor = Denoiser::new(denoiser)?;
         let pipeline = Pipeline::with_processor(settings, processor)?;
-        let ts_fifo = TimestampFifo::new(pipeline.latency_frames(), wet_active);
+        let ts_fifo = TimestampFifo::new(pipeline.latency_frames(), has_stateful_history);
         Ok(Self {
             reader,
             pipeline,
@@ -3243,6 +3244,167 @@ mod tests {
         assert!(
             accepted >= 4,
             "post-ready frames must be accepted after crossing readiness floor (accepted={accepted})"
+        );
+    }
+
+    #[test]
+    fn dry_hpf_delayed_ready_notify_rejects_tainted_queued_frames_and_resumes() {
+        let (mut io, reader, shared) = capture_channel();
+        let reconnect = Arc::new(ReconnectSignal::default());
+        let mut processed = Processed::with_reconnect(
+            reader,
+            Settings {
+                hpf_hz: 80.0,
+                ..Settings::default()
+            },
+            DenoiserConfig {
+                kind: crate::denoise::DenoiserKind::Off,
+                mix: 1.0,
+                ..Default::default()
+            },
+            Arc::clone(&reconnect),
+        )
+        .unwrap();
+        shared.set_route_gen(1, 500 * MS);
+
+        // Loud low-frequency signal before ready_ns to charge the 80 Hz HPF biquad.
+        let mut loud = [0.0_f32; BLOCK];
+        for (i, sample) in loud.iter_mut().enumerate() {
+            *sample = 0.8 * (2.0 * std::f32::consts::PI * 60.0 * i as f32 / RATE as f32).sin();
+        }
+        let silence = [0.0_f32; BLOCK];
+        let ready_ns = 1060 * MS;
+
+        // Phase 1: Queue pre-ready loud audio AND post-ready silence BEFORE ready_floor_ns
+        // is published (delayed notify).
+        for step in 0..6_u64 {
+            let ts = (1000 + step * 10) * MS;
+            io.capture(
+                &[BufferRef {
+                    data: &loud,
+                    channels: 1,
+                }],
+                ts,
+            );
+            let now_ns = ts + 10 * MS;
+            let (_, stamps) = processed.read(now_ns, Some(0)).unwrap();
+            assert!(
+                !crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    ready_ns,
+                    now_ns,
+                ),
+                "pre-ready frame at {ts} must be rejected"
+            );
+        }
+
+        let mut saw_tainted_post_ready_frame = false;
+        let mut saw_nonzero_hpf_tail = false;
+        for step in 0..3_u64 {
+            let ts = (1060 + step * 10) * MS;
+            io.capture(
+                &[BufferRef {
+                    data: &silence,
+                    channels: 1,
+                }],
+                ts,
+            );
+            let now_ns = ts + 10 * MS;
+            let (frame, stamps) = processed.read(now_ns, Some(0)).unwrap();
+            let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            if peak > 1e-4 {
+                saw_nonzero_hpf_tail = true;
+            }
+            if stamps.captured_ns >= ready_ns {
+                saw_tainted_post_ready_frame = true;
+            }
+            assert!(
+                stamps.state_epoch_ns <= 1000 * MS,
+                "tainted queued frame at {ts} must retain pre-ready state_epoch_ns (got {})",
+                stamps.state_epoch_ns
+            );
+            assert!(
+                !crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    ready_ns,
+                    now_ns,
+                ),
+                "tainted queued frame at {ts} must be rejected by transport::live_epoch"
+            );
+        }
+        assert!(
+            saw_tainted_post_ready_frame && saw_nonzero_hpf_tail,
+            "test must exercise queued post-ready frames with nonzero HPF tail"
+        );
+
+        // Phase 2: Delayed ready_floor_ns notification arrives; next frame crosses the floor,
+        // resets the HPF biquad, and resumes clean delivery.
+        reconnect.notify(0, ready_ns);
+        let mut accepted_silence = 0_usize;
+        for step in 0..6_u64 {
+            let ts = (1090 + step * 10) * MS;
+            io.capture(
+                &[BufferRef {
+                    data: &silence,
+                    channels: 1,
+                }],
+                ts,
+            );
+            let now_ns = ts + 10 * MS;
+            let (frame, stamps) = processed.read(now_ns, Some(0)).unwrap();
+            if crate::transport::live_epoch(
+                stamps.captured_ns,
+                stamps.state_epoch_ns,
+                ready_ns,
+                now_ns,
+            ) {
+                accepted_silence += 1;
+                for (idx, &sample) in frame.pcm.iter().enumerate() {
+                    assert_eq!(
+                        sample, 0.0,
+                        "post-reset HPF tail leaked at step {step} sample {idx}: {sample}"
+                    );
+                }
+            }
+        }
+        assert!(
+            accepted_silence >= 4,
+            "post-reset silence must be accepted (accepted={accepted_silence})"
+        );
+
+        // Verify post-recovery audio flows cleanly after the reset.
+        let mut post_tone = [0.0_f32; BLOCK];
+        for (i, sample) in post_tone.iter_mut().enumerate() {
+            *sample = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / RATE as f32).sin();
+        }
+        let mut post_peak = 0.0_f32;
+        for step in 0..4_u64 {
+            let ts = (1150 + step * 10) * MS;
+            io.capture(
+                &[BufferRef {
+                    data: &post_tone,
+                    channels: 1,
+                }],
+                ts,
+            );
+            let now_ns = ts + 10 * MS;
+            let (frame, stamps) = processed.read(now_ns, Some(0)).unwrap();
+            assert!(
+                crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    ready_ns,
+                    now_ns,
+                ),
+                "post-recovery audio at {ts} must be accepted"
+            );
+            post_peak = post_peak.max(frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max));
+        }
+        assert!(
+            post_peak > 0.1,
+            "post-recovery audio must resume cleanly (peak={post_peak})"
         );
     }
 }
