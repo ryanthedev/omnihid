@@ -835,6 +835,13 @@ fn process_ab_with_hooks(
         extra_st.check_dest_safe(extra_c, extra, input_id, &extra_others)?;
     }
 
+    // Preflight both pinned destination parent directories before unlinking any existing
+    // report.json or overwriting any mode WAVs.
+    ab_stage.verify_parent_unchanged()?;
+    if let Some(extra_st) = extra_stage.as_ref() {
+        extra_st.verify_parent_unchanged()?;
+    }
+
     // Remove any stale pre-existing report.json via unlinkat(parent_fd, ...) before overwriting
     // mode WAVs so a failed rerender mid-publish can never leave a stale report describing old files.
     ab_stage.unlink_dest(&report_c)?;
@@ -1439,6 +1446,59 @@ mod tests {
             assert!(
                 !ab_dir.join(name).exists(),
                 "must not publish {name} into replacement ab_dir"
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_only_extra_output_parent_preserves_existing_ab_dir_and_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let input1 = dir.path().join("in1.wav");
+        let input2 = dir.path().join("in2.wav");
+        write_impulse_wav(&input1, 480, 100);
+        write_impulse_wav(&input2, 960, 200);
+
+        let ab_dir = dir.path().join("ab_existing");
+        process_ab(&input1, &ab_dir, None, &Dsp::default()).unwrap();
+
+        let original_files: Vec<(&str, Vec<u8>)> =
+            ["off.wav", "rnnoise.wav", "dfn3.wav", "report.json"]
+                .into_iter()
+                .map(|name| (name, fs::read(ab_dir.join(name)).unwrap()))
+                .collect();
+
+        let extra_parent = dir.path().join("extra_parent");
+        fs::create_dir(&extra_parent).unwrap();
+        let extra_moved = dir.path().join("extra_parent_moved");
+        let extra_out = extra_parent.join("extra.wav");
+
+        let err = process_ab_with_hooks(
+            &input2,
+            &ab_dir,
+            Some(&extra_out),
+            &Dsp::default(),
+            |_| {},
+            |_| {
+                fs::rename(&extra_parent, &extra_moved).unwrap();
+                fs::create_dir(&extra_parent).unwrap();
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            !extra_parent.join("extra.wav").exists(),
+            "must not publish extra output into replacement directory"
+        );
+        assert!(
+            !extra_moved.join("extra.wav").exists(),
+            "must not publish extra output into moved directory"
+        );
+        for (name, expected_bytes) in original_files {
+            assert_eq!(
+                fs::read(ab_dir.join(name)).unwrap(),
+                expected_bytes,
+                "existing {name} in ab_dir must remain completely untouched when extra output parent preflight fails"
             );
         }
     }
