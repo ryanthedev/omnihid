@@ -40,13 +40,25 @@ const MAX_CANDIDATES: usize = 16;
 /// Slots hold about two evidence windows each, and a window can recur only a few times
 /// before it is a loop.
 const WINDOW_LINKS: usize = 32;
-/// Samples per push by which each run grows backwards.
-const BACKFILL: u64 = 13;
+/// Samples per push by which each run grows backwards. At the longest period, the first
+/// sample of a replay can be compared for only 16,384 pushes. A run proposed later than
+/// about 15,290 samples into it cannot reach back that far, and needs newer evidence.
+const BACKFILL: u64 = 14;
+/// Comparisons to keep `runs` going, and one more to see that each other run has ended.
+const fn upkeep(runs: u64) -> u64 {
+    MAX_CANDIDATES as u64 + runs * BACKFILL
+}
+/// Comparisons to start runs. An evidence window that cannot be compared at once may
+/// start one, too.
+const STARTS: u64 = (GRAM_LINKS + ANCHOR_LINKS + PHRASE_LINKS + 1) as u64 * GRAM;
 /// Most sample comparisons that one push can make, besides those paid from the budget.
-/// An evidence window that cannot be compared at once may start one more run.
-const MAX_COMPARISONS: u64 = 1
-    + MAX_CANDIDATES as u64 * (1 + BACKFILL)
-    + (GRAM_LINKS + ANCHOR_LINKS + PHRASE_LINKS + 1) as u64 * GRAM;
+/// Runs only start in a free place, so never while all places keep theirs going. The
+/// first comparison is with the previous sample.
+const MAX_COMPARISONS: u64 = {
+    let full = upkeep(MAX_CANDIDATES as u64);
+    let free = upkeep(MAX_CANDIDATES as u64 - 1) + STARTS;
+    1 + if full > free { full } else { free }
+};
 /// Comparisons saved up for evidence windows: enough for any window, and the refill per push.
 const MAX_BUDGET: u64 = HISTORY as u64;
 const BUDGET_REFILL: u64 = 256;
@@ -798,6 +810,34 @@ mod tests {
                 assert!(rest.iter().all(|f| f.is_some()));
             }
         }
+    }
+    /// The first pulse recurs too often to be followed back a whole period, so the period is
+    /// only proposed at the plateau. By the last sample of the evidence, the first one has no
+    /// counterpart left, so the run must reach back to it before then.
+    #[test]
+    fn backfill_reaches_the_first_sample_before_it_is_overwritten() {
+        const PERIOD: usize = MAX_PERIOD as usize;
+        const REPLAYED: usize = 17_407;
+        let mut block = vec![0.; PERIOD];
+        block[0] = 0.25;
+        block[15_249..=16_384].fill(-0.5);
+        for j in 0..1_022_u16 {
+            block[16_385 + usize::from(j)] = f32::from(j + 1) / 2_048.;
+        }
+        for i in 0..9 {
+            block[20_000 + 100 * i] = 0.25;
+        }
+        let input = [&block[..], &block[..REPLAYED], &[0.75]].concat();
+        // The very last replayed sample completes the evidence.
+        let last = PERIOD + REPLAYED - 1;
+        assert_eq!(first_evidence(&input, PERIOD), Some(last));
+        let mut detector = FrozenDetector::new();
+        for (n, x) in input.iter().enumerate() {
+            let found = (n == last).then_some(Frozen { period: MAX_PERIOD });
+            assert_eq!(detector.push(*x), found, "at {n}");
+        }
+        // Counting from one, as `last` is the index.
+        assert_eq!(last + 1, 263_167);
     }
     /// Comparisons made by each push.
     fn work(detector: &mut FrozenDetector, input: &[f32]) -> Vec<u64> {
