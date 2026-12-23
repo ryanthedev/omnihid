@@ -89,6 +89,10 @@ impl<P: AudioProcessor> Pipeline<P> {
     pub fn latency_frames(&self) -> usize {
         self.processor.latency_frames() + self.limiter.latency_frames()
     }
+    /// Inspect processor telemetry or synchronize an offline render between hops.
+    pub fn processor(&self) -> &P {
+        &self.processor
+    }
     pub fn limiter(&self) -> &Limiter {
         &self.limiter
     }
