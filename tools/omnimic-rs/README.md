@@ -111,7 +111,7 @@ different v1, move `v1-backup` away before you run `install`. `install` warns if
 v1. It uses only local files, so it needs no network.
 
 Before stopping v2 it checks that the backup is v1's, that its Python can load `omnimic.py`,
-and that `tools/omnimic/build/omnimic-capture` is there. Otherwise it refuses, so keep
+and that `tools/omnimic/build/omnimic-capture --list-devices` runs. Otherwise it refuses, so keep
 `tools/omnimic` and its `build` where they are. It succeeds only when v1 itself answers on the
 control socket. If v1 does not, see `~/.config/omnimic/router.log`.
 

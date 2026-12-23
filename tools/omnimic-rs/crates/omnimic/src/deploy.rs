@@ -1,7 +1,7 @@
 //! `omnimic deploy`: replace the binary on every remote, or leave it as it was.
 use crate::{
     config::Config,
-    ops::{Call, Ops, quote, remote_path},
+    ops::{Call, Input, Ops, quote, remote_path},
     sink::{DEVICE, DeviceHealth},
 };
 use serde_json::Value;
@@ -83,7 +83,7 @@ pub fn deploy(ops: &Ops<'_>, config: &Config, binary: &Path, allow_adhoc: bool) 
         // Do not depend on which login shell the remote has.
         let command = format!("exec /bin/sh -c {}", quote(&command));
         let mut call = Call::ssh(alias, command, Duration::from_secs(120));
-        call.stdin = Some(staged.to_path_buf());
+        call.stdin = Input::File(staged.to_path_buf());
         match ops.check(&call) {
             Ok(reply) => {
                 ops.say(format!("{alias}: deployed {version}"));

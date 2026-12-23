@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     control,
-    ops::{Call, LABEL, Ops, utf8},
+    ops::{Call, Input, LABEL, Ops, utf8},
     router,
     state::{atomic_json, atomic_write},
 };
@@ -218,8 +218,11 @@ impl Ops<'_> {
         if self.agent_owner(&plist)? != Some(Owner::V1) {
             return Err(foreign("is not v1's LaunchAgent"));
         }
-        let args = ["-convert", "json", "-o", "-", "--", utf8(&saved)?];
-        let reply = self.runner.run(&Call::new("/usr/bin/plutil", args))?;
+        // From memory, so that what is checked here is exactly what gets restored.
+        let reply = self.runner.run(&Call {
+            stdin: Input::Bytes(plist.clone()),
+            ..Call::new("/usr/bin/plutil", ["-convert", "json", "-o", "-", "-"])
+        })?;
         if !reply.ok() {
             return Err(foreign(&format!("is unreadable: {}", reply.explain())));
         }
@@ -244,6 +247,15 @@ impl Ops<'_> {
             }
             _ => return Err(foreign(&format!("does not start v1, but {args}"))),
         };
+        // launchd runs `Program`, if there is one, instead of the first argument.
+        if let Some(program) = agent.get("Program")
+            && program.as_str().map(Path::new) != Some(interpreter.as_path())
+        {
+            return Err(foreign(&format!(
+                "has the Program {program} instead of {}",
+                interpreter.display()
+            )));
+        }
         // A relative target counts from the directory of the original link.
         let original = self.layout.link();
         let linked = original.parent().unwrap_or(Path::new("/")).join(&link);
@@ -271,7 +283,14 @@ impl Ops<'_> {
         // v1 looks for its capture program next to the real script.
         let script = fs::canonicalize(&v1.script).map_err(at(&v1.script))?;
         require_executable(&v1.interpreter)?;
-        require_executable(&script.with_file_name("build").join("omnimic-capture"))?;
+        let capture = script.with_file_name("build").join("omnimic-capture");
+        require_executable(&capture)?;
+        // It may still not launch, for example if it was built for another Mac. This neither
+        // records nor needs microphone access.
+        self.check(&Call {
+            timeout: Duration::from_secs(5),
+            ..Call::new(utf8(&capture)?, ["--list-devices"])
+        })?;
         // Loads all of v1, but exits before it reads or changes anything.
         let args = [utf8(&v1.script)?, "--help"];
         let help = self.check(&Call {

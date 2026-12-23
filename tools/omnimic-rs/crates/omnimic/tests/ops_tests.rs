@@ -2,13 +2,13 @@
 //!
 //! Nothing here reaches launchd, the keychain, codesign or the network: [`World`] answers
 //! every process call. It runs the script that `deploy` sends over SSH for real, but in a
-//! local shell whose home is a temporary directory. It also runs `plutil` and a fake Python
-//! for real, on files in that directory.
+//! local shell whose home is a temporary directory. It also runs `plutil`, a fake Python and
+//! a fake capture program for real, on data in that directory.
 use omnimic::{
     audio::backend::{BackendError, FakeBackend, FakeState, MicAuthorization, Transport},
     config::Config,
     deploy, diag, install,
-    ops::{self, Call, Layout, Ops, Reply, Runner, Timing, VERSION},
+    ops::{self, Call, Input, Layout, Ops, Reply, Runner, Timing, VERSION},
     selftest::{self, Outcome, Probe, Stage, TCC_ZEROED, Wiring},
     sink,
 };
@@ -92,7 +92,8 @@ impl World {
         // Not in TMPDIR, whose length may exceed what a socket path allows.
         let root = tempfile::Builder::new()
             .prefix("omt")
-            .tempdir_in("/tmp")
+            // Resolved, because v1's capture program is called by its real path.
+            .tempdir_in(fs::canonicalize("/tmp").unwrap())
             .unwrap();
         let layout = Layout {
             home: root.path().join("home"),
@@ -186,7 +187,10 @@ esac
     /// A v1 that is installed and running. Returns its plist and script.
     fn install_v1(&self) -> (String, PathBuf) {
         let script = self.layout.home.join("repo/omnimic.py");
-        write_executable(&self.capture(), "capture");
+        write_executable(
+            &self.capture(),
+            "#!/bin/sh\n[ \"$*\" = --list-devices ] && echo Microphone\n",
+        );
         fs::write(&script, "v1").unwrap();
         write_executable(
             &self.python(),
@@ -234,7 +238,8 @@ esac
                 let pause = self.pause.lock().unwrap().take();
                 if let Some((reached, resume)) = pause {
                     reached.send(()).unwrap();
-                    resume.recv().unwrap();
+                    // Never blocks a `thread::scope` whose test has failed.
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
                 }
                 *self.leaving.lock().unwrap() = Some(self.lingers.load(Ordering::SeqCst));
                 let _ = fs::remove_file(self.layout.socket());
@@ -279,7 +284,7 @@ esac
         };
         let home = self.root.path().join(alias);
         let mut stdin = Stdio::null();
-        if let Some(path) = &call.stdin {
+        if let Input::File(path) = &call.stdin {
             let mut bytes = fs::read(path)?;
             if home.join("drops-upload").exists() {
                 bytes.truncate(bytes.len() / 2);
@@ -327,7 +332,9 @@ impl Runner for World {
             "cargo" => reply(0, ""),
             _ if args == ["--version"] => reply(0, &format!("omnimic {VERSION}\n")),
             "/usr/bin/plutil" => return ops::System.run(call),
-            program if Path::new(program) == self.python() => return ops::System.run(call),
+            program if [self.python(), self.capture()].contains(&program.into()) => {
+                return ops::System.run(call);
+            }
             program => panic!("unexpected process {program} {args:?}"),
         })
     }
@@ -760,12 +767,13 @@ fn v1_is_backed_up_once_and_comes_back() {
     assert!(world.loaded.load(Ordering::SeqCst));
     // Only local tools, so it works without a network.
     for call in &world.calls.lock().unwrap()[earlier..] {
-        let python = world.python();
+        let (python, capture) = (world.python(), world.capture());
         let local = [
             "/usr/sbin/system_profiler",
             "/bin/launchctl",
             "/usr/bin/plutil",
             python.to_str().unwrap(),
+            capture.to_str().unwrap(),
         ];
         assert!(local.contains(&&*call.program), "{call:?}");
     }
@@ -869,9 +877,10 @@ fn every_lifecycle_command_takes_the_operation_lock() {
     ];
     for command in commands {
         let world = World::new();
-        let lock = File::create(world.layout.operation_lock()).unwrap();
-        lock.try_lock().unwrap();
         thread::scope(|scope| {
+            // Owned by this closure, so that a failed assertion releases it.
+            let lock = File::create(world.layout.operation_lock()).unwrap();
+            lock.try_lock().unwrap();
             let waiting = scope.spawn(|| world.with(command));
             eventually("the command waits", || world.said().contains(WAITING));
             assert!(world.calls("launchctl", "").is_empty());
@@ -888,7 +897,33 @@ fn rollback_refuses_a_backup_that_cannot_run() {
         let saved = world.layout.backup().join("com.omnihid.omnimic.plist");
         fs::write(saved, v1_plist(label, args)).unwrap();
     }
-    let cases: [(&str, Break); 11] = [
+    /// Valid `ProgramArguments`, but launchd would run `program`.
+    fn program(world: &World, program: &str) {
+        let saved = world.layout.backup().join("com.omnihid.omnimic.plist");
+        let plist = fs::read_to_string(&saved).unwrap();
+        let end = "</dict></plist>";
+        assert!(plist.contains(end));
+        let with = format!("<key>Program</key>{program}{end}");
+        fs::write(saved, plist.replace(end, &with)).unwrap();
+    }
+    let cases: [(&str, Break); 18] = [
+        ("no audio library", |w, _| {
+            write_executable(
+                &w.capture(),
+                "#!/bin/sh\necho no audio library >&2; exit 1\n",
+            );
+        }),
+        ("omnimic-capture", |w, _| {
+            write_executable(&w.capture(), "#!/nonexistent/interpreter\n");
+        }),
+        ("has the Program", |w, _| {
+            program(w, "<string>/usr/bin/true</string>");
+        }),
+        ("has the Program", |w, _| program(w, "<string></string>")),
+        ("has the Program", |w, _| program(w, "<integer>1</integer>")),
+        ("has the Program", |w, _| program(w, "<array/>")),
+        // The key without any value.
+        ("is unreadable", |w, _| program(w, "")),
         ("omnimic-capture", |w, _| {
             fs::remove_file(w.capture()).unwrap();
         }),
@@ -943,6 +978,49 @@ fn rollback_refuses_a_backup_that_cannot_run() {
         let link = fs::read_link(world.layout.link()).unwrap();
         assert_eq!(link, world.layout.binary());
     }
+}
+#[test]
+fn rollback_accepts_a_program_that_is_the_interpreter() {
+    let world = World::new();
+    let (plist, _) = world.install_v1();
+    let python = world.python();
+    let program = format!(
+        "<dict><key>Program</key><string>{}</string>",
+        python.display()
+    );
+    let plist = plist.replace("<dict>", &program);
+    fs::write(world.layout.plist(), &plist).unwrap();
+    world.install().unwrap();
+    let earlier = world.calls.lock().unwrap().len();
+    world.with(install::rollback_v1).unwrap();
+    assert_eq!(fs::read_to_string(world.layout.plist()).unwrap(), plist);
+
+    let calls = world.calls.lock().unwrap()[earlier..].to_vec();
+    let position = |wanted: &dyn Fn(&Call) -> bool| calls.iter().position(wanted).unwrap();
+    // It checks the bytes that it restores, not whatever the path names by then.
+    let checked = &calls[position(&|c| c.program == "/usr/bin/plutil")];
+    assert_eq!(checked.args, ["-convert", "json", "-o", "-", "-"]);
+    assert_eq!(checked.stdin, Input::Bytes(plist.into_bytes()));
+    let listed = position(&|c| c.args == ["--list-devices"]);
+    assert!(listed < position(&|c| c.args[0] == "bootout"));
+}
+#[test]
+fn a_process_reads_its_input_from_memory() {
+    // More than a pipe holds.
+    let text = "omnimic\n".repeat(100_000);
+    let call = |program: &str, args: &[&str], timeout| Call {
+        stdin: Input::Bytes(text.clone().into_bytes()),
+        timeout,
+        ..Call::new(program, args.iter().copied())
+    };
+    let patient = Duration::from_secs(20);
+    let echoed = ops::System.run(&call("/bin/cat", &[], patient)).unwrap();
+    assert!(echoed.ok() && echoed.stdout == text);
+    // One that ignores its input still decides the result, or runs into its deadline.
+    let ignored = ops::System.run(&call("/usr/bin/false", &[], patient));
+    assert_eq!(ignored.unwrap().code, Some(1));
+    let stuck = ops::System.run(&call("/bin/sleep", &["20"], Duration::from_millis(50)));
+    assert_eq!(stuck.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
 #[test]
 fn rollback_succeeds_only_once_v1_itself_answers() {

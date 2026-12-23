@@ -2,7 +2,7 @@
 use crate::audio::tcc::{Requirement, parse_requirement};
 use std::{
     fs::{self, File, Permissions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -16,13 +16,20 @@ pub const LABEL: &str = "com.omnihid.omnimic";
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("OMNIMIC_SOURCE_ID"));
 const SHORT: Duration = Duration::from_secs(20);
 
+/// What a process reads from its standard input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Input {
+    #[default]
+    Empty,
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
 /// One external process, always with a deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub program: String,
     pub args: Vec<String>,
-    /// Streamed to the process. Otherwise its input is empty.
-    pub stdin: Option<PathBuf>,
+    pub stdin: Input,
     pub timeout: Duration,
 }
 impl Call {
@@ -30,7 +37,7 @@ impl Call {
         Self {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
-            stdin: None,
+            stdin: Input::Empty,
             timeout: SHORT,
         }
     }
@@ -90,8 +97,9 @@ impl Runner for System {
     fn run(&self, call: &Call) -> io::Result<Reply> {
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", call.program));
         let stdin = match &call.stdin {
-            Some(path) => Stdio::from(File::open(path)?),
-            None => Stdio::null(),
+            Input::Empty => Stdio::null(),
+            Input::File(path) => Stdio::from(File::open(path)?),
+            Input::Bytes(_) => Stdio::piped(),
         };
         let mut child = Command::new(&call.program)
             .args(&call.args)
@@ -103,6 +111,13 @@ impl Runner for System {
         let missing = || io::Error::other("process pipe is missing");
         let stdout = collect(child.stdout.take().ok_or_else(missing)?);
         let stderr = collect(child.stderr.take().ok_or_else(missing)?);
+        let feeder = match &call.stdin {
+            Input::Bytes(bytes) => {
+                let pipe = child.stdin.take().ok_or_else(missing)?;
+                Some(feed(pipe, bytes.clone()))
+            }
+            Input::Empty | Input::File(_) => None,
+        };
         let deadline = Instant::now() + call.timeout;
         let status = loop {
             if let Some(status) = child.try_wait()? {
@@ -119,6 +134,9 @@ impl Runner for System {
             }
             thread::sleep(Duration::from_millis(5));
         };
+        if let Some(feeder) = feeder {
+            feeder.join().expect("pipe writer panicked")?;
+        }
         let text = |reader: thread::JoinHandle<io::Result<Vec<u8>>>| {
             let bytes = reader.join().expect("pipe reader panicked")?;
             io::Result::Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -129,6 +147,17 @@ impl Runner for System {
             stderr: text(stderr)?,
         })
     }
+}
+/// Write on a thread, so that a process that does not read cannot outlast its deadline.
+fn feed(
+    mut pipe: impl Write + Send + 'static,
+    bytes: Vec<u8>,
+) -> thread::JoinHandle<io::Result<()>> {
+    thread::spawn(move || match pipe.write_all(&bytes) {
+        // It exited without reading everything. Its exit status says whether that is a failure.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    })
 }
 fn collect(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
@@ -397,7 +426,7 @@ mod tests {
         let input = dir.path().join("input");
         fs::write(&input, "hello").unwrap();
         let mut call = Call::new("/bin/sh", ["-c", "cat; echo oops >&2; exit 3"]);
-        call.stdin = Some(input);
+        call.stdin = Input::File(input);
         let reply = System.run(&call).unwrap();
         assert_eq!((reply.code, &*reply.stdout), (Some(3), "hello"));
         assert_eq!(reply.explain(), "exit 3: oops; hello");
