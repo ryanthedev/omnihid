@@ -192,7 +192,10 @@ unsafe extern "C" fn add_ref(in_driver: *mut c_void) -> ULONG {
         let Some(driver) = (unsafe { driver_ref(in_driver) }) else {
             return 0;
         };
-        driver.ref_count.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+        driver
+            .ref_count
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
     })) {
         Ok(count) => count,
         Err(_) => {
@@ -673,4 +676,3 @@ static VTABLE: AudioServerPlugInDriverInterface = AudioServerPlugInDriverInterfa
 
 #[cfg(test)]
 mod tests;
-

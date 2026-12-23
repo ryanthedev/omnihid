@@ -2,6 +2,7 @@
 #![allow(non_upper_case_globals)]
 
 use crate::{
+    Driver,
     bundle::read_producer_uid,
     ffi::{
         AudioServerPlugInCustomPropertyInfo, Boolean, CFDictionaryRef, CFStringRef, OSStatus,
@@ -13,7 +14,6 @@ use crate::{
         kAudioServerPlugInCustomPropertyDataTypeNone, kAudioStreamTerminalTypeMicrophone,
     },
     io::PERIOD,
-    Driver,
 };
 use objc2_core_audio::*;
 use objc2_core_audio_types::{
@@ -21,9 +21,7 @@ use objc2_core_audio_types::{
     kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked,
     kAudioFormatLinearPCM,
 };
-use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
-};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use omnimic_ring::{
     OMNIMIC_NAME, OMNIMIC_UID, PROP_RING_SELECTOR, PROP_STATUS_SELECTOR, RATE, RING_VERSION,
     RingReader, TARGET_DELAY,
@@ -679,9 +677,12 @@ pub unsafe fn get_property_data(
                     write_value(input_asbd(), in_data_size, out_data_size, out_data)
                 }
                 kAudioStreamPropertyAvailableVirtualFormats
-                | kAudioStreamPropertyAvailablePhysicalFormats => {
-                    write_slice(&[input_ranged_format()], in_data_size, out_data_size, out_data)
-                }
+                | kAudioStreamPropertyAvailablePhysicalFormats => write_slice(
+                    &[input_ranged_format()],
+                    in_data_size,
+                    out_data_size,
+                    out_data,
+                ),
                 kAudioObjectPropertyCustomPropertyInfoList => {
                     write_slice::<AudioServerPlugInCustomPropertyInfo>(
                         &[],

@@ -93,8 +93,9 @@ struct DriverGuard(AudioServerPlugInDriverRef);
 
 impl DriverGuard {
     fn new_via_factory() -> Self {
-        let uuid = CFUUID::from_uuid_bytes(None, array_to_uuid_bytes(AUDIO_SERVER_PLUGIN_TYPE_UUID))
-            .expect("valid UUID");
+        let uuid =
+            CFUUID::from_uuid_bytes(None, array_to_uuid_bytes(AUDIO_SERVER_PLUGIN_TYPE_UUID))
+                .expect("valid UUID");
         let raw = unsafe { OmniMic_Create(null(), &raw const *uuid) };
         assert!(!raw.is_null(), "OmniMic_Create returned null");
         Self(raw.cast())
@@ -142,7 +143,11 @@ fn cycle_info(input_sample: i64, current_sample: i64) -> AudioServerPlugInIOCycl
     }
 }
 
-fn get_cf_string(driver: &DriverGuard, obj: AudioObjectID, address: AudioObjectPropertyAddress) -> String {
+fn get_cf_string(
+    driver: &DriverGuard,
+    obj: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) -> String {
     let mut out_ptr: CFStringRef = null();
     let mut size = size_of::<CFStringRef>() as u32;
     let status = unsafe {
@@ -252,7 +257,13 @@ fn factory_and_com_iunknown_vtable() {
     // QueryInterface accepts IUnknown and kAudioServerPlugInDriverInterfaceUUID.
     let mut iface: *mut c_void = null_mut();
     assert_eq!(
-        unsafe { (vt.QueryInterface)(driver.0.cast(), array_to_uuid_bytes(IUNKNOWN_UUID), &raw mut iface) },
+        unsafe {
+            (vt.QueryInterface)(
+                driver.0.cast(),
+                array_to_uuid_bytes(IUNKNOWN_UUID),
+                &raw mut iface,
+            )
+        },
         S_OK
     );
     assert_eq!(iface, driver.0.cast());
@@ -353,7 +364,15 @@ fn exhaustive_property_consistency_and_input_only_spec() {
 
                 let mut size: u32 = 0xDEAD_BEEF;
                 let size_status = unsafe {
-                    (vt.GetPropertyDataSize)(driver.0, obj, 0, &raw const address, 0, null(), &raw mut size)
+                    (vt.GetPropertyDataSize)(
+                        driver.0,
+                        obj,
+                        0,
+                        &raw const address,
+                        0,
+                        null(),
+                        &raw mut size,
+                    )
                 };
 
                 let mut settable: Boolean = 255;
@@ -404,7 +423,8 @@ fn exhaustive_property_consistency_and_input_only_spec() {
                             | PROP_RING_SELECTOR
                             | PROP_STATUS_SELECTOR
                     ) {
-                        let raw = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<*mut CFType>()) };
+                        let raw =
+                            unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<*mut CFType>()) };
                         if let Some(nn) = NonNull::new(raw) {
                             drop(unsafe { CFRetained::from_raw(nn) });
                         }
@@ -434,49 +454,212 @@ fn exhaustive_property_consistency_and_input_only_spec() {
     }
 
     // Verify key Device properties.
-    assert_eq!(get_cf_string(&driver, OBJ_DEVICE, addr(kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal)), OMNIMIC_NAME);
-    assert_eq!(get_cf_string(&driver, OBJ_DEVICE, addr(kAudioObjectPropertyManufacturer, kAudioObjectPropertyScopeGlobal)), "OmniHID");
-    assert_eq!(get_cf_string(&driver, OBJ_DEVICE, addr(kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal)), OMNIMIC_UID);
-    assert_eq!(get_cf_string(&driver, OBJ_DEVICE, addr(kAudioDevicePropertyModelUID, kAudioObjectPropertyScopeGlobal)), "OmniMic_ModelUID");
+    assert_eq!(
+        get_cf_string(
+            &driver,
+            OBJ_DEVICE,
+            addr(kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal)
+        ),
+        OMNIMIC_NAME
+    );
+    assert_eq!(
+        get_cf_string(
+            &driver,
+            OBJ_DEVICE,
+            addr(
+                kAudioObjectPropertyManufacturer,
+                kAudioObjectPropertyScopeGlobal
+            )
+        ),
+        "OmniHID"
+    );
+    assert_eq!(
+        get_cf_string(
+            &driver,
+            OBJ_DEVICE,
+            addr(
+                kAudioDevicePropertyDeviceUID,
+                kAudioObjectPropertyScopeGlobal
+            )
+        ),
+        OMNIMIC_UID
+    );
+    assert_eq!(
+        get_cf_string(
+            &driver,
+            OBJ_DEVICE,
+            addr(
+                kAudioDevicePropertyModelUID,
+                kAudioObjectPropertyScopeGlobal
+            )
+        ),
+        "OmniMic_ModelUID"
+    );
 
     let get_u32 = |obj, sel, scope| -> u32 {
         let a = addr(sel, scope);
         let mut v = 0u32;
         let mut sz = size_of::<u32>() as u32;
         assert_eq!(
-            unsafe { (vt.GetPropertyData)(driver.0, obj, 0, &raw const a, 0, null(), sz, &raw mut sz, (&raw mut v).cast()) },
+            unsafe {
+                (vt.GetPropertyData)(
+                    driver.0,
+                    obj,
+                    0,
+                    &raw const a,
+                    0,
+                    null(),
+                    sz,
+                    &raw mut sz,
+                    (&raw mut v).cast(),
+                )
+            },
             0
         );
         v
     };
 
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal), kAudioDeviceTransportTypeVirtual);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyClockDomain, kAudioObjectPropertyScopeGlobal), 0);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal), PERIOD as u32);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyClockAlgorithm, kAudioObjectPropertyScopeGlobal), kAudioDeviceClockAlgorithmRaw);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyClockIsStable, kAudioObjectPropertyScopeGlobal), 1);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput), TARGET_DELAY as u32);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput), 0);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput), 0);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput), 0);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeInput), 1);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeOutput), 0);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeInput), 0);
-    assert_eq!(get_u32(OBJ_DEVICE, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeOutput), 0);
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyTransportType,
+            kAudioObjectPropertyScopeGlobal
+        ),
+        kAudioDeviceTransportTypeVirtual
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyClockDomain,
+            kAudioObjectPropertyScopeGlobal
+        ),
+        0
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyZeroTimeStampPeriod,
+            kAudioObjectPropertyScopeGlobal
+        ),
+        PERIOD as u32
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyClockAlgorithm,
+            kAudioObjectPropertyScopeGlobal
+        ),
+        kAudioDeviceClockAlgorithmRaw
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyClockIsStable,
+            kAudioObjectPropertyScopeGlobal
+        ),
+        1
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyLatency,
+            kAudioObjectPropertyScopeInput
+        ),
+        TARGET_DELAY as u32
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyLatency,
+            kAudioObjectPropertyScopeOutput
+        ),
+        0
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertySafetyOffset,
+            kAudioObjectPropertyScopeInput
+        ),
+        0
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertySafetyOffset,
+            kAudioObjectPropertyScopeOutput
+        ),
+        0
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyDeviceCanBeDefaultDevice,
+            kAudioObjectPropertyScopeInput
+        ),
+        1
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyDeviceCanBeDefaultDevice,
+            kAudioObjectPropertyScopeOutput
+        ),
+        0
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyDeviceCanBeDefaultSystemDevice,
+            kAudioObjectPropertyScopeInput
+        ),
+        0
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_DEVICE,
+            kAudioDevicePropertyDeviceCanBeDefaultSystemDevice,
+            kAudioObjectPropertyScopeOutput
+        ),
+        0
+    );
 
     // Output streams MUST be empty (0 bytes) and Output StreamConfiguration MUST have 0 buffers.
     let mut out_streams_sz = 99u32;
     let out_streams_addr = addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
     assert_eq!(
-        unsafe { (vt.GetPropertyDataSize)(driver.0, OBJ_DEVICE, 0, &raw const out_streams_addr, 0, null(), &raw mut out_streams_sz) },
+        unsafe {
+            (vt.GetPropertyDataSize)(
+                driver.0,
+                OBJ_DEVICE,
+                0,
+                &raw const out_streams_addr,
+                0,
+                null(),
+                &raw mut out_streams_sz,
+            )
+        },
         0
     );
     assert_eq!(out_streams_sz, 0);
 
-    let out_cfg_addr = addr(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput);
+    let out_cfg_addr = addr(
+        kAudioDevicePropertyStreamConfiguration,
+        kAudioObjectPropertyScopeOutput,
+    );
     let mut out_cfg_sz = 0u32;
     assert_eq!(
-        unsafe { (vt.GetPropertyDataSize)(driver.0, OBJ_DEVICE, 0, &raw const out_cfg_addr, 0, null(), &raw mut out_cfg_sz) },
+        unsafe {
+            (vt.GetPropertyDataSize)(
+                driver.0,
+                OBJ_DEVICE,
+                0,
+                &raw const out_cfg_addr,
+                0,
+                null(),
+                &raw mut out_cfg_sz,
+            )
+        },
         0
     );
     assert_eq!(out_cfg_sz as usize, offset_of!(AudioBufferList, mBuffers));
@@ -502,7 +685,10 @@ fn exhaustive_property_consistency_and_input_only_spec() {
     assert_eq!(num_out_buffers, 0);
 
     // Input StreamConfiguration has 1 mono buffer.
-    let in_cfg_addr = addr(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput);
+    let in_cfg_addr = addr(
+        kAudioDevicePropertyStreamConfiguration,
+        kAudioObjectPropertyScopeInput,
+    );
     let mut in_abl: AudioBufferList = unsafe { MaybeUninit::zeroed().assume_init() };
     let mut in_abl_sz = size_of::<AudioBufferList>() as u32;
     assert_eq!(
@@ -525,26 +711,62 @@ fn exhaustive_property_consistency_and_input_only_spec() {
     assert_eq!(in_abl.mBuffers[0].mNumberChannels, 1);
 
     // Nominal sample rate & range = 48000.0.
-    let rate_addr = addr(kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal);
+    let rate_addr = addr(
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+    );
     let mut rate = 0.0f64;
     let mut rate_sz = size_of::<f64>() as u32;
     assert_eq!(
-        unsafe { (vt.GetPropertyData)(driver.0, OBJ_DEVICE, 0, &raw const rate_addr, 0, null(), rate_sz, &raw mut rate_sz, (&raw mut rate).cast()) },
+        unsafe {
+            (vt.GetPropertyData)(
+                driver.0,
+                OBJ_DEVICE,
+                0,
+                &raw const rate_addr,
+                0,
+                null(),
+                rate_sz,
+                &raw mut rate_sz,
+                (&raw mut rate).cast(),
+            )
+        },
         0
     );
     assert_eq!(rate, f64::from(RATE));
 
-    let range_addr = addr(kAudioDevicePropertyAvailableNominalSampleRates, kAudioObjectPropertyScopeGlobal);
-    let mut range = AudioValueRange { mMinimum: 0.0, mMaximum: 0.0 };
+    let range_addr = addr(
+        kAudioDevicePropertyAvailableNominalSampleRates,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    let mut range = AudioValueRange {
+        mMinimum: 0.0,
+        mMaximum: 0.0,
+    };
     let mut range_sz = size_of::<AudioValueRange>() as u32;
     assert_eq!(
-        unsafe { (vt.GetPropertyData)(driver.0, OBJ_DEVICE, 0, &raw const range_addr, 0, null(), range_sz, &raw mut range_sz, (&raw mut range).cast()) },
+        unsafe {
+            (vt.GetPropertyData)(
+                driver.0,
+                OBJ_DEVICE,
+                0,
+                &raw const range_addr,
+                0,
+                null(),
+                range_sz,
+                &raw mut range_sz,
+                (&raw mut range).cast(),
+            )
+        },
         0
     );
     assert_eq!((range.mMinimum, range.mMaximum), (48_000.0, 48_000.0));
 
     // Custom property info list declares 'omrg' and 'omst'.
-    let custom_addr = addr(kAudioObjectPropertyCustomPropertyInfoList, kAudioObjectPropertyScopeGlobal);
+    let custom_addr = addr(
+        kAudioObjectPropertyCustomPropertyInfoList,
+        kAudioObjectPropertyScopeGlobal,
+    );
     let mut infos = [AudioServerPlugInCustomPropertyInfo {
         mSelector: 0,
         mPropertyDataType: 0,
@@ -568,20 +790,58 @@ fn exhaustive_property_consistency_and_input_only_spec() {
         0
     );
     assert_eq!(infos[0].mSelector, PROP_RING_SELECTOR);
-    assert_eq!(infos[0].mPropertyDataType, kAudioServerPlugInCustomPropertyDataTypeCFString);
-    assert_eq!(infos[0].mQualifierDataType, kAudioServerPlugInCustomPropertyDataTypeNone);
+    assert_eq!(
+        infos[0].mPropertyDataType,
+        kAudioServerPlugInCustomPropertyDataTypeCFString
+    );
+    assert_eq!(
+        infos[0].mQualifierDataType,
+        kAudioServerPlugInCustomPropertyDataTypeNone
+    );
     assert_eq!(infos[1].mSelector, PROP_STATUS_SELECTOR);
-    assert_eq!(infos[1].mPropertyDataType, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList);
+    assert_eq!(
+        infos[1].mPropertyDataType,
+        kAudioServerPlugInCustomPropertyDataTypeCFPropertyList
+    );
 
     // Input Stream (3) properties.
-    assert_eq!(get_u32(OBJ_STREAM_INPUT, kAudioStreamPropertyDirection, kAudioObjectPropertyScopeGlobal), 1);
-    assert_eq!(get_u32(OBJ_STREAM_INPUT, kAudioStreamPropertyTerminalType, kAudioObjectPropertyScopeGlobal), kAudioStreamTerminalTypeMicrophone);
-    for fmt_sel in [kAudioStreamPropertyVirtualFormat, kAudioStreamPropertyPhysicalFormat] {
+    assert_eq!(
+        get_u32(
+            OBJ_STREAM_INPUT,
+            kAudioStreamPropertyDirection,
+            kAudioObjectPropertyScopeGlobal
+        ),
+        1
+    );
+    assert_eq!(
+        get_u32(
+            OBJ_STREAM_INPUT,
+            kAudioStreamPropertyTerminalType,
+            kAudioObjectPropertyScopeGlobal
+        ),
+        kAudioStreamTerminalTypeMicrophone
+    );
+    for fmt_sel in [
+        kAudioStreamPropertyVirtualFormat,
+        kAudioStreamPropertyPhysicalFormat,
+    ] {
         let a = addr(fmt_sel, kAudioObjectPropertyScopeGlobal);
         let mut fmt: AudioStreamBasicDescription = unsafe { MaybeUninit::zeroed().assume_init() };
         let mut sz = size_of::<AudioStreamBasicDescription>() as u32;
         assert_eq!(
-            unsafe { (vt.GetPropertyData)(driver.0, OBJ_STREAM_INPUT, 0, &raw const a, 0, null(), sz, &raw mut sz, (&raw mut fmt).cast()) },
+            unsafe {
+                (vt.GetPropertyData)(
+                    driver.0,
+                    OBJ_STREAM_INPUT,
+                    0,
+                    &raw const a,
+                    0,
+                    null(),
+                    sz,
+                    &raw mut sz,
+                    (&raw mut fmt).cast(),
+                )
+            },
             0
         );
         let expected = input_asbd();
@@ -594,7 +854,10 @@ fn exhaustive_property_consistency_and_input_only_spec() {
     }
 
     // TranslateUIDToDevice.
-    let uid_addr = addr(kAudioPlugInPropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal);
+    let uid_addr = addr(
+        kAudioPlugInPropertyTranslateUIDToDevice,
+        kAudioObjectPropertyScopeGlobal,
+    );
     let good_uid = CFString::from_str(OMNIMIC_UID);
     let good_ptr: CFStringRef = &raw const *good_uid;
     let mut translated = 0u32;
@@ -645,7 +908,11 @@ fn omrg_attach_never_leaks_name_and_updates_omst_with_anti_hijack() {
 
     // Before attach: 'omrg' is empty, 'omst' shows unattached.
     assert_eq!(
-        get_cf_string(&driver, OBJ_DEVICE, addr(PROP_RING_SELECTOR, kAudioObjectPropertyScopeGlobal)),
+        get_cf_string(
+            &driver,
+            OBJ_DEVICE,
+            addr(PROP_RING_SELECTOR, kAudioObjectPropertyScopeGlobal)
+        ),
         ""
     );
     let s0 = get_omst(&driver);
@@ -669,7 +936,11 @@ fn omrg_attach_never_leaks_name_and_updates_omst_with_anti_hijack() {
 
     // 'omrg' get MUST still return empty string.
     assert_eq!(
-        get_cf_string(&driver, OBJ_DEVICE, addr(PROP_RING_SELECTOR, kAudioObjectPropertyScopeGlobal)),
+        get_cf_string(
+            &driver,
+            OBJ_DEVICE,
+            addr(PROP_RING_SELECTOR, kAudioObjectPropertyScopeGlobal)
+        ),
         ""
     );
     let s1 = get_omst(&driver);
@@ -708,7 +979,19 @@ fn zero_timestamp_monotonicity_multi_period_stall_and_start_stop_refcount() {
         assert_eq!(get_omst(&driver).client_count, 1);
 
         let (mut st, mut ht, mut seed) = (0.0, 0, 0);
-        assert_eq!(unsafe { (vt.GetZeroTimeStamp)(driver.0, OBJ_DEVICE, 1, &raw mut st, &raw mut ht, &raw mut seed) }, 0);
+        assert_eq!(
+            unsafe {
+                (vt.GetZeroTimeStamp)(
+                    driver.0,
+                    OBJ_DEVICE,
+                    1,
+                    &raw mut st,
+                    &raw mut ht,
+                    &raw mut seed,
+                )
+            },
+            0
+        );
         assert_eq!(st, 0.0);
         assert_eq!(ht, start_ticks);
         assert_eq!(seed, 1);
@@ -717,7 +1000,19 @@ fn zero_timestamp_monotonicity_multi_period_stall_and_start_stop_refcount() {
         clock.advance(tpp / 2);
         assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 2) }, 0);
         assert_eq!(get_omst(&driver).client_count, 2);
-        assert_eq!(unsafe { (vt.GetZeroTimeStamp)(driver.0, OBJ_DEVICE, 2, &raw mut st, &raw mut ht, &raw mut seed) }, 0);
+        assert_eq!(
+            unsafe {
+                (vt.GetZeroTimeStamp)(
+                    driver.0,
+                    OBJ_DEVICE,
+                    2,
+                    &raw mut st,
+                    &raw mut ht,
+                    &raw mut seed,
+                )
+            },
+            0
+        );
         assert_eq!(st, 0.0);
         assert_eq!(ht, start_ticks);
         assert_eq!(seed, 1);
@@ -728,7 +1023,19 @@ fn zero_timestamp_monotonicity_multi_period_stall_and_start_stop_refcount() {
         for step in [tpp / 2, tpp, tpp * 17 + tpp / 3, tpp * 3] {
             clock.advance(step);
             let now = clock.abs_ticks.load(Ordering::Acquire);
-            assert_eq!(unsafe { (vt.GetZeroTimeStamp)(driver.0, OBJ_DEVICE, 1, &raw mut st, &raw mut ht, &raw mut seed) }, 0);
+            assert_eq!(
+                unsafe {
+                    (vt.GetZeroTimeStamp)(
+                        driver.0,
+                        OBJ_DEVICE,
+                        1,
+                        &raw mut st,
+                        &raw mut ht,
+                        &raw mut seed,
+                    )
+                },
+                0
+            );
             assert!(st >= prev_st);
             assert!(ht >= prev_ht);
             assert!(ht <= now);
@@ -748,7 +1055,19 @@ fn zero_timestamp_monotonicity_multi_period_stall_and_start_stop_refcount() {
         clock.advance(tpp);
         let new_anchor = clock.abs_ticks.load(Ordering::Acquire);
         assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 3) }, 0);
-        assert_eq!(unsafe { (vt.GetZeroTimeStamp)(driver.0, OBJ_DEVICE, 3, &raw mut st, &raw mut ht, &raw mut seed) }, 0);
+        assert_eq!(
+            unsafe {
+                (vt.GetZeroTimeStamp)(
+                    driver.0,
+                    OBJ_DEVICE,
+                    3,
+                    &raw mut st,
+                    &raw mut ht,
+                    &raw mut seed,
+                )
+            },
+            0
+        );
         assert_eq!(st, 0.0);
         assert_eq!(ht, new_anchor);
         assert_eq!(seed, 2);
@@ -771,7 +1090,16 @@ fn do_io_operation_playback_fade_mute_sleep_multi_client_and_poison() {
     ] {
         let (mut will_do, mut in_place) = (9u8, 9u8);
         assert_eq!(
-            unsafe { (vt.WillDoIOOperation)(driver.0, OBJ_DEVICE, 1, op, &raw mut will_do, &raw mut in_place) },
+            unsafe {
+                (vt.WillDoIOOperation)(
+                    driver.0,
+                    OBJ_DEVICE,
+                    1,
+                    op,
+                    &raw mut will_do,
+                    &raw mut in_place,
+                )
+            },
             0
         );
         assert_eq!((will_do, in_place), (expected, expected));
@@ -785,7 +1113,10 @@ fn do_io_operation_playback_fade_mute_sleep_multi_client_and_poison() {
             mIsNativeEndian: 1,
             mBundleID: null(),
         };
-        assert_eq!(unsafe { (vt.AddDeviceClient)(driver.0, OBJ_DEVICE, &raw const info) }, 0);
+        assert_eq!(
+            unsafe { (vt.AddDeviceClient)(driver.0, OBJ_DEVICE, &raw const info) },
+            0
+        );
         assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, cid) }, 0);
     }
 
@@ -844,7 +1175,11 @@ fn do_io_operation_playback_fade_mute_sleep_multi_client_and_poison() {
     writer.write_samples(&[0.5; 480], clock.now_continuous_ns());
     device_sample += 480;
     let muted = read_client(10, 480, device_sample);
-    assert!(muted[0] > 0.0 && muted[0] < 0.5, "expected fade-out start, got {}", muted[0]);
+    assert!(
+        muted[0] > 0.0 && muted[0] < 0.5,
+        "expected fade-out start, got {}",
+        muted[0]
+    );
     assert_eq!(muted[muted.len() - 1], 0.0);
     assert_eq!(get_omst(&driver).closes, 1);
 
@@ -873,7 +1208,11 @@ fn do_io_operation_playback_fade_mute_sleep_multi_client_and_poison() {
     unsafe { set_poisoned_for_test(driver.0, true) };
     assert!(get_omst(&driver).poisoned);
     let poisoned_buf = read_client(10, 480, device_sample + 480);
-    assert!(poisoned_buf.iter().all(|&s| s == 0.0 && s.is_sign_positive()));
+    assert!(
+        poisoned_buf
+            .iter()
+            .all(|&s| s == 0.0 && s.is_sign_positive())
+    );
 
     // Verify catch_unwind sets poisoned and returns kAudioHardwareUnspecifiedError.
     unsafe { set_poisoned_for_test(driver.0, false) };
@@ -908,7 +1247,16 @@ fn multithreaded_get_zero_timestamp_do_io_and_ring_swap_stress() {
                 clock.advance(50_000);
                 let (mut st, mut ht, mut seed) = (0.0, 0, 0);
                 assert_eq!(
-                    unsafe { (vt.GetZeroTimeStamp)(d, OBJ_DEVICE, tid + 1, &raw mut st, &raw mut ht, &raw mut seed) },
+                    unsafe {
+                        (vt.GetZeroTimeStamp)(
+                            d,
+                            OBJ_DEVICE,
+                            tid + 1,
+                            &raw mut st,
+                            &raw mut ht,
+                            &raw mut seed,
+                        )
+                    },
                     0
                 );
                 assert!(st >= prev_st);
@@ -974,6 +1322,9 @@ fn info_plist_template_has_required_keys_and_placeholders() {
         "__PRODUCER_UID__",
         "__VERSION__",
     ] {
-        assert!(plist.contains(required), "Info.plist.template missing {required}");
+        assert!(
+            plist.contains(required),
+            "Info.plist.template missing {required}"
+        );
     }
 }

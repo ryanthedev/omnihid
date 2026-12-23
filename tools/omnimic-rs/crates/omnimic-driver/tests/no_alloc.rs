@@ -1,5 +1,7 @@
 //! Realtime allocation-freedom tests for `GetZeroTimeStamp` and `DoIOOperation`.
-use objc2_core_audio::{AudioObjectPropertyAddress, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal};
+use objc2_core_audio::{
+    AudioObjectPropertyAddress, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
+};
 use objc2_core_audio_types::AudioTimeStamp;
 use objc2_core_foundation::{CFString, CFUUID};
 use omnimic_driver::{
@@ -46,7 +48,11 @@ static ALLOCATOR: CountingAlloc = CountingAlloc;
 fn no_alloc(run: impl FnOnce()) {
     let before = ALLOC_CALLS.get();
     assert_no_alloc::assert_no_alloc(run);
-    assert_eq!(ALLOC_CALLS.get(), before, "unexpected allocation on RT path");
+    assert_eq!(
+        ALLOC_CALLS.get(),
+        before,
+        "unexpected allocation on RT path"
+    );
 }
 
 fn make_cycle(input_sample: i64, current_sample: i64) -> AudioServerPlugInIOCycleInfo {
