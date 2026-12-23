@@ -1,17 +1,17 @@
 //! Detects an audio driver replaying a stale buffer.
 //!
 //! A loop is a run of at least [`REQUIRED_MATCH`] samples, with [`REQUIRED_TRANSITIONS`]
-//! changes among them, that all equal the sample one period earlier. Two indexes over the
-//! same history find it:
+//! changes among them, that all equal the sample one period earlier. Finding one takes two
+//! steps, and both do a small fixed amount of work per sample:
 //!
-//! * A direct-mapped table of rolling 16-sample hashes proposes the latest place the last
-//!   16 samples occurred, and each new sample is compared one period back. The run may be
-//!   any length, so this also finds loops that almost never change. But the latest place
-//!   can be the wrong one whenever a short pattern recurs inside the loop.
-//! * The evidence window is the shortest stretch ending now that is long enough and has
-//!   enough changes. Wherever it occurred before, the whole run is there too, so no choice
-//!   between places can be wrong and the loop is reported on its first qualifying sample.
-//!   Places whose hashes share a table slot are linked, so none is forgotten.
+//! * Rolling hashes *propose* periods. Three indexes remember where the last 16 samples,
+//!   the last 64 samples and the last phrase occurred, and lead to several places each,
+//!   because the latest one is the wrong one whenever a pattern recurs inside the loop.
+//!   Phrases are long enough to tell apart loops whose shorter patterns all recur.
+//! * Comparisons *prove* them. Each proposed period keeps the exact run of samples that
+//!   repeat at that distance. The run grows by one with each new sample, and backwards by a
+//!   few samples per push, to recover what had matched before the period was proposed.
+//!   Hashes never count as evidence. They can only delay a detection, not cause one.
 
 pub const MIN_PERIOD: u32 = 16;
 pub const MAX_PERIOD: u32 = 245_760;
@@ -21,39 +21,69 @@ pub const DEAD_SAMPLES: u32 = 96_000;
 const HISTORY: usize = 1 << 18;
 const TABLE_BITS: u32 = 17;
 const GRAM: u64 = 16;
-/// Links followed per push. Slots hold about two windows each, and a window can recur
-/// only a few times before it is a loop. Longer chains are left by loops that have ended.
-/// Giving up on one delays detection until a later window falls in another slot.
-const MAX_LINKS: usize = 64;
+const ANCHOR: u64 = 64;
+/// A phrase is the shortest stretch ending now with this many samples and changes. It is
+/// shorter than [`REQUIRED_MATCH`] so that a run can be complete by the time it is long
+/// enough, and has several changes so that sparse loops are told apart by their spacing.
+const PHRASE: u64 = 8_192;
+const PHRASE_CHANGES: usize = 16;
+/// Places tried per push. Eight reach the shortest period of a signal that alternates.
+const GRAM_LINKS: usize = 8;
+const ANCHOR_LINKS: usize = 4;
+const PHRASE_LINKS: usize = 4;
+const MAX_CANDIDATES: usize = 16;
+/// Samples per push by which each run grows backwards.
+const BACKFILL: u64 = 14;
+/// Most sample comparisons that one push can make.
+const MAX_COMPARISONS: u64 = 1
+    + MAX_CANDIDATES as u64 * (1 + BACKFILL)
+    + (GRAM_LINKS + ANCHOR_LINKS + PHRASE_LINKS) as u64 * GRAM;
 const BASE: u64 = 0x9e37_79b9_7f4a_7c15;
 
+const _: () = assert!(MAX_COMPARISONS <= 512);
 // Even at the longest period, every required sample can be compared exactly.
 const _: () = assert!(REQUIRED_MATCH + MAX_PERIOD < HISTORY as u32);
+// A run first proposed by a phrase reaches back to its start before it is long enough.
+const _: () = assert!(PHRASE + PHRASE / BACKFILL < REQUIRED_MATCH as u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frozen {
     pub period: u32,
 }
-/// A period that the newest samples repeat.
+/// A period, and the run of samples up to now that were all compared and repeat it.
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     period: u32,
-    matched: u32,
-    /// Changes between neighbouring matched samples.
-    transitions: u32,
+    /// Position of the first sample in the run.
+    start: u64,
+    /// Changes up to and including `start`.
+    changes: u64,
+    /// The run cannot grow backwards any more.
+    settled: bool,
 }
-impl Candidate {
-    fn is_loop(&self) -> bool {
-        self.matched >= REQUIRED_MATCH && self.transitions >= REQUIRED_TRANSITIONS
+/// Where each hash was seen: `heads` has the latest place, `links` lead to older ones.
+#[derive(Debug)]
+struct Index {
+    heads: Box<[u64]>,
+    /// Distance from each place back to the previous one in the same slot.
+    links: Box<[u32]>,
+}
+impl Index {
+    fn new() -> Self {
+        Self {
+            heads: vec![0; 1 << TABLE_BITS].into_boxed_slice(),
+            links: vec![0; HISTORY].into_boxed_slice(),
+        }
     }
-}
-/// The evidence window that ended at one position.
-#[derive(Debug, Clone, Copy, Default)]
-struct Link {
-    /// Rejects most windows that only share the slot.
-    tag: u32,
-    /// Distance back to the previous window in the same slot.
-    gap: u32,
+    fn insert(&mut self, hash: u64, end: u64) {
+        // Multiplying again spreads low-order input bits into the index bits.
+        let slot = (hash ^ (hash >> 32)).wrapping_mul(BASE) >> (64 - TABLE_BITS);
+        let seen = std::mem::replace(&mut self.heads[slot as usize], end);
+        self.links[end as usize % HISTORY] = u32::try_from(end - seen).unwrap_or(u32::MAX);
+    }
+    fn previous(&self, end: u64) -> u64 {
+        end.saturating_sub(u64::from(self.links[end as usize % HISTORY]))
+    }
 }
 
 #[derive(Debug)]
@@ -61,19 +91,21 @@ pub struct FrozenDetector {
     history: Box<[u32]>,
     /// Hash of everything before each position. Two of them give the hash between.
     sums: Box<[u64]>,
-    /// Where each 16-sample hash was last seen.
-    grams: Box<[u64]>,
-    /// Where each evidence window hash was last seen. `links` lead to older places.
-    windows: Box<[u64]>,
-    links: Box<[Link]>,
-    /// Positions of the latest changes, as a ring starting at `oldest_change`.
+    /// Number of changes up to and including each position.
     changes: Box<[u64]>,
+    /// Positions of the latest changes, as a ring starting at `oldest_change`.
+    latest_changes: [u64; PHRASE_CHANGES],
     oldest_change: usize,
+    grams: Index,
+    anchors: Index,
+    phrases: Index,
     count: u64,
     /// `count` at the last reset. Older samples are never compared.
     origin: u64,
-    candidate: Option<Candidate>,
+    candidates: [Option<Candidate>; MAX_CANDIDATES],
     identical: u32,
+    #[cfg(test)]
+    comparisons: std::cell::Cell<u64>,
 }
 impl Default for FrozenDetector {
     fn default() -> Self {
@@ -86,85 +118,88 @@ fn mix(bits: u32) -> u64 {
     let x = u64::from(bits).wrapping_mul(BASE);
     (x ^ (x >> 32)).wrapping_mul(BASE)
 }
-/// Table slot and tag for a hash.
-fn locate(hash: u64) -> (usize, u32) {
-    // Multiplying again spreads low-order input bits into the index bits.
-    let hash = (hash ^ (hash >> 32)).wrapping_mul(BASE);
-    ((hash >> (64 - TABLE_BITS)) as usize, hash as u32)
-}
 impl FrozenDetector {
     pub fn new() -> Self {
         Self {
             history: vec![0; HISTORY].into_boxed_slice(),
             sums: vec![0; HISTORY].into_boxed_slice(),
-            grams: vec![0; 1 << TABLE_BITS].into_boxed_slice(),
-            windows: vec![0; 1 << TABLE_BITS].into_boxed_slice(),
-            links: vec![Link::default(); HISTORY].into_boxed_slice(),
-            changes: vec![0; REQUIRED_TRANSITIONS as usize].into_boxed_slice(),
+            changes: vec![0; HISTORY].into_boxed_slice(),
+            latest_changes: [0; PHRASE_CHANGES],
             oldest_change: 0,
+            grams: Index::new(),
+            anchors: Index::new(),
+            phrases: Index::new(),
             count: 0,
             origin: 0,
-            candidate: None,
+            candidates: [None; MAX_CANDIDATES],
             identical: 0,
+            #[cfg(test)]
+            comparisons: std::cell::Cell::new(0),
         }
     }
     /// Takes one raw input sample. Returns the period for as long as the loop continues.
+    /// Makes at most [`MAX_COMPARISONS`] comparisons, whatever the input.
     pub fn push(&mut self, sample: f32) -> Option<Frozen> {
+        let position = self.count;
+        let sum = self.sums[position as usize % HISTORY];
         // Signed zeros are both silence.
         let bits = if sample == 0. { 0 } else { sample.to_bits() };
-        let position = self.count;
+        self.history[position as usize % HISTORY] = bits;
+        self.count += 1;
+        self.sums[self.count as usize % HISTORY] = sum.wrapping_mul(BASE).wrapping_add(mix(bits));
+
         let fresh = position == self.origin;
-        let changed = !fresh && bits != self.at(position - 1);
+        let changed = !fresh && !self.repeats(position, 1);
         self.identical = if fresh || changed {
             1
         } else {
             self.identical.saturating_add(1)
         };
+        let changes = if fresh {
+            0
+        } else {
+            self.changes_at(position - 1)
+        };
+        self.changes[position as usize % HISTORY] = changes + u64::from(changed);
         if changed {
-            self.changes[self.oldest_change] = position;
-            self.oldest_change = (self.oldest_change + 1) % self.changes.len();
+            self.latest_changes[self.oldest_change] = position;
+            self.oldest_change = (self.oldest_change + 1) % PHRASE_CHANGES;
         }
-        let sum = self.sums[position as usize % HISTORY];
-        self.history[position as usize % HISTORY] = bits;
-        self.count += 1;
-        self.sums[self.count as usize % HISTORY] = sum.wrapping_mul(BASE).wrapping_add(mix(bits));
 
-        self.candidate = self
-            .candidate
-            .filter(|c| bits == self.at(position - u64::from(c.period)))
-            .map(|c| Candidate {
-                matched: c.matched.saturating_add(1),
-                transitions: c.transitions.saturating_add(u32::from(changed)),
-                ..c
-            });
-        if self.count - self.origin >= GRAM {
-            let (slot, _) = locate(self.hash(GRAM));
-            let seen = std::mem::replace(&mut self.grams[slot], self.count);
-            if self.candidate.is_none() {
-                self.candidate = self.propose(seen);
-            }
+        for slot in 0..MAX_CANDIDATES {
+            self.candidates[slot] = self.candidates[slot]
+                .filter(|c| self.repeats(position, c.period))
+                .map(|c| self.backfill(c));
         }
-        if let Some(len) = self.evidence() {
-            let (slot, tag) = locate(self.hash(len));
-            let seen = std::mem::replace(&mut self.windows[slot], self.count);
-            let gap = u32::try_from(self.count - seen).unwrap_or(u32::MAX);
-            self.links[self.count as usize % HISTORY] = Link { tag, gap };
-            if !self.candidate.is_some_and(|c| c.is_loop())
-                && let Some(period) = self.recurrence(len, tag)
-            {
-                self.candidate = Some(Candidate {
-                    period,
-                    matched: len as u32,
-                    transitions: REQUIRED_TRANSITIONS,
-                });
-            }
+        // Phrases tell most periods apart, so they get the first free place.
+        if let Some(len) = self.phrase() {
+            self.phrases.insert(self.hash(len), self.count);
+            self.propose(|d| &d.phrases, len, PHRASE_LINKS);
         }
-        self.candidate
-            .filter(Candidate::is_loop)
+        // Constant grams recur everywhere and would bury the others.
+        if u64::from(self.identical) < ANCHOR && self.count - self.origin >= ANCHOR {
+            self.anchors.insert(self.hash(ANCHOR), self.count);
+            self.propose(|d| &d.anchors, ANCHOR, ANCHOR_LINKS);
+        }
+        if u64::from(self.identical) < GRAM && self.count - self.origin >= GRAM {
+            self.grams.insert(self.hash(GRAM), self.count);
+            self.propose(|d| &d.grams, GRAM, GRAM_LINKS);
+        }
+        (self.candidates.iter().flatten())
+            .filter(|c| self.is_loop(c))
             .map(|c| Frozen { period: c.period })
+            .min_by_key(|f| f.period)
     }
-    fn at(&self, position: u64) -> u32 {
-        self.history[position as usize % HISTORY]
+    /// Whether the sample at `position` equals the one `period` earlier. All evidence comes
+    /// from here.
+    fn repeats(&self, position: u64, period: u32) -> bool {
+        #[cfg(test)]
+        self.comparisons.set(self.comparisons.get() + 1);
+        let at = |position: u64| self.history[position as usize % HISTORY];
+        at(position) == at(position - u64::from(period))
+    }
+    fn changes_at(&self, position: u64) -> u64 {
+        self.changes[position as usize % HISTORY]
     }
     /// Hash of the newest `len` samples, for `len` below [`HISTORY`].
     fn hash(&self, len: u64) -> u64 {
@@ -172,52 +207,73 @@ impl FrozenDetector {
         self.sums[self.count as usize % HISTORY]
             .wrapping_sub(before.wrapping_mul(BASE.wrapping_pow(len as u32)))
     }
-    /// Whether the newest `len` samples also occurred `period` earlier.
-    fn repeats(&self, period: u32, len: u64) -> bool {
-        let newest = self.count - 1;
-        (0..len).all(|n| self.at(newest - n) == self.at(newest - n - u64::from(period)))
+    fn is_loop(&self, candidate: &Candidate) -> bool {
+        self.count - candidate.start >= u64::from(REQUIRED_MATCH)
+            && self.changes_at(self.count - 1) - candidate.changes
+                >= u64::from(REQUIRED_TRANSITIONS)
     }
-    fn propose(&self, seen: u64) -> Option<Candidate> {
-        if seen < self.origin + GRAM {
-            return None;
+    /// Grows the run backwards by up to [`BACKFILL`] samples.
+    fn backfill(&self, mut candidate: Candidate) -> Candidate {
+        if candidate.settled || self.is_loop(&candidate) {
+            return candidate;
         }
-        let period = u32::try_from(self.count - seen).ok()?;
-        ((MIN_PERIOD..=MAX_PERIOD).contains(&period) && self.repeats(period, GRAM)).then_some(
-            Candidate {
-                period,
-                matched: GRAM as u32,
-                transitions: 0,
-            },
-        )
+        let oldest = self.origin.max(self.count.saturating_sub(HISTORY as u64));
+        for _ in 0..BACKFILL {
+            // The run ends at a difference, or where there is nothing left to compare.
+            if candidate.start <= oldest + u64::from(candidate.period)
+                || !self.repeats(candidate.start - 1, candidate.period)
+            {
+                candidate.settled = true;
+                break;
+            }
+            candidate.start -= 1;
+            candidate.changes = self.changes_at(candidate.start);
+        }
+        candidate
     }
-    /// Length of the evidence window. It depends on nothing but the samples inside it.
-    fn evidence(&self) -> Option<u64> {
-        let change = self.changes[self.oldest_change];
+    /// Length of the phrase. It depends on nothing but the samples inside it.
+    fn phrase(&self) -> Option<u64> {
+        let change = self.latest_changes[self.oldest_change];
         // A change needs the sample before it. Changes before a reset are stale.
         if change <= self.origin {
             return None;
         }
-        let len = (self.count - (change - 1)).max(u64::from(REQUIRED_MATCH));
+        let len = (self.count - (change - 1)).max(PHRASE);
         (len <= self.count - self.origin && len < HISTORY as u64).then_some(len)
     }
-    /// The nearest allowed distance at which the evidence window just linked occurred.
-    fn recurrence(&self, len: u64, tag: u32) -> Option<u32> {
-        let mut link = self.links[self.count as usize % HISTORY];
-        let mut period = 0_u32;
-        for _ in 0..MAX_LINKS {
-            period = period.saturating_add(link.gap);
-            let end = self.count - u64::from(period);
-            if period > MAX_PERIOD || end < self.origin + len {
-                return None;
+    /// Tracks the distances to places where the newest `len` samples seem to have occurred.
+    fn propose(&mut self, index: impl Fn(&Self) -> &Index, len: u64, links: usize) {
+        let mut end = self.count;
+        for _ in 0..links {
+            end = index(self).previous(end);
+            let distance = self.count - end;
+            if end < self.origin + len || distance > u64::from(MAX_PERIOD) {
+                break;
             }
-            link = self.links[end as usize % HISTORY];
-            // Of a longer window, the oldest samples may be gone and rest on the hash.
-            let kept = len.min(HISTORY as u64 - u64::from(period));
-            if period >= MIN_PERIOD && link.tag == tag && self.repeats(period, kept) {
-                return Some(period);
+            let period = distance as u32;
+            if period >= MIN_PERIOD {
+                self.track(period);
             }
         }
-        None
+    }
+    /// Starts a run if the newest [`GRAM`] samples do repeat. Runs in progress keep their
+    /// place, as all of them have matched for at least as long.
+    fn track(&mut self, period: u32) {
+        if self.candidates.iter().flatten().any(|c| c.period == period) {
+            return;
+        }
+        let Some(free) = self.candidates.iter().position(Option::is_none) else {
+            return;
+        };
+        let start = self.count - GRAM;
+        if (start..self.count).all(|position| self.repeats(position, period)) {
+            self.candidates[free] = Some(Candidate {
+                period,
+                start,
+                changes: self.changes_at(start),
+                settled: false,
+            });
+        }
     }
     /// True after two seconds of one unchanging value, whether silence or DC.
     pub fn dead_input(&self) -> bool {
@@ -226,7 +282,7 @@ impl FrozenDetector {
     /// Constant time. Earlier samples can no longer contribute to a match.
     pub fn reset(&mut self) {
         self.origin = self.count;
-        self.candidate = None;
+        self.candidates = [None; MAX_CANDIDATES];
         self.identical = 0;
     }
 }
@@ -475,6 +531,79 @@ mod tests {
             hashes.push(detector.hash(8_192 + common.len() as u64));
         }
         assert_eq!(hashes[0], hashes[1], "the words no longer collide");
+    }
+    /// Silence with pulses 8 samples apart. Their levels follow the Thue-Morse word, or its
+    /// complement, so both phrases have the same rolling hash but differ at every pulse.
+    fn colliding_phrase(len: usize, flip: u32) -> Vec<f32> {
+        let mut phrase = vec![0.; len];
+        for i in 0..512_u32 {
+            phrase[1 + 8 * i as usize] = [0.3, -0.7][((i.count_ones() + flip) % 2) as usize];
+        }
+        phrase
+    }
+    /// The pulses are 480 and 720 samples apart, so the latest one is never a period back.
+    #[test]
+    fn finds_a_sparse_loop_with_two_equal_pulses() {
+        let mut block = [0.; 1_200];
+        block[0] = 0.5;
+        block[480] = 0.5;
+        let mut detector = FrozenDetector::new();
+        let mut stream = block.iter().cycle().map(|x| detector.push(*x));
+        let first = stream.by_ref().take(350_000).position(|f| f.is_some());
+        // Four changes per period.
+        let first = first.expect("missed the loop");
+        assert!((1_200 * 256..1_200 * 258).contains(&first), "{first}");
+        assert!(
+            stream
+                .take(5_000)
+                .all(|f| f == Some(Frozen { period: 1_200 }))
+        );
+    }
+    /// Hashes agree on these phrases even where the older one has left the history.
+    #[test]
+    fn colliding_phrases_at_the_longest_period_are_live() {
+        const PHRASE: usize = 20_480;
+        let gap = MAX_PERIOD as usize - PHRASE;
+        let mut detector = FrozenDetector::new();
+        let mut hashes = Vec::new();
+        for flip in [0, 1] {
+            for x in colliding_phrase(PHRASE, flip) {
+                assert_eq!(detector.push(x), None);
+            }
+            hashes.push(detector.hash(PHRASE as u64));
+            if flip == 0 {
+                for n in 0..gap {
+                    assert_eq!(detector.push(1. + n as f32 / gap as f32), None);
+                }
+            }
+        }
+        assert_eq!(hashes[0], hashes[1], "the phrases no longer collide");
+    }
+    /// Every phrase offset proposes a period, and none may cost a scan of the phrase.
+    #[test]
+    fn work_per_sample_is_bounded() {
+        // Returns the most comparisons that any push made.
+        let worst = |input: &[f32]| {
+            let mut detector = FrozenDetector::new();
+            let work = input.iter().map(|x| {
+                let before = detector.comparisons.get();
+                detector.push(*x);
+                detector.comparisons.get() - before
+            });
+            work.max().unwrap()
+        };
+        let phrases = [colliding_phrase(94_080, 0), colliding_phrase(94_080, 1)].concat();
+        let inputs = [
+            phrases,
+            noise(31, 480).repeat(100),
+            tiled(32, 2, 48, 1_000),
+            [0.5, -0.5].repeat(20_000),
+            [[0.5; 24], [-0.5; 24]].concat().repeat(500),
+        ];
+        for (n, input) in inputs.iter().enumerate() {
+            let worst = worst(input);
+            assert!((1..=MAX_COMPARISONS).contains(&worst), "{n}: {worst}");
+        }
     }
     #[test]
     fn repeated_phrases_shorter_than_a_loop_are_live() {
