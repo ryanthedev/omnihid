@@ -157,6 +157,11 @@ impl Layout {
     pub fn router_lock(&self) -> PathBuf {
         self.dir().join("router.lock")
     }
+    /// Held by a command while it changes the installation. Never removed, or two commands
+    /// could each lock their own file.
+    pub fn operation_lock(&self) -> PathBuf {
+        self.dir().join("operation.lock")
+    }
     pub fn backup(&self) -> PathBuf {
         self.dir().join("v1-backup")
     }

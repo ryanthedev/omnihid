@@ -1,7 +1,9 @@
 //! Remote end: authenticated UDP audio in, BlackHole out.
 use crate::{
     audio::{
-        backend::{AudioBackend, Clock, Direction, MicAuthorization, PullSource, event},
+        backend::{
+            AudioBackend, BackendError, Clock, Direction, MicAuthorization, PullSource, event,
+        },
         capture::capture_channel,
         hal::MachClock,
         playback::{PlaybackIo, PlaybackShared, open_sink},
@@ -853,24 +855,45 @@ fn healthy<B: AudioBackend>(
     Ok(())
 }
 
-/// Describe the output that `omnimic sink` would use.
+/// Describe the output that `omnimic sink` would use. It is `ok` if the sink could open it.
 pub fn check_device<B: AudioBackend>(backend: &B, name: &str) -> Value {
-    let found = resolve_output(backend, &DeviceSelector::Name(name.into()));
-    let format = found
-        .as_ref()
-        .ok()
-        .map(|d| backend.check_format(d.id, Direction::Output));
-    match found {
-        Ok(d) => json!({
-            "ok": true,
-            "name": d.name,
-            "uid": d.uid,
-            "output_channels": d.output_channels,
-            "sample_rate": d.sample_rate,
-            // Opening the sink corrects a wrong rate.
-            "format_error": format.and_then(Result::err).map(|e| e.to_string()),
-        }),
-        Err(e) => json!({"ok": false, "name": name, "error": e.to_string()}),
+    let device = match resolve_output(backend, &DeviceSelector::Name(name.into())) {
+        Ok(device) => device,
+        Err(e) => return json!({"ok": false, "name": name, "error": e.to_string()}),
+    };
+    let error = backend.check_format(device.id, Direction::Output).err();
+    // Opening the sink corrects a wrong rate, but nothing else.
+    let recoverable = matches!(error, Some(BackendError::Rate(_)));
+    json!({
+        "ok": error.is_none() || recoverable,
+        "name": device.name,
+        "uid": device.uid,
+        "output_channels": device.output_channels,
+        "sample_rate": device.sample_rate,
+        "format_error": error.map(|e| e.to_string()),
+        "recoverable": recoverable,
+    })
+}
+/// The meaning of a [`check_device`] report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceHealth {
+    Ready,
+    /// The sink corrects this when it opens the device.
+    WrongRate(String),
+    Unusable(String),
+}
+impl DeviceHealth {
+    pub fn of(report: &Value) -> Self {
+        let text = |key: &str| report[key].as_str().map(String::from);
+        match (report["ok"] == true, text("format_error")) {
+            (true, None) => Self::Ready,
+            (true, Some(error)) if report["recoverable"] == true => Self::WrongRate(error),
+            (_, error) => Self::Unusable(
+                error
+                    .or(text("error"))
+                    .unwrap_or_else(|| report.to_string()),
+            ),
+        }
     }
 }
 

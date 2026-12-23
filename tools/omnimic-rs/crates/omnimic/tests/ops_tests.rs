@@ -2,13 +2,15 @@
 //!
 //! Nothing here reaches launchd, the keychain, codesign or the network: [`World`] answers
 //! every process call. It runs the script that `deploy` sends over SSH for real, but in a
-//! local shell whose home is a temporary directory.
+//! local shell whose home is a temporary directory. It also runs `plutil` and a fake Python
+//! for real, on files in that directory.
 use omnimic::{
-    audio::backend::MicAuthorization,
+    audio::backend::{BackendError, FakeBackend, FakeState, MicAuthorization, Transport},
     config::Config,
     deploy, diag, install,
     ops::{self, Call, Layout, Ops, Reply, Runner, Timing, VERSION},
     selftest::{self, Outcome, Probe, Stage, TCC_ZEROED, Wiring},
+    sink,
 };
 use std::{
     collections::BTreeMap,
@@ -26,6 +28,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc::{Receiver, Sender, channel},
     },
     thread,
     time::{Duration, Instant},
@@ -55,6 +58,34 @@ struct World {
     lock: Arc<Mutex<Option<File>>>,
     /// How long the router keeps it after `bootout`.
     release_after: Duration,
+    /// For a new router to answer.
+    ready: Duration,
+    /// What v1 answers to `status`.
+    v1_status: &'static str,
+    /// The next `bootout` reports here, and then waits.
+    pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+}
+const V1_STATUS: &str =
+    r#"{"slot":null,"locked":null,"active":null,"muted":false,"connected":[],"capturing":false}"#;
+const V2_STATUS: &str =
+    r#"{"route_gen":1,"capture":{"running":true,"microphone_access":"authorized"}}"#;
+/// A LaunchAgent as v1 writes it.
+fn v1_plist(label: &str, args: &[&str]) -> String {
+    let args: String = args
+        .iter()
+        .map(|a| format!("<string>{a}</string>"))
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array>{args}</array></dict></plist>
+"#
+    )
+}
+fn write_executable(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
 }
 impl World {
     fn new() -> Self {
@@ -84,6 +115,9 @@ impl World {
             leaving: Mutex::default(),
             lock: Arc::default(),
             release_after: Duration::ZERO,
+            ready: Duration::from_secs(2),
+            v1_status: V1_STATUS,
+            pause: Mutex::default(),
         };
         world.build("new");
         world
@@ -96,7 +130,7 @@ impl World {
             timing: Timing {
                 poll: Duration::from_millis(2),
                 unload: Duration::from_millis(400),
-                ready: Duration::from_secs(2),
+                ready: self.ready,
             },
             say: &say,
         })
@@ -114,13 +148,16 @@ case "$1" in
 sink)
   [ "$*" = "sink --check-device BlackHole 2ch" ] || exit 64
   if [ -e "$HOME/no-device" ]; then echo '{{"ok":false}}'; exit 1; fi
+  if [ -e "$HOME/report" ]; then
+    cat "$HOME/report"
+    if grep -q '"ok":true' "$HOME/report"; then exit 0; else exit 1; fi
+  fi
   echo '{{"ok":true,"format_error":null}}';;
 *) exit 64;;
 esac
 "#
         );
-        fs::write(self.source(), script).unwrap();
-        fs::set_permissions(self.source(), Permissions::from_mode(0o755)).unwrap();
+        write_executable(&self.source(), &script);
     }
     fn calls(&self, program: &str, first: &str) -> Vec<Call> {
         let calls = self.calls.lock().unwrap();
@@ -140,14 +177,25 @@ esac
         assert_eq!(locked, 0);
         *self.lock.lock().unwrap() = Some(file);
     }
+    fn python(&self) -> PathBuf {
+        self.layout.home.join("python/python3")
+    }
+    fn capture(&self) -> PathBuf {
+        self.layout.home.join("repo/build/omnimic-capture")
+    }
     /// A v1 that is installed and running. Returns its plist and script.
     fn install_v1(&self) -> (String, PathBuf) {
         let script = self.layout.home.join("repo/omnimic.py");
-        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        write_executable(&self.capture(), "capture");
         fs::write(&script, "v1").unwrap();
+        write_executable(
+            &self.python(),
+            "#!/bin/sh\n[ \"$2\" = --help ] && [ \"$(cat \"$1\")\" = v1 ] && echo OmniHID microphone router\n",
+        );
         fs::create_dir_all(self.layout.link().parent().unwrap()).unwrap();
         symlink(&script, self.layout.link()).unwrap();
-        let plist = format!("<!-- v1 --><string>{}</string>", script.display());
+        let args = [&self.python(), &script].map(|p| p.to_str().unwrap().to_owned());
+        let plist = v1_plist(ops::LABEL, &[&args[0], &args[1], "run"]);
         fs::create_dir_all(self.layout.plist().parent().unwrap()).unwrap();
         fs::write(self.layout.plist(), &plist).unwrap();
         self.loaded.store(true, Ordering::SeqCst);
@@ -183,6 +231,11 @@ esac
             }
             ["bootout", name] => {
                 assert_eq!(*name, service);
+                let pause = self.pause.lock().unwrap().take();
+                if let Some((reached, resume)) = pause {
+                    reached.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
                 *self.leaving.lock().unwrap() = Some(self.lingers.load(Ordering::SeqCst));
                 let _ = fs::remove_file(self.layout.socket());
                 let (lock, after) = (Arc::clone(&self.lock), self.release_after);
@@ -198,15 +251,16 @@ esac
                 assert!(!self.loaded.swap(true, Ordering::SeqCst), "loaded twice");
                 assert!(self.lock.lock().unwrap().is_none(), "two routers at once");
                 self.hold_lock();
+                let v1 = fs::read_to_string(plist).unwrap().contains("omnimic.py");
+                let status = if v1 { self.v1_status } else { V2_STATUS };
                 let listener = UnixListener::bind(self.layout.socket()).unwrap();
                 thread::spawn(move || {
                     for stream in listener.incoming() {
                         let mut stream = stream.unwrap();
                         let mut line = String::new();
                         BufReader::new(&stream).read_line(&mut line).unwrap();
-                        let capture = r#"{"running":true,"microphone_access":"authorized"}"#;
                         // The client may be gone.
-                        let _ = writeln!(stream, r#"{{"route_gen":1,"capture":{capture}}}"#);
+                        let _ = writeln!(stream, "{status}");
                     }
                 });
                 reply(0, "")
@@ -272,6 +326,8 @@ impl Runner for World {
             "/usr/bin/ssh" => return self.ssh(call),
             "cargo" => reply(0, ""),
             _ if args == ["--version"] => reply(0, &format!("omnimic {VERSION}\n")),
+            "/usr/bin/plutil" => return ops::System.run(call),
+            program if Path::new(program) == self.python() => return ops::System.run(call),
             program => panic!("unexpected process {program} {args:?}"),
         })
     }
@@ -357,6 +413,152 @@ fn deploy_never_targets_the_v1_sink() {
     let result = world.with(|ops| deploy::deploy(ops, &config, &world.source(), false));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert!(world.calls("ssh", "").is_empty());
+}
+#[test]
+fn deploy_recognizes_the_v1_sink_under_any_name() {
+    // Known from the config alone.
+    for (remote_bin, remote_sink) in [
+        ("~/.local/bin/OmniMic-Sink", None),
+        ("/opt/omnimic-sink/", None),
+        ("~/bin/router", Some("~/bin/Router")),
+    ] {
+        let world = World::new();
+        let config = Config {
+            remote_bin: remote_bin.into(),
+            remote_sink: remote_sink.map(String::from),
+            ..Config::default()
+        };
+        let result = world.with(|ops| deploy::deploy(ops, &config, &world.source(), false));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(world.calls("ssh", "").is_empty(), "{remote_bin}");
+    }
+    // Known only to the remote's file system.
+    type Arrange = fn(&Path);
+    let v1_is_a_link: Arrange = |bin| {
+        fs::remove_file(bin.join("omnimic-sink")).unwrap();
+        symlink("omnimic", bin.join("omnimic-sink")).unwrap();
+    };
+    let v2_is_a_link: Arrange = |bin| {
+        fs::remove_file(bin.join("omnimic")).unwrap();
+        symlink("omnimic-sink", bin.join("omnimic")).unwrap();
+    };
+    let hard_link: Arrange = |bin| {
+        fs::remove_file(bin.join("omnimic")).unwrap();
+        fs::hard_link(bin.join("omnimic-sink"), bin.join("omnimic")).unwrap();
+    };
+    let linked_directory: Arrange = |bin| {
+        fs::write(bin.join("legacy"), "v1 sink").unwrap();
+        symlink(bin, bin.join("../alias")).unwrap();
+    };
+    let directory: Arrange = |bin| fs::create_dir(bin.join("folder")).unwrap();
+    let bin = "~/.local/bin/omnimic";
+    let cases: [(&str, Option<&str>, Arrange, &str); 5] = [
+        (bin, None, v1_is_a_link, "same file"),
+        (bin, None, v2_is_a_link, "same file"),
+        (bin, None, hard_link, "same file"),
+        (
+            "~/.local/alias/legacy",
+            Some("~/.local/bin/legacy"),
+            linked_directory,
+            "same file",
+        ),
+        ("~/.local/bin/folder", None, directory, "is a directory"),
+    ];
+    for (remote_bin, remote_sink, arrange, complaint) in cases {
+        let world = World::new();
+        let bins = HOSTS.map(|host| seed_remote(&world, host));
+        arrange(&bins[0]);
+        let look = || {
+            let files = names(&bins[0]);
+            let content = files.iter().map(|n| fs::read(bins[0].join(n)).ok());
+            (content.collect::<Vec<_>>(), files)
+        };
+        let before = look();
+        let config = Config {
+            remote_bin: remote_bin.into(),
+            remote_sink: remote_sink.map(String::from),
+            ..Config::default()
+        };
+        let result = world.with(|ops| deploy::deploy(ops, &config, &world.source(), false));
+        assert!(result.unwrap_err().to_string().contains("ska"));
+        assert!(world.said().contains(complaint), "{}", world.said());
+        assert_eq!(look(), before, "{remote_bin}");
+    }
+}
+/// The report that a remote prints about a device in this state.
+fn device_report(edit: impl FnOnce(&mut FakeState)) -> String {
+    let device = FakeBackend::device(1, sink::DEVICE, Transport::Virtual);
+    let backend = FakeBackend::new(vec![device], None);
+    backend.with(edit);
+    sink::check_device(&backend, sink::DEVICE).to_string()
+}
+#[test]
+fn only_a_wrong_sample_rate_is_a_recoverable_device_error() {
+    use diag::Verdict::{Fail, Ok as Good, Warn};
+    let cases = [
+        ("ready", Good, device_report(|_| {})),
+        (
+            "44100 Hz",
+            Warn,
+            device_report(|s| s.devices[0].sample_rate = 44_100.),
+        ),
+        ("Float32", Fail, device_report(|s| s.float_format = false)),
+        // The rate must not hide what cannot be corrected.
+        (
+            "Float32",
+            Fail,
+            device_report(|s| {
+                s.float_format = false;
+                s.devices[0].sample_rate = 44_100.;
+            }),
+        ),
+        (
+            "CoreAudio status -50",
+            Fail,
+            device_report(|s| s.format_error = Some(BackendError::Os(-50))),
+        ),
+        (
+            "disappeared",
+            Fail,
+            device_report(|s| s.format_error = Some(BackendError::Lost)),
+        ),
+        ("", Fail, device_report(|s| s.devices.clear())),
+    ];
+    let device_check = |world: &World| {
+        let checks =
+            world.with(|ops| diag::diagnose(ops, &world.source(), MicAuthorization::Authorized));
+        let check = checks.into_iter().find(|c| c.name == "ska BlackHole 2ch");
+        check.expect("the device was checked")
+    };
+    for (complaint, verdict, report) in cases {
+        let world = World::new();
+        world.install().unwrap();
+        let bin = seed_remote(&world, "ska");
+        fs::write(world.root.path().join("ska/report"), &report).unwrap();
+        let result =
+            world.with(|ops| deploy::deploy(ops, &Config::default(), &world.source(), false));
+        assert_eq!(result.is_ok(), verdict != Fail, "{report}");
+        let replaced = fs::read(bin.join("omnimic")).unwrap() != b"old v2";
+        assert_eq!(replaced, verdict != Fail, "{report}");
+        let warned = world.said().contains("ska: WARNING");
+        assert_eq!(warned, verdict == Warn, "{report}");
+
+        // Diagnose a binary that is there, whatever became of the deployment.
+        fs::copy(world.source(), bin.join("omnimic")).unwrap();
+        let check = device_check(&world);
+        assert_eq!(check.verdict, verdict, "{check}");
+        if verdict != Good {
+            assert!(check.detail.contains(complaint), "{check}");
+        }
+    }
+    // An older binary calls every format error ok.
+    let world = World::new();
+    world.install().unwrap();
+    let bin = seed_remote(&world, "ska");
+    fs::copy(world.source(), bin.join("omnimic")).unwrap();
+    let old = r#"{"ok":true,"format_error":"device format is not native packed Float32"}"#;
+    fs::write(world.root.path().join("ska/report"), old).unwrap();
+    assert_eq!(device_check(&world).verdict, Fail);
 }
 #[test]
 fn a_release_is_built_from_the_workspace_that_runs_it() {
@@ -558,9 +760,220 @@ fn v1_is_backed_up_once_and_comes_back() {
     assert!(world.loaded.load(Ordering::SeqCst));
     // Only local tools, so it works without a network.
     for call in &world.calls.lock().unwrap()[earlier..] {
-        let local = ["/usr/sbin/system_profiler", "/bin/launchctl"];
+        let python = world.python();
+        let local = [
+            "/usr/sbin/system_profiler",
+            "/bin/launchctl",
+            "/usr/bin/plutil",
+            python.to_str().unwrap(),
+        ];
         assert!(local.contains(&&*call.program), "{call:?}");
     }
+    assert!(!world.said().contains("WARNING"), "{}", world.said());
+
+    // Another v1 that is installed later does not replace the first complete backup.
+    let other = world.layout.home.join("other/omnimic.py");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, "v1").unwrap();
+    fs::remove_file(world.layout.link()).unwrap();
+    symlink(&other, world.layout.link()).unwrap();
+    let other = v1_plist(ops::LABEL, &["/python3", other.to_str().unwrap(), "run"]);
+    fs::write(world.layout.plist(), other).unwrap();
+    world.install().unwrap();
+    assert_eq!(saved(), v1);
+    assert!(world.said().contains("keeping the v1 backup"));
+}
+#[test]
+fn an_incomplete_or_foreign_backup_is_replaced_by_v1() {
+    let ours = |world: &World| install::plist(&world.layout.binary(), &world.layout.dir()).unwrap();
+    type Plist = fn(&World) -> Option<String>;
+    let cases: [Plist; 3] = [
+        |_| None,
+        |_| Some("not a plist".into()),
+        |_| Some("v2".into()),
+    ];
+    for case in cases {
+        let world = World::new();
+        let (plist, script) = world.install_v1();
+        let backup = world.layout.backup();
+        fs::create_dir_all(&backup).unwrap();
+        symlink(&script, backup.join("omnimic")).unwrap();
+        let saved = backup.join("com.omnihid.omnimic.plist");
+        if let Some(text) = case(&world) {
+            let text = if text == "v2" { ours(&world) } else { text };
+            fs::write(&saved, text).unwrap();
+        }
+        world.install().unwrap();
+        assert_eq!(fs::read_to_string(&saved).unwrap(), plist);
+        world.with(install::rollback_v1).unwrap();
+    }
+}
+/// Wait for another thread. What it does next must not depend on the time this takes.
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+const WAITING: &str = "waiting for another omnimic command";
+#[test]
+fn concurrent_installs_run_one_after_the_other() {
+    let world = World::new();
+    let (plist, script) = world.install_v1();
+    let second = world.root.path().join("second-omnimic");
+    write_executable(&second, "#!/bin/sh\n# second\n");
+    let (reached, paused) = channel();
+    let (resume, resumed) = channel();
+    *world.pause.lock().unwrap() = Some((reached, resumed));
+    thread::scope(|scope| {
+        let first = scope.spawn(|| world.install());
+        // The first has backed v1 up and is about to stop it.
+        paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        let before = world.calls.lock().unwrap().len();
+        let late = scope.spawn(|| world.with(|ops| install::install(ops, &second, false)));
+        eventually("the second install waits", || {
+            world.said().contains(WAITING)
+        });
+        // It has looked at the hardware, but at nothing that the first one is changing.
+        let calls = world.calls.lock().unwrap()[before..].to_vec();
+        let programs: Vec<_> = calls.iter().map(|c| &*c.program).collect();
+        assert_eq!(programs, ["/usr/sbin/system_profiler"]);
+        assert!(!late.is_finished() && !world.layout.binary().exists());
+        resume.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        late.join().unwrap().unwrap();
+    });
+    // Each stopped what was there before it and started its own.
+    let steps = world.calls("launchctl", "");
+    let steps = steps.iter().map(|c| &*c.args[0]).filter(|a| *a != "print");
+    let steps: Vec<_> = steps.collect();
+    assert_eq!(steps, ["bootout", "bootstrap", "bootout", "bootstrap"]);
+    assert_eq!(
+        fs::read(world.layout.binary()).unwrap(),
+        fs::read(&second).unwrap()
+    );
+    let backup = world.layout.backup();
+    let saved = fs::read_to_string(backup.join("com.omnihid.omnimic.plist"));
+    assert_eq!(saved.unwrap(), plist);
+    assert_eq!(fs::read_link(backup.join("omnimic")).unwrap(), script);
+}
+#[test]
+fn every_lifecycle_command_takes_the_operation_lock() {
+    type Command = fn(&Ops<'_>) -> io::Result<()>;
+    let commands: [Command; 4] = [
+        install::stop,
+        install::start,
+        install::rollback_v1,
+        install::uninstall,
+    ];
+    for command in commands {
+        let world = World::new();
+        let lock = File::create(world.layout.operation_lock()).unwrap();
+        lock.try_lock().unwrap();
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| world.with(command));
+            eventually("the command waits", || world.said().contains(WAITING));
+            assert!(world.calls("launchctl", "").is_empty());
+            lock.unlock().unwrap();
+            // Whether it succeeds without an installation differs.
+            let _ = waiting.join().unwrap();
+        });
+    }
+}
+#[test]
+fn rollback_refuses_a_backup_that_cannot_run() {
+    type Break = fn(&World, &Path);
+    fn arguments(world: &World, label: &str, args: &[&str]) {
+        let saved = world.layout.backup().join("com.omnihid.omnimic.plist");
+        fs::write(saved, v1_plist(label, args)).unwrap();
+    }
+    let cases: [(&str, Break); 11] = [
+        ("omnimic-capture", |w, _| {
+            fs::remove_file(w.capture()).unwrap();
+        }),
+        ("omnimic-capture is not executable", |w, _| {
+            fs::set_permissions(w.capture(), Permissions::from_mode(0o644)).unwrap();
+        }),
+        ("python3", |w, _| fs::remove_file(w.python()).unwrap()),
+        ("python3 is not executable", |w, _| {
+            fs::set_permissions(w.python(), Permissions::from_mode(0o644)).unwrap();
+        }),
+        ("python3", |w, _| {
+            write_executable(&w.python(), "#!/bin/sh\necho no module >&2; exit 1\n");
+        }),
+        ("is not v1", |w, _| {
+            write_executable(&w.python(), "#!/bin/sh\necho hello\n");
+        }),
+        ("does not start v1", |w, script| {
+            let python = w.python();
+            let args = [python.to_str().unwrap(), script.to_str().unwrap(), "status"];
+            arguments(w, ops::LABEL, &args);
+        }),
+        ("does not start v1", |w, script| {
+            arguments(w, ops::LABEL, &["python3", script.to_str().unwrap(), "run"]);
+        }),
+        ("has the label", |w, script| {
+            let python = w.python();
+            let args = [python.to_str().unwrap(), script.to_str().unwrap(), "run"];
+            arguments(w, "com.example.other", &args);
+        }),
+        ("the saved symlink names", |w, _| {
+            let python = w.python();
+            let args = [python.to_str().unwrap(), "/elsewhere/omnimic.py", "run"];
+            arguments(w, ops::LABEL, &args);
+        }),
+        ("is not v1's LaunchAgent", |w, _| {
+            let v2 = install::plist(&w.layout.binary(), &w.layout.dir()).unwrap();
+            let saved = w.layout.backup().join("com.omnihid.omnimic.plist");
+            fs::write(saved, v2).unwrap();
+        }),
+    ];
+    for (complaint, damage) in cases {
+        let world = World::new();
+        let (_, script) = world.install_v1();
+        world.install().unwrap();
+        damage(&world, &script);
+        let bootouts = world.calls("launchctl", "bootout").len();
+        let before = fs::read(world.layout.plist()).unwrap();
+        let error = world.with(install::rollback_v1).unwrap_err().to_string();
+        assert!(error.contains(complaint), "{complaint}: {error}");
+        assert_eq!(world.calls("launchctl", "bootout").len(), bootouts);
+        assert_eq!(fs::read(world.layout.plist()).unwrap(), before);
+        let link = fs::read_link(world.layout.link()).unwrap();
+        assert_eq!(link, world.layout.binary());
+    }
+}
+#[test]
+fn rollback_succeeds_only_once_v1_itself_answers() {
+    for status in [
+        V2_STATUS,
+        "{}",
+        r#"{"error":"unknown command"}"#,
+        r#"{"slot":null,"muted":false}"#,
+    ] {
+        let mut world = World::new();
+        world.install_v1();
+        world.install().unwrap();
+        world.v1_status = status;
+        world.ready = Duration::from_millis(50);
+        let error = world.with(install::rollback_v1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(error.to_string().contains("no answer from v1"), "{error}");
+        assert!(!world.said().contains("v1 is running again"));
+    }
+}
+#[test]
+fn install_warns_if_v1_could_not_come_back() {
+    let world = World::new();
+    world.install_v1();
+    fs::remove_file(world.capture()).unwrap();
+    world.install().unwrap();
+    let said = world.said();
+    assert!(
+        said.contains("WARNING: rollback-v1 will not work"),
+        "{said}"
+    );
 }
 #[test]
 fn rollback_refuses_before_stopping_v2_if_v1_is_gone() {

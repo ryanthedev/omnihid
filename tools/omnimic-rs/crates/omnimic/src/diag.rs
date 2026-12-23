@@ -4,7 +4,7 @@ use crate::{
     config::Config,
     control,
     ops::{Call, Ops, remote_path, utf8},
-    sink::{DEVICE, authorization_name},
+    sink::{DEVICE, DeviceHealth, authorization_name},
 };
 use serde_json::Value;
 use std::{
@@ -228,13 +228,16 @@ fn remote_checks(ops: &Ops<'_>, config: &Config, alias: &str, version: &str) -> 
         Ok(r) if !r.ok() => Check::fail(name, r.explain(), install),
         Ok(r) => match serde_json::from_str::<Value>(r.stdout.trim()) {
             Err(e) => Check::fail(name, format!("unclear report: {e}"), deploy),
-            Ok(report) if report["format_error"].is_null() => Check::ok(name, "usable"),
-            Ok(report) => Check::warn(
-                name,
-                report["format_error"].to_string(),
-                "the sink corrects the rate when it opens the device. Set 48000 Hz in Audio \
-                 MIDI Setup if this stays",
-            ),
+            Ok(report) => match DeviceHealth::of(&report) {
+                DeviceHealth::Ready => Check::ok(name, "usable"),
+                DeviceHealth::WrongRate(error) => Check::warn(
+                    name,
+                    error,
+                    "the sink corrects the rate when it opens the device. Set 48000 Hz in Audio \
+                     MIDI Setup if this stays",
+                ),
+                DeviceHealth::Unusable(error) => Check::fail(name, error, install),
+            },
         },
     };
     vec![parity, device]

@@ -184,10 +184,7 @@ impl AudioBackend for HalBackend {
         tcc::authorization_status()
     }
     fn check_format(&self, id: DeviceId, direction: Direction) -> Result<(), BackendError> {
-        let rate = get(id, global(kAudioDevicePropertyNominalSampleRate))?;
-        if !is_rate(rate, RATE) {
-            return Err(BackendError::Rate(rate));
-        }
+        let mut rate: f64 = get(id, global(kAudioDevicePropertyNominalSampleRate))?;
         let streams = get_ids(id, address(kAudioDevicePropertyStreams, scope(direction)))?;
         if streams.is_empty() {
             return Err(BackendError::Format);
@@ -198,11 +195,15 @@ impl AudioBackend for HalBackend {
             if !is_native_packed_f32(&format) {
                 return Err(BackendError::Format);
             }
-            if !is_rate(format.mSampleRate, RATE) {
-                return Err(BackendError::Rate(format.mSampleRate));
+            if is_rate(rate, RATE) {
+                rate = format.mSampleRate;
             }
         }
-        Ok(())
+        if is_rate(rate, RATE) {
+            Ok(())
+        } else {
+            Err(BackendError::Rate(rate))
+        }
     }
     /// Blocks until the device reports the new rate, for at most one second.
     fn set_nominal_rate(&self, id: DeviceId, hz: f64) -> Result<(), BackendError> {

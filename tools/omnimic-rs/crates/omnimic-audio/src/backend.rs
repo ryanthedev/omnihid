@@ -99,7 +99,8 @@ pub trait AudioBackend {
     fn default_input(&self) -> Result<Option<DeviceId>, BackendError>;
     fn device_by_uid(&self, uid: &str) -> Result<Option<DeviceId>, BackendError>;
     fn mic_authorization(&self) -> MicAuthorization;
-    /// `Ok` only for 48 kHz native-endian packed Float32.
+    /// `Ok` only for 48 kHz native-endian packed Float32. [`BackendError::Rate`] means that
+    /// the rate is the only problem.
     fn check_format(&self, id: DeviceId, direction: Direction) -> Result<(), BackendError>;
     /// `Ok` only once the device reports the new rate.
     fn set_nominal_rate(&self, id: DeviceId, hz: f64) -> Result<(), BackendError>;
@@ -165,6 +166,8 @@ pub struct FakeState {
     pub default_input: Option<DeviceId>,
     pub authorization: MicAuthorization,
     pub float_format: bool,
+    /// Returned by every format check.
+    pub format_error: Option<BackendError>,
     /// Whether nominal-rate writes take effect.
     pub rate_settable: bool,
     /// Runs after the next nominal-rate write, which blocks on real hardware.
@@ -189,6 +192,7 @@ impl FakeBackend {
             default_input,
             authorization: MicAuthorization::Authorized,
             float_format: true,
+            format_error: None,
             rate_settable: true,
             after_rate_write: None,
             open_errors: VecDeque::new(),
@@ -277,12 +281,14 @@ impl AudioBackend for FakeBackend {
         let state = self.0.borrow();
         let device = state.devices.iter().find(|d| d.id == id);
         let device = device.ok_or(BackendError::Lost)?;
-        if device.sample_rate != 48_000. {
-            Err(BackendError::Rate(device.sample_rate))
-        } else if state.float_format {
-            Ok(())
-        } else {
+        if let Some(error) = state.format_error {
+            Err(error)
+        } else if !state.float_format {
             Err(BackendError::Format)
+        } else if device.sample_rate != 48_000. {
+            Err(BackendError::Rate(device.sample_rate))
+        } else {
+            Ok(())
         }
     }
     fn set_nominal_rate(&self, id: DeviceId, hz: f64) -> Result<(), BackendError> {

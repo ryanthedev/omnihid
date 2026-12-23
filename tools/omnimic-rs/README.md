@@ -51,11 +51,16 @@ If anything is wrong, `omnimic rollback-v1` returns to v1.
 
 `deploy` builds a release when it runs from this workspace, and otherwise ships itself. On
 each remote it uploads to a temporary file next to `remote_bin`. It replaces the old binary
-only if the new one arrived complete, reports the Studio's `--version`, and finds
+only if the new one arrived complete, reports the Studio's `--version`, and can use
 `BlackHole 2ch`. Otherwise the old binary stays. One failing remote does not hold up the
 others, but the command then exits with 1.
 
-It never touches v1's `~/.local/bin/omnimic-sink`, which `rollback-v1` needs.
+A wrong sample rate of `BlackHole 2ch` is only a warning, because the sink corrects it. A wrong
+sample format or a CoreAudio error is a failure, here and in `diag`.
+
+It never touches v1's sink, which `rollback-v1` needs: `~/.local/bin/omnimic-sink`, and
+`remote_sink` if the config has it. Each remote refuses if `remote_bin` is the same file under
+another name, such as a link.
 
 A running router keeps using the old sinks. Restart it with `omnimic stop && omnimic start`.
 
@@ -80,6 +85,13 @@ stops anything. Then it waits up to 5 s for the old router to unload and to rele
 `router.lock`, and up to 5 s for the new one to answer. If the old router does not stop,
 nothing is replaced.
 
+`install`, `uninstall`, `start`, `stop` and `rollback-v1` run one at a time. A second one says
+that it is waiting, and continues when the first is done.
+
+The first complete backup of v1 is kept, even if another v1 is installed later. To back up a
+different v1, move `v1-backup` away before you run `install`. `install` warns if
+`rollback-v1` could not use the backup.
+
 | Path | Content |
 | --- | --- |
 | `~/.local/libexec/omnimic/omnimic` | The signed binary |
@@ -89,14 +101,19 @@ nothing is replaced.
 | `~/.config/omnimic/omnimic.log` | The router's log |
 | `~/.config/omnimic/launchd-panic.log` | Whatever it printed when it crashed |
 | `~/.config/omnimic/v1-backup/` | v1's plist and symlink |
+| `~/.config/omnimic/operation.lock` | Held while a command changes the installation. Do not remove it |
 
 `uninstall` keeps the config and the backup.
 
 ## Return to v1
 
 `omnimic rollback-v1` stops v2, restores v1's plist and symlink from the backup, and starts
-v1. It uses only local files, so it needs no network. It refuses before stopping v2 if the
-backup or v1's `omnimic.py` is missing, so keep `tools/omnimic` where it is.
+v1. It uses only local files, so it needs no network.
+
+Before stopping v2 it checks that the backup is v1's, that its Python can load `omnimic.py`,
+and that `tools/omnimic/build/omnimic-capture` is there. Otherwise it refuses, so keep
+`tools/omnimic` and its `build` where they are. It succeeds only when v1 itself answers on the
+control socket. If v1 does not, see `~/.config/omnimic/router.log`.
 
 `~/.local/bin/omnimic` is v1 afterwards. To return to v2, run
 `target/release/omnimic install` from here.
