@@ -222,6 +222,78 @@ fn a_release_continues_across_tiny_buffers() {
 }
 
 #[test]
+fn client_missing_close_and_reopen_does_not_add_expired_release_to_live_audio() {
+    let mut rig = Rig::new();
+    let (active_client, absent_client) = (Client::new(), Client::new());
+
+    // Both clients settle on epoch 1 at +0.5.
+    for _ in 0..6 {
+        rig.run(480, half);
+        assert_eq!(rig.read(&active_client, 480).len(), 480);
+        assert_eq!(rig.read(&absent_client, 480).len(), 480);
+    }
+    rig.run(480, half);
+    assert_eq!(rig.read(&active_client, 480), [0.5; 480]);
+    assert_eq!(rig.read(&absent_client, 480), [0.5; 480]);
+
+    // `absent_client` stops polling while `active_client` drives a close and reopen
+    // and settles well past the 960-sample delay and 96-sample fade-in at -0.25.
+    rig.writer.set_fence(2, false);
+    rig.run(480, half);
+    assert_release(&rig.read(&active_client, 480), 0.5);
+    assert!(!rig.gate.is_open());
+
+    rig.writer.set_fence(3, true);
+    for _ in 0..8 {
+        rig.run(480, |_| -0.25);
+        rig.read(&active_client, 480);
+    }
+    rig.run(480, |_| -0.25);
+    let live = rig.read(&active_client, 480);
+    assert_eq!(live, [-0.25; 480]);
+
+    // `absent_client` returns after missing the entire close/reopen interval.
+    // Its release from +0.5 expired long ago and must not be added onto -0.25.
+    let resumed = rig.read(&absent_client, 480);
+    assert_eq!(resumed, [-0.25; 480]);
+    assert_eq!((rig.gate.closes(), rig.gate.reopens()), (1, 2));
+}
+
+#[test]
+fn partial_release_expires_when_client_misses_reopen_interval() {
+    let mut rig = Rig::new();
+    let (active_client, absent_client) = (Client::new(), Client::new());
+
+    for _ in 0..6 {
+        rig.run(480, half);
+        rig.read(&active_client, 480);
+        rig.read(&absent_client, 480);
+    }
+    rig.run(480, half);
+    assert_eq!(rig.read(&active_client, 480), [0.5; 480]);
+    assert_eq!(rig.read(&absent_client, 480), [0.5; 480]);
+
+    // Close the gate; `absent_client` reads only 20 silent samples (leaving 76 samples
+    // of release pending), then misses the reopen and live audio.
+    rig.writer.set_fence(2, false);
+    rig.run(20, half);
+    let partial = rig.read(&absent_client, 20);
+    assert!(partial[0] > 0.49 && partial[19] > 0.39);
+    rig.read(&active_client, 20);
+
+    rig.writer.set_fence(3, true);
+    for _ in 0..8 {
+        rig.run(480, |_| -0.25);
+        rig.read(&active_client, 480);
+    }
+    rig.run(480, |_| -0.25);
+    assert_eq!(rig.read(&active_client, 480), [-0.25; 480]);
+
+    // Returning client's leftover release has expired and must not be added to live audio.
+    assert_eq!(rig.read(&absent_client, 480), [-0.25; 480]);
+}
+
+#[test]
 fn an_underrun_or_excessive_lag_closes_the_gate() {
     let mut rig = Rig::new();
     let client = Client::new();

@@ -42,6 +42,8 @@ pub struct Client {
     level: AtomicU32,
     /// Samples of that release still to come.
     remaining: AtomicU32,
+    /// Device sample time immediately after the last sample delivered.
+    next_time: AtomicI64,
 }
 impl Client {
     pub const fn new() -> Self {
@@ -50,25 +52,43 @@ impl Client {
             emitted: AtomicU32::new(0),
             level: AtomicU32::new(0),
             remaining: AtomicU32::new(0),
+            next_time: AtomicI64::new(0),
         }
     }
     /// Forget everything, before another client uses this.
     pub fn reset(&self) {
         self.heard.store(SILENT, Ordering::Relaxed);
         self.emitted.store(0, Ordering::Relaxed);
+        self.level.store(0, Ordering::Relaxed);
         self.remaining.store(0, Ordering::Relaxed);
+        self.next_time.store(0, Ordering::Relaxed);
     }
     /// Finish a buffer that contains audio of the opening `heard`, or silence. If the audio
     /// before it was cut off, fall from the last sample instead of clicking. This repeats
     /// one sample that was already heard and nothing newer.
-    fn finish(&self, heard: u64, out: &mut [f32]) {
+    fn finish(&self, heard: u64, input_sample_time: i64, out: &mut [f32]) {
         let before = self.heard.swap(heard, Ordering::Relaxed);
+        let end_time = input_sample_time.wrapping_add(out.len() as i64);
+        let prev_end = self.next_time.swap(end_time, Ordering::Relaxed);
+        let elapsed = input_sample_time.wrapping_sub(prev_end);
+        let mut remaining = self.remaining.load(Ordering::Relaxed);
         if before != SILENT && before != heard {
             let emitted = self.emitted.load(Ordering::Relaxed);
             self.level.store(emitted, Ordering::Relaxed);
-            self.remaining.store(RELEASE as u32, Ordering::Relaxed);
+            remaining = if heard == SILENT {
+                RELEASE as u32
+            } else if elapsed < 0 {
+                0
+            } else {
+                (RELEASE as u32).saturating_sub(u32::try_from(elapsed).unwrap_or(u32::MAX))
+            };
+        } else if remaining > 0 {
+            remaining = if elapsed < 0 {
+                0
+            } else {
+                remaining.saturating_sub(u32::try_from(elapsed).unwrap_or(u32::MAX))
+            };
         }
-        let mut remaining = self.remaining.load(Ordering::Relaxed);
         if remaining > 0 {
             let level = f32::from_bits(self.level.load(Ordering::Relaxed));
             for y in out.iter_mut() {
@@ -77,10 +97,17 @@ impl Client {
                 if remaining == 0 {
                     break;
                 }
-                *y += level * (remaining as f32 / RELEASE_F32);
+                let sum = *y + level * (remaining as f32 / RELEASE_F32);
+                *y = if sum.is_finite() {
+                    sum
+                } else if sum.is_nan() {
+                    0.
+                } else {
+                    sum.clamp(f32::MIN, f32::MAX)
+                };
             }
-            self.remaining.store(remaining, Ordering::Relaxed);
         }
+        self.remaining.store(remaining, Ordering::Relaxed);
         if let Some(last) = out.last() {
             self.emitted.store(last.to_bits(), Ordering::Relaxed);
         }
@@ -136,27 +163,28 @@ impl GateEngine {
         self.reopens.load(Ordering::Relaxed)
     }
     /// Close the gate. The next cycle may open it again, but plays nothing written before.
+    /// When the gate is already [`CLOSED`], advancing its epoch invalidates any reader that
+    /// collected an opening snapshot before this close.
     pub fn close(&self) {
         let mut seen = self.gate.load(Ordering::Acquire);
-        while matches!(seen & STATE, OPEN | OPENING) && !self.close_from(seen) {
+        while matches!(seen & STATE, OPEN | OPENING | CLOSED) && !self.close_from(seen) {
             seen = self.gate.load(Ordering::Acquire);
         }
     }
     /// Close the gate only if it is still at `seen`, so that each closing counts once.
     /// Closing an in-flight opening marks it [`CANCELING`] so its owner keeps exclusive
     /// access to `offset`, `floor`, and `session` until it finishes and releases to [`CLOSED`].
+    /// Closing an already [`CLOSED`] gate advances its epoch to invalidate pending openers.
     fn close_from(&self, seen: u64) -> bool {
-        let next = match seen & STATE {
-            OPEN => CLOSED,
-            OPENING => CANCELING,
+        let target = match seen & STATE {
+            OPEN => (seen & !STATE) | CLOSED,
+            OPENING => (seen & !STATE) | CANCELING,
+            CLOSED => ((seen >> STATE_BITS).wrapping_add(1) << STATE_BITS) | CLOSED,
             _ => return true,
         };
-        let closed = self.gate.compare_exchange(
-            seen,
-            (seen & !STATE) | next,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let closed =
+            self.gate
+                .compare_exchange(seen, target, Ordering::AcqRel, Ordering::Acquire);
         if closed.is_ok() && seen & STATE == OPEN {
             self.closes.fetch_add(1, Ordering::Relaxed);
         }
@@ -164,15 +192,15 @@ impl GateEngine {
     }
     /// Open the gate if it is still at `seen`, and play from [`TARGET_DELAY`] behind the
     /// producer. If another client is faster, its opening counts.
-    fn open_from(&self, seen: u64, ring: &RingReader, write_pos: u64, now: i64) {
-        self.open_from_with(seen, ring, write_pos, now, || {});
+    fn open_from(&self, seen: u64, ring: &RingReader, now: &Moment, current_sample_time: i64) {
+        self.open_from_with(seen, ring, now, current_sample_time, || {});
     }
     fn open_from_with(
         &self,
         seen: u64,
         ring: &RingReader,
-        write_pos: u64,
-        now: i64,
+        now: &Moment,
+        current_sample_time: i64,
         after_claim: impl FnOnce(),
     ) {
         let epoch = (seen >> STATE_BITS).wrapping_add(1) << STATE_BITS;
@@ -185,27 +213,38 @@ impl GateEngine {
             return;
         }
         after_claim();
-        let start = write_pos.wrapping_sub(TARGET_DELAY).cast_signed();
-        self.offset
-            .store(start.wrapping_sub(now), Ordering::Release);
-        self.floor.store(write_pos, Ordering::Release);
-        self.session.store(ring.session_id(), Ordering::Release);
-        // Publish if still OPENING; if canceled meanwhile, release ownership back to CLOSED.
-        if self
+        // Re-read ring progress after establishing ownership so a stale pre-claim snapshot
+        // cannot open the gate if the producer became inactive or expired meanwhile.
+        let progress = ring.progress();
+        if progress.active && is_fresh(progress.heartbeat_ns, now.continuous_ns()) {
+            let start = progress.write_pos.wrapping_sub(TARGET_DELAY).cast_signed();
+            self.offset
+                .store(start.wrapping_sub(current_sample_time), Ordering::Release);
+            self.floor.store(progress.write_pos, Ordering::Release);
+            self.session.store(ring.session_id(), Ordering::Release);
+            // Publish if still OPENING; if canceled meanwhile, release ownership back to CLOSED.
+            if self
+                .gate
+                .compare_exchange(claim, epoch | OPEN, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.reopens.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        } else if self
             .gate
-            .compare_exchange(claim, epoch | OPEN, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(claim, epoch | CLOSED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.reopens.fetch_add(1, Ordering::Relaxed);
-        } else {
-            let released = self.gate.compare_exchange(
-                epoch | CANCELING,
-                epoch | CLOSED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            debug_assert!(released.is_ok());
+            return;
         }
+        let released = self.gate.compare_exchange(
+            epoch | CANCELING,
+            epoch | CLOSED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        debug_assert!(released.is_ok());
     }
     /// Whether the system slept since the last cycle of any client. Then the gate closes
     /// before this is remembered, so no client can miss it.
@@ -244,7 +283,7 @@ impl GateEngine {
             out.fill(0.);
             SILENT
         });
-        client.finish(heard, out);
+        client.finish(heard, cycle.input_sample_time, out);
     }
     /// The gate word of the opening that `out` was filled from. `None` means silence.
     fn play(
@@ -254,13 +293,23 @@ impl GateEngine {
         now: &Moment,
         out: &mut [f32],
     ) -> Option<u64> {
+        self.play_with(ring, cycle, now, out, || {})
+    }
+    fn play_with(
+        &self,
+        ring: Option<&RingReader>,
+        cycle: Cycle,
+        now: &Moment,
+        out: &mut [f32],
+        before_claim: impl FnOnce(),
+    ) -> Option<u64> {
         let slept = self.close_after_sleep(now);
         let gate = self.gate.load(Ordering::Acquire);
         let ready = ring
             .map(|ring| (ring, ring.progress()))
             .filter(|(_, p)| !slept && p.active && is_fresh(p.heartbeat_ns, now.continuous_ns()));
         let Some((ring, progress)) = ready else {
-            if matches!(gate & STATE, OPEN | OPENING) {
+            if matches!(gate & STATE, OPEN | OPENING | CLOSED) {
                 self.close_from(gate);
             }
             return None;
@@ -268,8 +317,9 @@ impl GateEngine {
         match gate & STATE {
             OPEN => {}
             CLOSED => {
+                before_claim();
                 // This cycle would only play what was written before the gate opened.
-                self.open_from(gate, ring, progress.write_pos, cycle.current_sample_time);
+                self.open_from(gate, ring, now, cycle.current_sample_time);
                 return None;
             }
             _ => return None,
@@ -352,7 +402,7 @@ mod tests {
 
         std::thread::scope(|scope| {
             let opener_a = scope.spawn(|| {
-                gate.open_from_with(CLOSED, &reader_a, 480, 100, || {
+                gate.open_from_with(CLOSED, &reader_a, &now, 100, || {
                     claimed.wait();
                     resume.wait();
                 });
@@ -417,5 +467,99 @@ mod tests {
             }
             assert_eq!(heard.last(), Some(&0.75));
         });
+    }
+
+    #[test]
+    fn close_on_closed_gate_invalidates_reader_suspended_before_claim() {
+        let gate = GateEngine::new();
+        let (mut writer, reader) = heap_ring_for_test(33);
+        writer.set_fence(1, true);
+        writer.write_samples(&[0.5; 480], 1_000);
+
+        let before_claim = Barrier::new(2);
+        let resume = Barrier::new(2);
+        let now = Moment::from_readings(1_000, 1_000, 1_000);
+        let cycle = Cycle {
+            input_sample_time: 100,
+            current_sample_time: 580,
+        };
+
+        std::thread::scope(|scope| {
+            let reader_thread = scope.spawn(|| {
+                let mut out = [0.0; 480];
+                gate.play_with(Some(&reader), cycle, &now, &mut out, || {
+                    before_claim.wait();
+                    resume.wait();
+                });
+            });
+
+            // Reader has observed CLOSED and a fresh active snapshot, but has not claimed OPENING.
+            before_claim.wait();
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, CLOSED);
+
+            // Closing the already-CLOSED gate advances its epoch and invalidates the pending opener.
+            gate.close();
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, CLOSED);
+            assert_eq!((gate.closes(), gate.reopens()), (0, 0));
+
+            resume.wait();
+            reader_thread.join().unwrap();
+
+            assert!(!gate.is_open());
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, CLOSED);
+            assert_eq!((gate.closes(), gate.reopens()), (0, 0));
+        });
+    }
+
+    #[test]
+    fn inactive_producer_before_claim_cannot_open_from_stale_snapshot() {
+        let gate = GateEngine::new();
+        let (mut writer, reader) = heap_ring_for_test(44);
+        writer.set_fence(1, true);
+        writer.write_samples(&[0.5; 480], 1_000);
+
+        let before_claim = Barrier::new(2);
+        let resume = Barrier::new(2);
+        let now = Moment::from_readings(1_000, 1_000, 1_000);
+        let cycle = Cycle {
+            input_sample_time: 100,
+            current_sample_time: 580,
+        };
+
+        std::thread::scope(|scope| {
+            let reader_thread = scope.spawn(|| {
+                let mut out = [0.0; 480];
+                gate.play_with(Some(&reader), cycle, &now, &mut out, || {
+                    before_claim.wait();
+                    resume.wait();
+                });
+            });
+
+            // Reader observed active=true, then suspended before claiming OPENING.
+            before_claim.wait();
+            // Producer mutes without anyone calling gate.close().
+            writer.set_fence(2, false);
+
+            resume.wait();
+            reader_thread.join().unwrap();
+
+            assert!(!gate.is_open());
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, CLOSED);
+            assert_eq!((gate.closes(), gate.reopens()), (0, 0));
+        });
+    }
+
+    #[test]
+    fn release_clamps_non_finite_sum_to_finite() {
+        let client = Client::new();
+        let mut first = [f32::MAX; 480];
+        client.finish(OPEN, 0, &mut first);
+        assert!(first.iter().all(|x| x.is_finite()));
+
+        // Contiguous epoch change onto already-large finite samples must remain finite.
+        let mut second = [f32::MAX; 480];
+        client.finish((1 << STATE_BITS) | OPEN, 480, &mut second);
+        assert!(second.iter().all(|x| x.is_finite()));
+        assert_eq!(second[0], f32::MAX);
     }
 }
