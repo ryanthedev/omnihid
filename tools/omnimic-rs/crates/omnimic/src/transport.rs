@@ -1,0 +1,917 @@
+//! Studio end of one remote: the SSH control channel and its UDP media path.
+use crate::{
+    audio::rt::{Qos, set_qos},
+    net::{
+        Discover, Endpoint, Wakeup, candidates, now_ms, now_us, refresh, wait,
+    },
+    proto::{
+        crypto::{REKEY_MS, REKEY_SEQ, Secret, Session, Sessions},
+        handshake::{CandidateAddr, Class, Message, read_frame, write_frame},
+        packet::*,
+        telemetry::{PLAYING, Send as Flow, Telemetry, playout_alive},
+    },
+    state::Routing,
+};
+use rtrb::Consumer;
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub use crate::net::{Interface, discover};
+
+/// Longer than the sink's own media timeout, so that a sink which cannot confirm
+/// silence has certainly fallen silent.
+pub const SILENCE_LEASE_MS: u64 = 300;
+const HEARTBEAT_MS: u64 = 20;
+const STANDBY_PROBE_MS: u64 = 250;
+/// Recovery needs ten LAN replies no more than 250 ms apart.
+const RECOVERY_PROBE_MS: u64 = 200;
+const BURST: u32 = 3;
+const REFRESH_MS: u64 = 2000;
+const REKEY_CONFIRM_MS: u64 = 10_000;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
+const READY_TIMEOUT: Duration = Duration::from_secs(15);
+const TICK: Duration = Duration::from_millis(5);
+
+pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One processed 10 ms frame bound to a route.
+#[derive(Clone, Copy)]
+pub struct Pcm {
+    pub route_gen: u32,
+    pub timestamp: u64,
+    pub samples: [i16; 480],
+}
+
+/// The remote's health as last reported over the authenticated path.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RemoteStatus {
+    pub connected: bool,
+    pub route_ip: Option<Ipv4Addr>,
+    pub path_kind: Option<&'static str>,
+    pub rtt_ms: Option<f64>,
+    pub jitter_ms: f64,
+    pub loss_pct: f64,
+    pub underruns: u32,
+    pub overflows: u32,
+    pub late: u32,
+    pub reordered: u32,
+    pub concealed_samples: u32,
+    pub depth_ms: f64,
+    pub target_ms: f64,
+    pub playout_alive: bool,
+    pub render_alive: bool,
+    pub remote_route_gen: u32,
+    pub reconnects: u64,
+    pub rekeys: u64,
+    pub last_error: Option<String>,
+}
+pub struct Remote {
+    pub name: String,
+    pub slot: u8,
+    /// Newest generation for which the sink confirmed that it rendered silence.
+    silent_gen: AtomicU32,
+    /// Time audio was last committed to this remote. Zero means never.
+    last_audio_ms: AtomicU64,
+    status: Mutex<RemoteStatus>,
+}
+impl Remote {
+    pub fn new(name: String, slot: u8) -> Self {
+        Self {
+            name,
+            slot,
+            silent_gen: AtomicU32::new(0),
+            last_audio_ms: AtomicU64::new(0),
+            status: Mutex::default(),
+        }
+    }
+    pub fn status(&self) -> RemoteStatus {
+        lock(&self.status).clone()
+    }
+    /// Whether this remote can no longer play audio from before `generation`.
+    fn silenced(&self, generation: u32, now: u64) -> bool {
+        let last = self.last_audio_ms.load(Ordering::SeqCst);
+        last == 0
+            || self.silent_gen.load(Ordering::SeqCst) >= generation
+            || now.saturating_sub(last) >= SILENCE_LEASE_MS
+    }
+}
+
+/// A running control channel to a sink.
+pub struct Link {
+    pub reader: Box<dyn Read + Send>,
+    pub writer: Box<dyn Write + Send>,
+    /// Ends the channel so that both halves fail.
+    pub close: Box<dyn FnOnce() + Send>,
+}
+pub type Launch = Arc<dyn Fn(&str) -> io::Result<Link> + Send + Sync>;
+
+/// Arguments for `ssh`. Nothing secret may appear here.
+pub fn ssh_args(alias: &str, remote_bin: &str) -> Vec<String> {
+    [
+        "-T",
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=yes",
+        "-oServerAliveInterval=5",
+        "-oServerAliveCountMax=2",
+        "-oControlPath=none",
+        alias,
+        "exec",
+        remote_bin,
+        "sink",
+        "--udp",
+    ]
+    .map(String::from)
+    .into()
+}
+pub fn ssh(remote_bin: String, log: Log) -> Launch {
+    Arc::new(move |alias| {
+        let mut child = Command::new("/usr/bin/ssh")
+            .args(ssh_args(alias, &remote_bin))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let missing = || io::Error::other("ssh pipe is missing");
+        let writer = child.stdin.take().ok_or_else(missing)?;
+        let reader = child.stdout.take().ok_or_else(missing)?;
+        let errors = child.stderr.take().ok_or_else(missing)?;
+        let (log, alias) = (Arc::clone(&log), alias.to_owned());
+        thread::spawn(move || {
+            for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                let line: String = line.chars().take(300).collect();
+                log(&format!("{alias}: {line}"));
+            }
+        });
+        Ok(Link {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            close: Box::new(move || {
+                // Both fail only if ssh has already exited.
+                let _ = child.kill();
+                let _ = child.wait();
+            }),
+        })
+    })
+}
+
+/// Everything a remote's threads need for as long as the router runs.
+pub struct Transport {
+    pub alias: String,
+    pub remote: Arc<Remote>,
+    /// Every remote, to confirm the previous one is silent.
+    pub remotes: Vec<Arc<Remote>>,
+    pub routing: Arc<Routing>,
+    pub launch: Launch,
+    pub discover: Discover,
+    /// All configured overlay addresses, and the one that belongs to this remote.
+    pub overlay: Vec<Ipv4Addr>,
+    pub remote_overlay: Option<Ipv4Addr>,
+    pub prefer_lan: bool,
+    pub rekey_after_ms: u64,
+    pub log: Log,
+    pub stop: Arc<AtomicBool>,
+}
+/// Leaves a minute to install the new key before the old one is refused.
+pub const REKEY_AFTER_MS: u64 = REKEY_MS - 60_000;
+const REKEY_AFTER_SEQ: u32 = REKEY_SEQ - 100_000;
+
+fn protocol(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+fn wire(error: Error) -> io::Error {
+    io::Error::other(format!("media session failed: {error:?}"))
+}
+fn new_secret() -> io::Result<(u64, Secret)> {
+    let random = |e: getrandom::Error| io::Error::other(e.to_string());
+    let mut id = [0; 8];
+    getrandom::getrandom(&mut id).map_err(random)?;
+    Ok((u64::from_ne_bytes(id), Secret::random().map_err(random)?))
+}
+
+impl Transport {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+    /// Keep the remote connected until the router stops.
+    pub fn run(self, mut audio: Consumer<Pcm>, wakeup: Wakeup) {
+        let mut backoff = Duration::from_millis(250);
+        while !self.stopped() {
+            let started = Instant::now();
+            let result = self.connection(&mut audio, &wakeup);
+            if self.stopped() {
+                break;
+            }
+            let reason = result.map_or_else(|e| e.to_string(), |()| "sink closed".into());
+            (self.log)(&format!("{} disconnected: {reason}", self.remote.name));
+            {
+                let mut status = lock(&self.remote.status);
+                *status = RemoteStatus {
+                    reconnects: status.reconnects + 1,
+                    rekeys: status.rekeys,
+                    last_error: Some(reason),
+                    ..RemoteStatus::default()
+                };
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                backoff = Duration::from_millis(250);
+            }
+            let until = Instant::now() + backoff;
+            while !self.stopped() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+        }
+    }
+    fn connection(&self, audio: &mut Consumer<Pcm>, wakeup: &Wakeup) -> io::Result<()> {
+        let Link {
+            mut reader,
+            mut writer,
+            close,
+        } = (self.launch)(&self.alias)?;
+        let (incoming, inbox) = mpsc::channel();
+        let (outbox, outgoing) = mpsc::channel::<Message>();
+        let read = thread::spawn(move || {
+            while let Ok(message) = read_frame(&mut reader) {
+                if incoming.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        // SSH can stall, so the media thread never writes to it directly.
+        let write = thread::spawn(move || {
+            for message in outgoing {
+                if write_frame(&mut writer, &message).is_err() {
+                    break;
+                }
+            }
+        });
+        let result = self.converse(&inbox, outbox, audio, wakeup);
+        close();
+        // Closing makes both halves fail, so neither thread outlives its connection.
+        let ended = read.join().is_ok() & write.join().is_ok();
+        assert!(ended, "control thread panicked");
+        result
+    }
+    /// Wait for a message, giving up on EOF, on timeout and when the router stops.
+    fn expect(&self, inbox: &Receiver<Message>, timeout: Duration) -> io::Result<Message> {
+        let until = Instant::now() + timeout;
+        while !self.stopped() && Instant::now() < until {
+            match inbox.recv_timeout(Duration::from_millis(50)) {
+                Ok(message) => return Ok(message),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(protocol("SSH closed during the handshake"));
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "sink handshake timed out",
+        ))
+    }
+    fn converse(
+        &self,
+        inbox: &Receiver<Message>,
+        outbox: Sender<Message>,
+        audio: &mut Consumer<Pcm>,
+        wakeup: &Wakeup,
+    ) -> io::Result<()> {
+        let Message::Hello {
+            version: 1,
+            codecs,
+            candidates: mut theirs,
+        } = self.expect(inbox, HELLO_TIMEOUT)?
+        else {
+            return Err(protocol("sink did not send a version 1 Hello"));
+        };
+        if !codecs.contains(&PCM) {
+            return Err(protocol("sink does not support PCM"));
+        }
+        let mut endpoints = Vec::new();
+        refresh(&mut endpoints, &self.discover, &self.overlay)?;
+        let (session_id, secret) = new_secret()?;
+        let session = Session::new(&secret, session_id, true, now_ms());
+        let route = self.routing.load();
+        // A silenced generation can never play, so do not silence one meant for this sink.
+        let mine = route.effective_target == Some(self.remote.slot);
+        let hello = Message::Config {
+            session_id,
+            secret_b64: secret,
+            codec: PCM,
+            route_gen: route.route_gen - u32::from(mine),
+            active: false,
+            candidates: candidates(&endpoints),
+        };
+        let closed = |_| protocol("SSH closed during the handshake");
+        outbox.send(hello).map_err(closed)?;
+        let ready_by = Instant::now() + READY_TIMEOUT;
+        let device = loop {
+            let left = ready_by.saturating_duration_since(Instant::now());
+            match self.expect(inbox, left)? {
+                Message::CandidatesUpdate { candidates } => theirs = candidates,
+                Message::Ready {
+                    device_uid,
+                    render_callbacks: 1..,
+                } => break device_uid,
+                _ => return Err(protocol("sink did not become ready")),
+            }
+        };
+        (self.log)(&format!("{} ready on {device}", self.remote.name));
+
+        let (forward, updates) = mpsc::channel();
+        let ended = AtomicBool::new(false);
+        let mut media = Media::new(self, endpoints, theirs, (session_id, session), outbox);
+        thread::scope(|scope| {
+            let ended = &ended;
+            let media = scope.spawn(move || {
+                let result = media.run(audio, wakeup, &updates, ended);
+                ended.store(true, Ordering::Relaxed);
+                result
+            });
+            let result = loop {
+                if self.stopped() || ended.load(Ordering::Relaxed) {
+                    break Ok(());
+                }
+                match inbox.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Message::CandidatesUpdate { candidates }) => {
+                        // The media thread only disappears after setting `ended`.
+                        let _ = forward.send(candidates);
+                    }
+                    Ok(_) => break Err(protocol("unexpected control message")),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break Ok(()),
+                }
+            };
+            ended.store(true, Ordering::Relaxed);
+            media.join().expect("media thread panicked").and(result)
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Pair {
+    endpoint: usize,
+    peer: SocketAddrV4,
+}
+/// Usable (local socket, remote address) pairs. LAN peers must share a subnet with one of
+/// our LAN interfaces. The only overlay peer is the configured one.
+fn pair(
+    endpoints: &[Endpoint],
+    theirs: &[CandidateAddr],
+    remote_overlay: Option<Ipv4Addr>,
+    prefer_lan: bool,
+) -> (Vec<Pair>, Option<Pair>) {
+    let (mut lan, mut overlay) = (Vec::new(), None);
+    for (endpoint, ours) in endpoints.iter().enumerate() {
+        for their in theirs.iter().filter(|c| c.port != 0) {
+            let IpAddr::V4(ip) = their.ip else { continue };
+            let found = Pair {
+                endpoint,
+                peer: SocketAddrV4::new(ip, their.port),
+            };
+            match (ours.interface.class, their.class) {
+                (Class::Lan, Class::Lan) if ours.interface.contains(ip) => lan.push(found),
+                (Class::Overlay, Class::Overlay) if remote_overlay == Some(ip) => {
+                    overlay = Some(found);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !prefer_lan && overlay.is_some() {
+        lan.clear();
+    }
+    (lan, overlay)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sent {
+    seq: u32,
+    flags: u8,
+    path: u8,
+    at_us: u64,
+    challenge: u64,
+}
+const OUTSTANDING: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Silent,
+    /// This remote is next, once every other one is known to be silent.
+    Waiting,
+    Active,
+}
+
+/// The dedicated UDP media and probe loop.
+struct Media<'a> {
+    shared: &'a Transport,
+    control: Sender<Message>,
+    endpoints: Vec<Endpoint>,
+    theirs: Vec<CandidateAddr>,
+    lan: Vec<Pair>,
+    lan_index: usize,
+    overlay: Option<Pair>,
+    sessions: Sessions,
+    session_id: u64,
+    session_since: u64,
+    next_seq: u32,
+    /// Offered to the sink, which confirms by using it.
+    pending: Option<(u64, Session, u64)>,
+    paths: Telemetry,
+    flow: Flow,
+    sent: Box<[Sent]>,
+    generation: Option<u32>,
+    phase: Phase,
+    burst: (u32, u32, u64),
+    probed: [u64; 2],
+    heartbeat: u64,
+    refreshed: u64,
+    ack: Option<(u64, u32, AckPayload)>,
+    srtt_us: [Option<f64>; 2],
+    loss_base: (u64, u32, u32),
+    loss_pct: f64,
+}
+fn slot(path: u8) -> usize {
+    usize::from(path == OVERLAY)
+}
+impl<'a> Media<'a> {
+    fn new(
+        shared: &'a Transport,
+        endpoints: Vec<Endpoint>,
+        theirs: Vec<CandidateAddr>,
+        (session_id, session): (u64, Session),
+        control: Sender<Message>,
+    ) -> Self {
+        let now = now_ms();
+        let mut media = Self {
+            shared,
+            control,
+            endpoints,
+            theirs,
+            lan: Vec::new(),
+            lan_index: 0,
+            overlay: None,
+            sessions: Sessions::new(session),
+            session_id,
+            session_since: now,
+            next_seq: 0,
+            pending: None,
+            paths: Telemetry::new(now),
+            flow: Flow::Lan,
+            sent: vec![Sent::default(); OUTSTANDING].into(),
+            generation: None,
+            phase: Phase::Silent,
+            burst: (0, 0, 0),
+            probed: [0; 2],
+            heartbeat: 0,
+            refreshed: now,
+            ack: None,
+            srtt_us: [None; 2],
+            loss_base: (now, 0, 0),
+            loss_pct: 0.,
+        };
+        media.pair();
+        media
+    }
+    fn pair(&mut self) {
+        let shared = self.shared;
+        (self.lan, self.overlay) = pair(
+            &self.endpoints,
+            &self.theirs,
+            shared.remote_overlay,
+            shared.prefer_lan,
+        );
+        self.lan_index = 0;
+    }
+    fn route(&self, path: u8) -> Option<Pair> {
+        if path == LAN {
+            self.lan.get(self.lan_index).copied()
+        } else {
+            self.overlay
+        }
+    }
+    fn run(
+        &mut self,
+        audio: &mut Consumer<Pcm>,
+        wakeup: &Wakeup,
+        updates: &Receiver<Vec<CandidateAddr>>,
+        ended: &AtomicBool,
+    ) -> io::Result<()> {
+        set_qos(Qos::UserInitiated)?;
+        while !ended.load(Ordering::Relaxed) {
+            wait(&self.endpoints, wakeup, TICK)?;
+            while let Ok(theirs) = updates.try_recv() {
+                self.theirs = theirs;
+                self.pair();
+            }
+            self.receive()?;
+            let now = now_ms();
+            self.sessions.expire(now);
+            self.follow_route(now)?;
+            self.flow = self.paths.tick(now);
+            while let Ok(pcm) = audio.pop() {
+                self.audio(&pcm)?;
+            }
+            self.probe(now)?;
+            self.rekey(now)?;
+            if now - self.refreshed >= REFRESH_MS {
+                self.refreshed = now;
+                if refresh(
+                    &mut self.endpoints,
+                    &self.shared.discover,
+                    &self.shared.overlay,
+                )? {
+                    self.pair();
+                    self.tell(Message::CandidatesUpdate {
+                        candidates: candidates(&self.endpoints),
+                    })?;
+                }
+            }
+            self.publish(now);
+        }
+        Ok(())
+    }
+    fn tell(&self, message: Message) -> io::Result<()> {
+        let closed = |_| protocol("SSH stopped accepting control messages");
+        self.control.send(message).map_err(closed)
+    }
+    /// Seal and send one packet. An unreachable path is left to path selection.
+    fn send(&mut self, flags: u8, path: u8, generation: u32, body: Body<'_>) -> io::Result<()> {
+        let Some(route) = self.route(path) else {
+            return Ok(());
+        };
+        let mut packet = [0; AUDIO_SIZE];
+        let (size, timestamp, challenge) = match body {
+            Body::Empty => (0, 0, 0),
+            Body::Challenge => {
+                let mut challenge = [0; 8];
+                getrandom::getrandom(&mut challenge)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                packet[HEADER..HEADER + 8].copy_from_slice(&challenge);
+                (8, 0, u64::from_be_bytes(challenge))
+            }
+            Body::Pcm(pcm) => {
+                let bytes = packet[HEADER..].chunks_exact_mut(2);
+                for (bytes, sample) in bytes.zip(&pcm.samples) {
+                    bytes.copy_from_slice(&sample.to_le_bytes());
+                }
+                (960, pcm.timestamp, 0)
+            }
+        };
+        let header = Header {
+            flags,
+            codec: if flags == AUDIO { PCM } else { CONTROL },
+            path_id: path,
+            session_id: 0,
+            route_gen: generation,
+            seq: 0,
+            timestamp_samples: timestamp,
+        };
+        let packet = &mut packet[..HEADER + size + TAG];
+        let session = self.sessions.current();
+        let header = session.seal(header, packet, now_ms()).map_err(wire)?;
+        self.next_seq = header.seq + 1;
+        self.sent[header.seq as usize % OUTSTANDING] = Sent {
+            seq: header.seq,
+            flags,
+            path,
+            at_us: now_us(),
+            challenge,
+        };
+        let endpoint = &self.endpoints[route.endpoint];
+        if endpoint.socket.send_to(packet, route.peer).is_err() {
+            // The interface may have changed, so look again soon.
+            self.refreshed = self.refreshed.min(now_ms().saturating_sub(REFRESH_MS - 200));
+        }
+        Ok(())
+    }
+    /// Send on the path or paths selected for live traffic.
+    fn broadcast(&mut self, flags: u8, generation: u32, body: Body<'_>) -> io::Result<()> {
+        if self.flow != Flow::Overlay {
+            self.send(flags, LAN, generation, body)?;
+        }
+        if self.flow != Flow::Lan {
+            self.send(flags, OVERLAY, generation, body)?;
+        }
+        Ok(())
+    }
+    /// Fence the sink on every route change, and open it only when it is this remote's turn
+    /// and no other remote can still be playing.
+    fn follow_route(&mut self, now: u64) -> io::Result<()> {
+        let shared = self.shared;
+        let route = shared.routing.load();
+        let generation = route.route_gen;
+        if self.generation.replace(generation) != Some(generation) {
+            let mine = route.effective_target == Some(shared.remote.slot);
+            // A silenced generation never plays again. End the previous one instead when
+            // this sink is about to play the new one.
+            let quiet = generation - u32::from(mine);
+            self.phase = if mine { Phase::Waiting } else { Phase::Silent };
+            self.burst = (quiet, BURST, now);
+            self.tell(Message::RouteFence {
+                route_gen: quiet,
+                active: false,
+            })?;
+        }
+        let (quiet, left, due) = self.burst;
+        if left > 0 && now >= due {
+            // Spread the copies out, so that one lost moment cannot take all of them.
+            self.burst = (quiet, left - 1, now + 5);
+            self.send(SILENCE, LAN, quiet, Body::Empty)?;
+            self.send(SILENCE, OVERLAY, quiet, Body::Empty)?;
+        }
+        if self.phase == Phase::Waiting
+            && shared
+                .remotes
+                .iter()
+                .filter(|r| r.slot != shared.remote.slot)
+                .all(|r| r.silenced(generation, now))
+        {
+            self.phase = Phase::Active;
+            self.tell(Message::RouteFence {
+                route_gen: generation,
+                active: true,
+            })?;
+        }
+        Ok(())
+    }
+    fn audio(&mut self, pcm: &Pcm) -> io::Result<()> {
+        if self.phase != Phase::Active || self.generation != Some(pcm.route_gen) {
+            return Ok(());
+        }
+        // Commit before the final route check. Whoever takes over after a later route
+        // change is then certain to see this and wait.
+        let remote = &self.shared.remote;
+        remote.last_audio_ms.store(now_ms(), Ordering::SeqCst);
+        if self.shared.routing.load().route_gen != pcm.route_gen {
+            return Ok(());
+        }
+        self.broadcast(AUDIO, pcm.route_gen, Body::Pcm(pcm))
+    }
+    fn probe(&mut self, now: u64) -> io::Result<()> {
+        let generation = self.generation.unwrap_or(0);
+        // Path selection needs steady replies even when there is no audio to acknowledge.
+        if self.phase != Phase::Active && now - self.heartbeat >= HEARTBEAT_MS {
+            self.heartbeat = now;
+            self.broadcast(HEARTBEAT, generation, Body::Challenge)?;
+        }
+        if self.flow != Flow::Lan && now - self.probed[0] >= RECOVERY_PROBE_MS {
+            self.probed[0] = now;
+            if !self.lan.is_empty() && !self.paths.lan.qualified(now.saturating_sub(250)) {
+                self.lan_index = (self.lan_index + 1) % self.lan.len();
+            }
+            self.send(PROBE, LAN, generation, Body::Challenge)?;
+        }
+        if now - self.probed[1] >= STANDBY_PROBE_MS {
+            self.probed[1] = now;
+            self.send(PROBE, OVERLAY, generation, Body::Challenge)?;
+        }
+        Ok(())
+    }
+    fn rekey(&mut self, now: u64) -> io::Result<()> {
+        if let Some((_, _, since)) = &self.pending {
+            if now - since > REKEY_CONFIRM_MS {
+                return Err(protocol("sink did not confirm the new key"));
+            }
+        } else if now - self.session_since >= self.shared.rekey_after_ms
+            || self.next_seq >= REKEY_AFTER_SEQ
+        {
+            let (session_id, secret_b64) = new_secret()?;
+            let session = Session::new(&secret_b64, session_id, true, now);
+            self.pending = Some((session_id, session, now));
+            self.tell(Message::Rekey {
+                session_id,
+                secret_b64,
+            })?;
+        }
+        Ok(())
+    }
+    fn receive(&mut self) -> io::Result<()> {
+        let mut buffer = [0; 2048];
+        for index in 0..self.endpoints.len() {
+            // Any receive error, including an ICMP report, only means nothing to read.
+            while let Ok((size, _)) = self.endpoints[index].socket.recv_from(&mut buffer) {
+                let packet = &mut buffer[..size];
+                let now = now_ms();
+                let Ok(header) = Header::parse(packet) else {
+                    continue;
+                };
+                let confirmed = match &mut self.pending {
+                    Some((id, session, _)) if *id == header.session_id => {
+                        if session.open(packet).is_err() {
+                            continue;
+                        }
+                        true
+                    }
+                    _ => {
+                        if self.sessions.open(packet, now).is_err() {
+                            continue;
+                        }
+                        false
+                    }
+                };
+                if confirmed && let Some((id, session, _)) = self.pending.take() {
+                    self.session_id = id;
+                    self.sessions.rotate(session, now).map_err(wire)?;
+                    self.session_since = now;
+                    self.next_seq = 0;
+                    self.sent.fill(Sent::default());
+                    self.ack = None;
+                    lock(&self.shared.remote.status).rekeys += 1;
+                }
+                let class = self.endpoints[index].interface.class;
+                let path = if class == Class::Lan { LAN } else { OVERLAY };
+                // The old session's sequence numbers say nothing about the current one.
+                if header.flags != ACK
+                    || header.path_id != path
+                    || header.session_id != self.session_id
+                {
+                    continue;
+                }
+                let payload = &packet[HEADER..HEADER + 72];
+                let payload = AckPayload::decode(payload).map_err(wire)?;
+                self.acknowledge(path, header.seq, payload, now);
+            }
+        }
+        Ok(())
+    }
+    fn acknowledge(&mut self, path: u8, seq: u32, ack: AckPayload, now: u64) {
+        let sent = &mut self.sent[ack.echo_seq as usize % OUTSTANDING];
+        if sent.at_us != 0
+            && sent.seq == ack.echo_seq
+            && sent.path == path
+            && sent.challenge == ack.echo_challenge
+        {
+            let rtt_us = now_us().saturating_sub(sent.at_us);
+            let recovery = sent.flags == PROBE && path == LAN;
+            // Each packet proves the path only once.
+            sent.at_us = 0;
+            if recovery {
+                self.paths.lan_probe(now, rtt_us / 1000);
+            } else {
+                self.paths.ack(path, now, rtt_us / 1000);
+            }
+            let sample = rtt_us as f64;
+            let average = self.srtt_us[slot(path)].get_or_insert(sample);
+            *average += (sample - *average) / 8.;
+        }
+        // Both paths carry acknowledgements, and older ones may arrive last.
+        if self.ack.is_some_and(|(_, last, _)| seq <= last) {
+            return;
+        }
+        self.ack = Some((now, seq, ack));
+        if ack.state_flags & PLAYING == 0 {
+            let silent = &self.shared.remote.silent_gen;
+            silent.fetch_max(ack.rendered_gen, Ordering::SeqCst);
+        }
+        let (since, received, lost) = self.loss_base;
+        if now - since >= 1000 {
+            let lost = ack.lost.saturating_sub(lost);
+            let total = lost.saturating_add(ack.received.saturating_sub(received));
+            self.loss_pct = if total == 0 {
+                0.
+            } else {
+                100. * f64::from(lost) / f64::from(total)
+            };
+            self.loss_base = (now, ack.received, ack.lost);
+        }
+    }
+    fn publish(&self, now: u64) {
+        let live = |path| self.route(path);
+        let (path_kind, route) = match self.flow {
+            Flow::Lan => ("lan", live(LAN)),
+            Flow::Overlay => ("overlay", live(OVERLAY)),
+            Flow::Both => match (live(LAN), live(OVERLAY)) {
+                (Some(route), Some(_)) => ("both", Some(route)),
+                (Some(route), None) => ("lan", Some(route)),
+                (None, route) => ("overlay", route),
+            },
+        };
+        let (path, stats) = if path_kind == "overlay" {
+            (OVERLAY, &self.paths.overlay)
+        } else {
+            (LAN, &self.paths.lan)
+        };
+        // Name a route only while the sink answers on it.
+        let route = route.filter(|_| {
+            stats.qualified(now) || self.ack.is_some_and(|(at, ..)| now - at < 250)
+        });
+        let ack = self.ack.filter(|(at, ..)| now - at < 250);
+        let (_, _, last) = self.ack.unwrap_or_default();
+        let ms = |samples: u32| f64::from(samples) / 48.;
+        let mut status = lock(&self.shared.remote.status);
+        *status = RemoteStatus {
+            connected: true,
+            route_ip: route.map(|r| *r.peer.ip()),
+            path_kind: route.map(|_| path_kind),
+            rtt_ms: route.and(self.srtt_us[slot(path)]).map(|us| us / 1000.),
+            jitter_ms: f64::from(last.jitter_us) / 1000.,
+            loss_pct: self.loss_pct,
+            underruns: last.underruns,
+            overflows: last.overflows,
+            late: last.late,
+            reordered: last.reordered,
+            concealed_samples: last.concealed_samples,
+            depth_ms: ms(last.depth_samples),
+            target_ms: ms(last.target_samples),
+            playout_alive: self.phase == Phase::Active
+                && ack.is_some_and(|(_, _, a)| {
+                    playout_alive(&a, self.generation.unwrap_or(0))
+                }),
+            render_alive: ack.is_some_and(|(_, _, a)| a.callback_age_us < 60_000),
+            remote_route_gen: last.rendered_gen,
+            reconnects: status.reconnects,
+            rekeys: status.rekeys,
+            last_error: status.last_error.take(),
+        };
+    }
+}
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    Empty,
+    Challenge,
+    Pcm(&'a Pcm),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::Interface;
+
+    #[test]
+    fn ssh_is_strict_and_carries_no_secret() {
+        assert_eq!(
+            ssh_args("ska", "~/.local/bin/omnimic").join(" "),
+            "-T -oBatchMode=yes -oStrictHostKeyChecking=yes -oServerAliveInterval=5 \
+             -oServerAliveCountMax=2 -oControlPath=none ska exec ~/.local/bin/omnimic sink --udp"
+        );
+    }
+    #[test]
+    fn peers_must_match_a_subnet_or_the_configured_overlay() {
+        let ours = Endpoint::bind(Interface {
+            index: 1,
+            ip: Ipv4Addr::LOCALHOST,
+            prefix_len: 8,
+            class: Class::Lan,
+        })
+        .unwrap();
+        let mut tunnel = Endpoint::bind(ours.interface.clone()).unwrap();
+        tunnel.interface.class = Class::Overlay;
+        let endpoints = [ours, tunnel];
+        let their = |ip, class| CandidateAddr {
+            ip: IpAddr::V4(ip),
+            prefix_len: 24,
+            port: 9,
+            if_index: 4,
+            class,
+        };
+        let near = Ipv4Addr::new(127, 0, 0, 9);
+        let far = Ipv4Addr::new(10, 0, 0, 9);
+        let theirs = [
+            their(far, Class::Lan),
+            their(near, Class::Lan),
+            their(near, Class::Overlay),
+            their(far, Class::Overlay),
+        ];
+        let ips = |(lan, overlay): (Vec<Pair>, Option<Pair>)| {
+            let lan: Vec<_> = lan.iter().map(|p| *p.peer.ip()).collect();
+            (lan, overlay.map(|p| (p.endpoint, *p.peer.ip())))
+        };
+        assert_eq!(ips(pair(&endpoints, &theirs, None, true)), (vec![near], None));
+        let overlay = Some((1, far));
+        assert_eq!(
+            ips(pair(&endpoints, &theirs, Some(far), true)),
+            (vec![near], overlay)
+        );
+        assert_eq!(
+            ips(pair(&endpoints, &theirs, Some(far), false)),
+            (vec![], overlay)
+        );
+    }
+    #[test]
+    fn silence_is_confirmed_or_certain() {
+        let remote = Remote::new("a".into(), 0);
+        assert!(remote.silenced(5, 1000));
+        remote.last_audio_ms.store(1000, Ordering::SeqCst);
+        assert!(!remote.silenced(5, 1000 + SILENCE_LEASE_MS - 1));
+        assert!(remote.silenced(5, 1000 + SILENCE_LEASE_MS));
+        remote.silent_gen.store(4, Ordering::SeqCst);
+        assert!(!remote.silenced(5, 1001));
+        remote.silent_gen.store(5, Ordering::SeqCst);
+        assert!(remote.silenced(5, 1001));
+    }
+}

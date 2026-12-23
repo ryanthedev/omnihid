@@ -1,5 +1,6 @@
 use crate::{
     config::Config,
+    router::Live,
     slot_fsm::{SlotFsm, SlotState},
     state::{self, Routing},
 };
@@ -13,6 +14,7 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -82,7 +84,8 @@ pub struct Control {
     state_path: PathBuf,
     boot: String,
     fsm: SlotFsm,
-    pub routing: std::sync::Arc<Routing>,
+    pub routing: Arc<Routing>,
+    live: Option<Arc<Live>>,
 }
 impl Control {
     pub fn new(config: Config, state_path: PathBuf) -> io::Result<Self> {
@@ -94,8 +97,13 @@ impl Control {
             state_path,
             boot,
             fsm: SlotFsm::default(),
-            routing: std::sync::Arc::new(Routing::new(muted)),
+            routing: Arc::new(Routing::new(muted)),
+            live: None,
         })
+    }
+    /// Report this telemetry in `status`.
+    pub fn attach(&mut self, live: Arc<Live>) {
+        self.live = Some(live);
     }
     pub fn feed(&mut self, line: &str, now: Instant) {
         let before = self.fsm.state;
@@ -128,19 +136,33 @@ impl Control {
             Switching { from, to, .. } => json!({"state":"switching","from":from,"to":to}),
         };
         let s = self.routing.load();
+        let (capture, remotes) = match &self.live {
+            Some(live) => (live.capture_json(), live.remotes_json()),
+            None => (
+                json!({"running":false,"input_device":self.config.input_device}),
+                json!({}),
+            ),
+        };
+        let connected: Vec<_> = remotes
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, r)| r["connected"] == true)
+            .map(|(name, _)| name)
+            .collect();
         json!({
         "slot":s.observed_slot,
         "locked":s.locked_slot,
         "active":s.locked_slot.or(s.observed_slot),
         "muted":s.muted,
-        "connected":[],
-        "capturing":false,
+        "connected":connected,
+        "capturing":capture["running"],
         "route_gen":s.route_gen,
         "effective_target":s.effective_target,
         "slot_state":state,
         "ble_connected":self.fsm.ble_connected,
-        "capture":{"running":false,"input_device":self.config.input_device},
-        "remotes":{}
+        "capture":capture,
+        "remotes":remotes
         })
     }
     pub(crate) fn command(&mut self, line: &str) -> Result<Value, String> {
@@ -178,12 +200,23 @@ impl Control {
         Ok(self.status())
     }
     pub fn serve_one(&mut self, server: &UnixListener) -> io::Result<()> {
-        let (mut client, _) = server.accept()?;
-        client.set_write_timeout(Some(Duration::from_secs(3)))?;
-        let result = read_line(&client)
-            .map_err(|e| e.to_string())
-            .and_then(|line| self.command(&line));
-        let reply = result.unwrap_or_else(|error| json!({"error":error}));
-        writeln!(client, "{reply}")
+        let (client, _) = server.accept()?;
+        exchange(client, |line| self.command(line))
     }
+}
+fn exchange(
+    mut client: UnixStream,
+    command: impl FnOnce(&str) -> Result<Value, String>,
+) -> io::Result<()> {
+    client.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let result = read_line(&client)
+        .map_err(|e| e.to_string())
+        .and_then(|line| command(&line));
+    let reply = result.unwrap_or_else(|error| json!({"error":error}));
+    writeln!(client, "{reply}")
+}
+/// Answer one connection. The lock is held only to run the command, so that a slow client
+/// delays neither others nor slot switches.
+pub fn answer(control: &Mutex<Control>, client: UnixStream) -> io::Result<()> {
+    exchange(client, |line| crate::transport::lock(control).command(line))
 }

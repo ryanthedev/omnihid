@@ -1,0 +1,560 @@
+//! `omnimic run`: follow the active slot and send the microphone only there.
+use crate::{
+    audio::{
+        backend::{AudioBackend, Clock},
+        capture::{CaptureReader, CaptureShared, capture_channel},
+        hal::MachClock,
+        rt::{Qos, set_qos, set_time_constraint},
+        supervisor::{CaptureConfig, DeviceSelector, State, Stats, Supervisor},
+    },
+    config::Config,
+    control::{Control, answer, bind},
+    dsp::{
+        BLOCK, Frame, RATE,
+        dither::Dither,
+        meter::Meter,
+        pipeline::{Pipeline, Settings},
+    },
+    log_tail::LogTail,
+    logger::Logger,
+    net::{Discover, Waker, overlay_v4, waker},
+    state::Routing,
+    transport::{Launch, Log, Pcm, REKEY_AFTER_MS, Remote, Transport, lock},
+};
+use rtrb::{Producer, RingBuffer};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io,
+    os::unix::{fs::OpenOptionsExt, net::UnixStream},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const LOG_POLL: Duration = Duration::from_millis(20);
+const SUPERVISE: Duration = Duration::from_millis(20);
+/// How often the DSP thread looks for a finished capture frame.
+const DSP_POLL: Duration = Duration::from_millis(2);
+/// Frames queued to a transport. It drains them every few milliseconds.
+const RING: usize = 16;
+/// RMS 0.177, as v1's selftest expects.
+const TONE_PEAK: f64 = 0.25;
+
+#[derive(Default)]
+struct CaptureStatus {
+    state: Option<State>,
+    device: Option<String>,
+    stats: Stats,
+}
+/// Telemetry that `status` reads while the router runs.
+pub struct Live {
+    test_tone: Option<u32>,
+    capture: Mutex<CaptureStatus>,
+    shared: Arc<CaptureShared>,
+    /// Level after processing, which is what remotes receive.
+    output: Meter,
+    remotes: Vec<Arc<Remote>>,
+}
+fn dbfs(level: f32) -> f64 {
+    (20. * f64::from(level).log10()).max(-120.)
+}
+impl Live {
+    pub fn capture_json(&self) -> Value {
+        let capture = lock(&self.capture);
+        let (input, output) = (self.shared.meter().snapshot(), self.output.snapshot());
+        let state = match (self.test_tone, capture.state) {
+            (Some(_), _) => "test_tone".into(),
+            (None, None) => "starting".into(),
+            (None, Some(State::Backoff { .. })) => "backoff".into(),
+            (None, Some(state)) => format!("{state:?}").to_lowercase(),
+        };
+        json!({
+            "running": self.test_tone.is_some() || capture.state == Some(State::Running),
+            "state": state,
+            "test_tone_hz": self.test_tone,
+            "input_device": capture.device,
+            "rms_dbfs": dbfs(output.rms),
+            "peak_dbfs": dbfs(output.peak),
+            "noise_floor_dbfs": dbfs(output.noise_floor),
+            "limiter_active": output.limiter_active,
+            "input_rms_dbfs": dbfs(input.rms),
+            "input_peak_dbfs": dbfs(input.peak),
+            "dead_input": self.shared.dead_input(),
+            "callbacks": self.shared.callbacks(),
+            "overruns": self.shared.overruns(),
+            "starts": capture.stats.starts,
+            "faults": capture.stats.faults,
+            "frozen_resets": capture.stats.frozen_resets,
+            "wakes": capture.stats.wakes,
+            "last_fault": capture.stats.last_fault.map(|f| format!("{f:?}").to_lowercase()),
+            "last_error": capture.stats.last_error,
+        })
+    }
+    pub fn remotes_json(&self) -> Value {
+        let one = |r: &Arc<Remote>| {
+            let s = r.status();
+            let value = json!({
+                "slot": r.slot,
+                "connected": s.connected,
+                "route_ip": s.route_ip,
+                "path_kind": s.path_kind,
+                "rtt_ms": s.rtt_ms,
+                "jitter_ms": s.jitter_ms,
+                "loss_pct": s.loss_pct,
+                "underruns": s.underruns,
+                "overflows": s.overflows,
+                "late": s.late,
+                "reordered": s.reordered,
+                "concealed_samples": s.concealed_samples,
+                "depth_ms": s.depth_ms,
+                "target_ms": s.target_ms,
+                "playout_alive": s.playout_alive,
+                "render_alive": s.render_alive,
+                "remote_route_gen": s.remote_route_gen,
+                "reconnects": s.reconnects,
+                "rekeys": s.rekeys,
+                "last_error": s.last_error,
+            });
+            (r.name.clone(), value)
+        };
+        Value::Object(self.remotes.iter().map(one).collect())
+    }
+}
+
+pub struct Options {
+    /// Holds the lock, saved state, control socket and log.
+    pub dir: PathBuf,
+    pub config: Config,
+    /// Send a sine wave instead of the microphone, without processing.
+    pub test_tone: Option<u32>,
+    pub launch: Launch,
+    pub discover: Discover,
+    pub rekey_after_ms: u64,
+}
+impl Options {
+    /// Production wiring for everything except the audio backend.
+    pub fn new(dir: PathBuf, config: Config, test_tone: Option<u32>, log: Log) -> Self {
+        Self {
+            launch: crate::transport::ssh(config.remote_bin.clone(), log),
+            dir,
+            config,
+            test_tone,
+            discover: Arc::new(crate::net::discover),
+            rekey_after_ms: REKEY_AFTER_MS,
+        }
+    }
+}
+
+/// Log to a rotating file. Failures go to stderr, never back to the caller.
+pub fn file_log(path: PathBuf, settings: crate::config::Logging) -> Log {
+    let logger = Mutex::new(Logger::new(path, settings));
+    Arc::new(move |message| {
+        if let Err(error) = lock(&logger).write(message) {
+            eprintln!("cannot write log: {error}: {message}");
+        }
+    })
+}
+
+/// Take the single-router lock without waiting.
+fn acquire(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another omnimic router is running",
+        )),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+pub struct Router {
+    stop: Arc<AtomicBool>,
+    socket: PathBuf,
+    threads: Vec<(String, JoinHandle<()>)>,
+    _lock: File,
+}
+impl Router {
+    /// Start every thread. `backend` runs on the capture thread, which owns its result.
+    pub fn start<B, F>(options: Options, backend: F, log: Log) -> io::Result<Self>
+    where
+        B: AudioBackend + 'static,
+        F: FnOnce() -> io::Result<B> + Send + 'static,
+    {
+        let Options {
+            dir,
+            config,
+            test_tone,
+            launch,
+            discover,
+            rekey_after_ms,
+        } = options;
+        fs::create_dir_all(&dir)?;
+        let lock_file = acquire(&dir.join("router.lock"))?;
+        let socket = dir.join("control.sock");
+        // We hold the lock, so an existing socket was left by a dead router.
+        match fs::remove_file(&socket) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let settings = Settings {
+            gain_db: config.dsp.gain_db,
+            hpf_hz: config.dsp.hpf_hz,
+            limiter_ceiling_dbfs: config.dsp.limiter_ceiling_dbfs,
+        };
+        let capture_config = CaptureConfig {
+            input: config.input_device.clone().map(DeviceSelector::Name),
+            allow_virtual_input: false,
+        };
+        let mut tail = LogTail::new(config.log_path.clone().into());
+        let (overlay_ips, prefer_lan) = (config.network.overlay_ips.clone(), config.network.prefer_lan);
+        let overlay = overlay_v4(overlay_ips.values());
+        let mut remotes = Vec::new();
+        for (key, s) in &config.slots {
+            if let Some(alias) = &s.ssh {
+                let id: u8 = key.parse().map_err(io::Error::other)?;
+                remotes.push((alias.clone(), Arc::new(Remote::new(s.name.clone(), id))));
+            }
+        }
+        let all: Vec<_> = remotes.iter().map(|(_, r)| Arc::clone(r)).collect();
+        let (capture_io, reader, shared) = capture_channel();
+        let live = Arc::new(Live {
+            test_tone,
+            capture: Mutex::default(),
+            shared: Arc::clone(&shared),
+            output: Meter::new(),
+            remotes: all.clone(),
+        });
+
+        let mut control = Control::new(config, dir.join("state.json"))?;
+        control.attach(Arc::clone(&live));
+        let routing = Arc::clone(&control.routing);
+        // Learn the current slot before anything can send.
+        match tail.poll() {
+            Ok(lines) => {
+                let now = Instant::now();
+                lines.iter().for_each(|line| control.feed(line, now));
+            }
+            Err(e) => log(&format!("cannot read the slot log: {e}")),
+        }
+        let control = Arc::new(Mutex::new(control));
+        let listener = bind(&socket)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        // From here on, an early return drops this and stops whatever has started.
+        let mut router = Self {
+            stop: Arc::clone(&stop),
+            socket,
+            threads: Vec::new(),
+            _lock: lock_file,
+        };
+        let mut outputs = Vec::new();
+        for (alias, remote) in remotes {
+            let (producer, consumer) = RingBuffer::new(RING);
+            let (waker, wakeup) = waker()?;
+            outputs.push(Output {
+                slot: remote.slot,
+                ring: producer,
+                waker,
+            });
+            let name = format!("remote-{}", remote.name);
+            let transport = Transport {
+                alias,
+                remote_overlay: overlay_v4(overlay_ips.get(&remote.name)).first().copied(),
+                remote,
+                remotes: all.clone(),
+                routing: Arc::clone(&routing),
+                launch: Arc::clone(&launch),
+                discover: Arc::clone(&discover),
+                overlay: overlay.clone(),
+                prefer_lan,
+                rekey_after_ms,
+                log: Arc::clone(&log),
+                stop: Arc::clone(&stop),
+            };
+            router.spawn(name, move || transport.run(consumer, wakeup))?;
+        }
+        {
+            let (control, stop, log) = (Arc::clone(&control), Arc::clone(&stop), Arc::clone(&log));
+            router.spawn("slot-log".into(), move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match tail.poll() {
+                        Ok(lines) if !lines.is_empty() => {
+                            let (mut control, now) = (lock(&control), Instant::now());
+                            lines.iter().for_each(|line| control.feed(line, now));
+                        }
+                        Ok(_) => {}
+                        Err(e) => log(&format!("cannot read the slot log: {e}")),
+                    }
+                    thread::sleep(LOG_POLL);
+                }
+            })?;
+        }
+        {
+            let (stop, log) = (Arc::clone(&stop), Arc::clone(&log));
+            router.spawn("control".into(), move || {
+                for client in listener.incoming() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let client = match client {
+                        Ok(client) => client,
+                        Err(e) => {
+                            log(&format!("control socket failed: {e}"));
+                            thread::sleep(LOG_POLL);
+                            continue;
+                        }
+                    };
+                    let control = Arc::clone(&control);
+                    // A client that hangs up early only loses its own reply.
+                    thread::spawn(move || answer(&control, client));
+                }
+            })?;
+        }
+        let source = match test_tone {
+            Some(hz) => Source::Tone(Tone::new(hz)),
+            None => {
+                let (live, stop, log) = (Arc::clone(&live), Arc::clone(&stop), Arc::clone(&log));
+                let shared = Arc::clone(&shared);
+                router.spawn("capture".into(), move || {
+                    let backend = match backend() {
+                        Ok(backend) => backend,
+                        Err(e) => return log(&format!("cannot start audio: {e}")),
+                    };
+                    let clock = MachClock::new();
+                    let supervisor =
+                        Supervisor::new(backend, clock, capture_config, capture_io, shared);
+                    supervise(supervisor, &live, &stop, &log);
+                })?;
+                Source::Capture(reader, Pipeline::new(settings))
+            }
+        };
+        let dsp = Dsp {
+            source,
+            shared,
+            routing,
+            live,
+            outputs,
+            dither: Dither::new(0x6f6d_6963),
+        };
+        router.spawn("dsp".into(), move || dsp.run(&stop, &log))?;
+        Ok(router)
+    }
+    fn spawn(&mut self, name: String, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let handle = thread::Builder::new().name(name.clone()).spawn(body)?;
+        self.threads.push((name, handle));
+        Ok(())
+    }
+    /// Block until a thread ends, which none should. The caller exits so that launchd
+    /// starts a clean router, instead of running on without one of its parts.
+    pub fn wait(&self) -> io::Error {
+        loop {
+            if let Some((name, _)) = self.threads.iter().find(|(_, h)| h.is_finished()) {
+                return io::Error::other(format!("router thread {name} ended"));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+impl Drop for Router {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Unblock `accept`. It fails only if that thread is already gone.
+        let _ = UnixStream::connect(&self.socket);
+        for (_, handle) in self.threads.drain(..) {
+            // A panic was already printed, and `wait` reports it in production.
+            let _ = handle.join();
+        }
+    }
+}
+
+fn supervise<B: AudioBackend, C: Clock>(
+    mut supervisor: Supervisor<B, C>,
+    live: &Live,
+    stop: &AtomicBool,
+    log: &Log,
+) {
+    let mut known = (0, None);
+    while !stop.load(Ordering::Relaxed) {
+        let state = supervisor.tick();
+        let stats = supervisor.stats();
+        if stats.faults != known.0 {
+            let reason = stats.last_error.as_deref().unwrap_or("unknown");
+            log(&format!("capture fault {:?}: {reason}", stats.last_fault));
+        }
+        let device = supervisor.device().map(|d| d.name.clone());
+        if state == State::Running && known.1 != Some(stats.starts) {
+            log(&format!("capturing from {}", device.as_deref().unwrap_or("?")));
+            known.1 = Some(stats.starts);
+        }
+        known.0 = stats.faults;
+        *lock(&live.capture) = CaptureStatus {
+            state: Some(state),
+            device,
+            stats: stats.clone(),
+        };
+        // Opening a device takes several steps, so do not idle between them.
+        if !matches!(state, State::Starting | State::Resolving) {
+            thread::sleep(SUPERVISE);
+        } else {
+            thread::sleep(DSP_POLL);
+        }
+    }
+    supervisor.stop();
+}
+
+/// A calibrated sine wave, paced by the monotonic clock.
+struct Tone {
+    step: f64,
+    phase: f64,
+    seq: u64,
+    next_ns: Option<u64>,
+}
+impl Tone {
+    fn new(hz: u32) -> Self {
+        Self {
+            step: std::f64::consts::TAU * f64::from(hz) / f64::from(RATE),
+            phase: 0.,
+            seq: 0,
+            next_ns: None,
+        }
+    }
+    fn read(&mut self, route_gen: u32, now_ns: u64) -> Option<Frame> {
+        const FRAME_NS: u64 = 10_000_000;
+        let due = *self.next_ns.get_or_insert(now_ns);
+        if now_ns < due {
+            return None;
+        }
+        // Catch up on short delays, but do not burst after a long one.
+        self.next_ns = Some(due.max(now_ns.saturating_sub(5 * FRAME_NS)) + FRAME_NS);
+        let mut frame = Frame {
+            seq: self.seq,
+            host_ns: now_ns,
+            route_gen,
+            ..Frame::default()
+        };
+        for x in &mut frame.pcm {
+            *x = (TONE_PEAK * self.phase.sin()) as f32;
+            self.phase = (self.phase + self.step) % std::f64::consts::TAU;
+        }
+        self.seq += 1;
+        Some(frame)
+    }
+}
+enum Source {
+    Capture(CaptureReader, Pipeline),
+    Tone(Tone),
+}
+struct Output {
+    slot: u8,
+    ring: Producer<Pcm>,
+    waker: Waker,
+}
+/// The real-time thread between capture and transports. Its loop does not allocate or lock.
+struct Dsp {
+    source: Source,
+    shared: Arc<CaptureShared>,
+    routing: Arc<Routing>,
+    live: Arc<Live>,
+    outputs: Vec<Output>,
+    dither: Dither,
+}
+impl Dsp {
+    fn run(mut self, stop: &AtomicBool, log: &Log) {
+        let ms = Duration::from_millis;
+        if let Err(e) = set_qos(Qos::UserInteractive)
+            .and_then(|()| set_time_constraint(ms(10), ms(3), ms(8)))
+        {
+            log(&format!("DSP thread is not real-time: {e}"));
+        }
+        let clock = MachClock::new();
+        while !stop.load(Ordering::Relaxed) {
+            while self.step(clock.now_ns()) {}
+            thread::sleep(DSP_POLL);
+        }
+    }
+    /// Process one frame. Returns false when none is due.
+    fn step(&mut self, now_ns: u64) -> bool {
+        let route_gen = self.routing.load().route_gen;
+        // Audio captured before this point belongs to an earlier route and is dropped.
+        self.shared.set_route_gen(route_gen);
+        let (frame, limiting) = match &mut self.source {
+            Source::Tone(tone) => (tone.read(route_gen, now_ns), false),
+            Source::Capture(reader, pipeline) => {
+                let mut frame = reader.read(now_ns);
+                if let Some(frame) = &mut frame {
+                    // Resets all history first when the route generation changed.
+                    pipeline.process_frame(frame);
+                }
+                (frame, pipeline.limiter().is_active())
+            }
+        };
+        let Some(frame) = frame else {
+            return false;
+        };
+        self.live.output.update(&frame.pcm, limiting);
+        let route = self.routing.load();
+        if route.route_gen == frame.route_gen
+            && let Some(target) = route.effective_target
+            && let Some(output) = self.outputs.iter_mut().find(|o| o.slot == target)
+        {
+            let mut samples = [0; BLOCK];
+            self.dither.process(&frame.pcm, &mut samples);
+            // A full ring means that the remote is offline, where stale audio is useless.
+            let _ = output.ring.push(Pcm {
+                route_gen: frame.route_gen,
+                timestamp: frame.seq * BLOCK as u64,
+                samples,
+            });
+            output.waker.wake();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tone_is_calibrated_and_paced() {
+        let mut tone = Tone::new(440);
+        let mut pcm = vec![];
+        for ms in 0..1000 {
+            while let Some(frame) = tone.read(7, 1 + ms * 1_000_000) {
+                assert_eq!((frame.route_gen, frame.seq), (7, pcm.len() as u64 / 480));
+                pcm.extend(frame.pcm);
+            }
+        }
+        assert_eq!(pcm.len(), 48_000);
+        let power: f64 = pcm.iter().map(|x| f64::from(*x).powi(2)).sum();
+        assert!(((power / 48_000.).sqrt() - 0.25 / 2_f64.sqrt()).abs() < 1e-4);
+        let crossings = pcm.windows(2).filter(|w| w[0] < 0. && w[1] >= 0.).count();
+        assert!(crossings.abs_diff(440) <= 1);
+        // A long stall is not made up for.
+        let mut burst = 0;
+        while tone.read(7, 10_000_000_000).is_some() {
+            burst += 1;
+        }
+        assert!(burst <= 6);
+    }
+    #[test]
+    fn second_router_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("router.lock");
+        let held = acquire(&path).unwrap();
+        assert_eq!(acquire(&path).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        acquire(&path).unwrap();
+    }
+}

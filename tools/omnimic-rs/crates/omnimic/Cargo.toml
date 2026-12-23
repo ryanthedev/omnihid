@@ -14,6 +14,8 @@ socket2.workspace = true
 libc.workspace = true
 base64.workspace = true
 getrandom.workspace = true
+rtrb.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+assert_no_alloc.workspace = true

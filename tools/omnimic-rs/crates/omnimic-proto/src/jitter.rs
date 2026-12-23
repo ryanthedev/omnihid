@@ -38,6 +38,8 @@ pub struct JitterBuffer {
     gliding: bool,
     /// Callbacks spent silent while holding audio, bounded by the ceiling.
     waited: u64,
+    /// The caller resamples by `ppm`, so render exactly one input sample per output.
+    external_drift: bool,
     initial: usize,
     target: usize,
     last: i16,
@@ -80,6 +82,7 @@ impl JitterBuffer {
             stable: 0,
             gliding: false,
             waited: 0,
+            external_drift: false,
             initial,
             target: initial,
             last: 0,
@@ -97,6 +100,17 @@ impl JitterBuffer {
             reordered: 0,
             received: 0,
         }
+    }
+    /// Leave applying `ppm` to a resampler after this buffer.
+    pub fn with_external_drift(path: u8) -> Self {
+        Self {
+            external_drift: true,
+            ..Self::new(path)
+        }
+    }
+    /// The newest generation fenced or played.
+    pub fn generation(&self) -> Option<u32> {
+        self.generation
     }
     pub fn state(&self) -> State {
         self.state
@@ -128,6 +142,21 @@ impl JitterBuffer {
         }
         self.generation = Some(g);
         self.active = active;
+        self.discard(if active {
+            State::Prefill
+        } else {
+            State::Silent
+        });
+        true
+    }
+    /// Discard everything buffered after media stopped arriving. The generation stays
+    /// valid, so newly arriving audio prefills and plays again.
+    pub fn expire(&mut self) {
+        if self.active && self.state != State::Silent {
+            self.discard(State::Silent);
+        }
+    }
+    fn discard(&mut self, state: State) {
         for s in &mut self.slots {
             s.start = None
         }
@@ -143,14 +172,9 @@ impl JitterBuffer {
         self.waited = 0;
         self.target = self.initial;
         self.jitter_us = 0.;
-        self.state = if active {
-            State::Prefill
-        } else {
-            State::Silent
-        };
+        self.state = state;
         self.tail.fill(self.last);
         self.blend = 0;
-        true
     }
     fn desired(&self) -> usize {
         ((2. + self.jitter_us / 2500.).ceil() as usize).clamp(2, 8)
@@ -353,7 +377,11 @@ impl JitterBuffer {
             }
             return;
         }
-        let step = 1. + self.ppm / 1e6;
+        let step = if self.external_drift {
+            1.
+        } else {
+            1. + self.ppm / 1e6
+        };
         for x in out {
             let due = self.interpolated(self.head);
             if due.is_some() && self.state == State::Conceal {

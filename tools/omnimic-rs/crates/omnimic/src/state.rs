@@ -17,14 +17,15 @@ pub struct Snapshot {
     pub muted: bool,
     pub effective_target: Option<u8>,
 }
-/// A single publication makes the target and its generation inseparable.
+/// A single publication makes the target and its generation inseparable. Sequential
+/// consistency orders route changes against each remote's record of sent audio.
 pub struct Routing(AtomicU64);
 impl Routing {
     pub fn new(muted: bool) -> Self {
         Self(AtomicU64::new((1 << 32) | u64::from(muted)))
     }
     pub fn load(&self) -> Snapshot {
-        let word = self.0.load(Ordering::Acquire);
+        let word = self.0.load(Ordering::SeqCst);
         let slot = |shift: u32| u8::try_from((word >> shift) & 7).unwrap().checked_sub(1);
         Snapshot {
             route_gen: u32::try_from(word >> 32).unwrap(),
@@ -65,7 +66,7 @@ impl Routing {
                 .checked_add(1)
                 .expect("route generation exhausted");
             self.0
-                .store((u64::from(generation) << 32) | bits, Ordering::Release);
+                .store((u64::from(generation) << 32) | bits, Ordering::SeqCst);
         }
     }
 }

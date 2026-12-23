@@ -667,6 +667,7 @@ dependencies = [
 name = "omnimic"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "base64",
  "clap",
  "getrandom 0.2.17",
@@ -674,6 +675,7 @@ dependencies = [
  "omnimic-audio",
  "omnimic-dsp",
  "omnimic-proto",
+ "rtrb",
  "serde",
  "serde_json",
  "socket2",
