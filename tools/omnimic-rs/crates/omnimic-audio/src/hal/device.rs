@@ -154,14 +154,14 @@ impl HalBackend {
     ) -> Result<(), BackendError> {
         set_string(id, global(selector), value)
     }
-    /// Read the driver's status from a device-wide property, `'omst'`. Fails if any of it
-    /// is missing.
+    /// Read `OmniMic.driver`'s status from its `'omst'` property. Rejects any other selector
+    /// or device, and fails if any field is missing.
     pub fn get_status_plist(
         &self,
         id: DeviceId,
         selector: u32,
     ) -> Result<RingDriverStatus, BackendError> {
-        get_status(id, global(selector))
+        get_status(id, selector)
     }
     /// Channels of all streams in one direction. OmniMic's own device has no outputs.
     pub fn device_channels(&self, id: DeviceId, direction: Direction) -> Result<u32, BackendError> {

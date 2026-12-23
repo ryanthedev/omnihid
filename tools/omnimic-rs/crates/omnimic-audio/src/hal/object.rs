@@ -130,8 +130,15 @@ pub(super) fn set_string(
     })
 }
 
+/// Custom CoreAudio property selector for `OmniMic.driver`'s status dictionary (`'omst'`).
+pub(super) const PROP_STATUS_SELECTOR: u32 = u32::from_be_bytes(*b"omst");
+
 /// Read a property list, of any type.
-fn get_plist(
+///
+/// # Safety
+/// The addressed property on `id` must return an owned (+1 retained) Core Foundation
+/// object pointer.
+unsafe fn get_plist(
     id: AudioObjectID,
     address: AudioObjectPropertyAddress,
 ) -> Result<CFRetained<CFType>, BackendError> {
@@ -139,14 +146,23 @@ fn get_plist(
     let raw = read::<Option<NonNull<CFType>>>(id, address, None)
         .map(|v| unsafe { v.assume_init() })?
         .ok_or(BackendError::Os(kAudioHardwareUnspecifiedError))?;
-    // SAFETY: the HAL returns property lists with a +1 retain for the caller.
+    // SAFETY: caller guarantees the HAL returns a +1 retained CFType for this property.
     Ok(unsafe { CFRetained::from_raw(raw) })
 }
 pub(super) fn get_status(
     id: AudioObjectID,
-    address: AudioObjectPropertyAddress,
+    selector: u32,
 ) -> Result<RingDriverStatus, BackendError> {
-    parse_status(&*get_plist(id, address)?)
+    if selector != PROP_STATUS_SELECTOR {
+        return Err(BackendError::Os(kAudioHardwareUnknownPropertyError));
+    }
+    if get_string(id, global(kAudioDevicePropertyDeviceUID))? != crate::supervisor::OMNIMIC_UID {
+        return Err(BackendError::Os(kAudioHardwareUnknownPropertyError));
+    }
+    // SAFETY: `id` is `OmniMic.driver` (`OmniMic_UID`), whose global `'omst'` property
+    // returns an owned (+1 retained) CFPropertyList/CFDictionary.
+    let plist = unsafe { get_plist(id, global(PROP_STATUS_SELECTOR))? };
+    parse_status(&plist)
 }
 /// Every entry is required, so that a driver that does not match is noticed.
 fn parse_status(plist: &CFType) -> Result<RingDriverStatus, BackendError> {
@@ -440,5 +456,18 @@ mod tests {
     fn missing_objects_report_lost() {
         assert_eq!(check(kAudioHardwareBadDeviceError), Err(BackendError::Lost));
         assert_eq!(check(-50), Err(BackendError::Os(-50)));
+    }
+    #[test]
+    fn status_getter_rejects_arbitrary_selectors() {
+        for selector in [
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioDevicePropertyDeviceUID,
+            u32::from_be_bytes(*b"omrg"),
+        ] {
+            assert_eq!(
+                get_status(SYSTEM, selector),
+                Err(BackendError::Os(kAudioHardwareUnknownPropertyError))
+            );
+        }
     }
 }

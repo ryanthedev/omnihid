@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 const CLOSED: u64 = 0;
 const OPENING: u64 = 1;
 const OPEN: u64 = 2;
+/// An opening that was closed before it finished writing `offset`, `floor`, and `session`.
+/// The opener still exclusively owns those fields and transitions `CANCELING -> CLOSED`.
+const CANCELING: u64 = 3;
 const STATE_BITS: u32 = 2;
 const STATE: u64 = (1 << STATE_BITS) - 1;
 /// Not the word of any opening.
@@ -135,15 +138,22 @@ impl GateEngine {
     /// Close the gate. The next cycle may open it again, but plays nothing written before.
     pub fn close(&self) {
         let mut seen = self.gate.load(Ordering::Acquire);
-        while seen & STATE != CLOSED && !self.close_from(seen) {
+        while matches!(seen & STATE, OPEN | OPENING) && !self.close_from(seen) {
             seen = self.gate.load(Ordering::Acquire);
         }
     }
     /// Close the gate only if it is still at `seen`, so that each closing counts once.
+    /// Closing an in-flight opening marks it [`CANCELING`] so its owner keeps exclusive
+    /// access to `offset`, `floor`, and `session` until it finishes and releases to [`CLOSED`].
     fn close_from(&self, seen: u64) -> bool {
+        let next = match seen & STATE {
+            OPEN => CLOSED,
+            OPENING => CANCELING,
+            _ => return true,
+        };
         let closed = self.gate.compare_exchange(
             seen,
-            seen & !STATE | CLOSED,
+            (seen & !STATE) | next,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -155,25 +165,46 @@ impl GateEngine {
     /// Open the gate if it is still at `seen`, and play from [`TARGET_DELAY`] behind the
     /// producer. If another client is faster, its opening counts.
     fn open_from(&self, seen: u64, ring: &RingReader, write_pos: u64, now: i64) {
+        self.open_from_with(seen, ring, write_pos, now, || {});
+    }
+    fn open_from_with(
+        &self,
+        seen: u64,
+        ring: &RingReader,
+        write_pos: u64,
+        now: i64,
+        after_claim: impl FnOnce(),
+    ) {
         let epoch = (seen >> STATE_BITS).wrapping_add(1) << STATE_BITS;
         let claim = epoch | OPENING;
-        let claimed = self
+        if self
             .gate
-            .compare_exchange(seen, claim, Ordering::AcqRel, Ordering::Acquire);
-        if claimed.is_err() {
+            .compare_exchange(seen, claim, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
+        after_claim();
         let start = write_pos.wrapping_sub(TARGET_DELAY).cast_signed();
         self.offset
             .store(start.wrapping_sub(now), Ordering::Release);
         self.floor.store(write_pos, Ordering::Release);
         self.session.store(ring.session_id(), Ordering::Release);
-        // Fails if somebody closed the gate meanwhile, and then it must stay closed.
-        let opened =
-            self.gate
-                .compare_exchange(claim, epoch | OPEN, Ordering::AcqRel, Ordering::Acquire);
-        if opened.is_ok() {
+        // Publish if still OPENING; if canceled meanwhile, release ownership back to CLOSED.
+        if self
+            .gate
+            .compare_exchange(claim, epoch | OPEN, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
             self.reopens.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let released = self.gate.compare_exchange(
+                epoch | CANCELING,
+                epoch | CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            debug_assert!(released.is_ok());
         }
     }
     /// Whether the system slept since the last cycle of any client. Then the gate closes
@@ -229,7 +260,7 @@ impl GateEngine {
             .map(|ring| (ring, ring.progress()))
             .filter(|(_, p)| !slept && p.active && is_fresh(p.heartbeat_ns, now.continuous_ns()));
         let Some((ring, progress)) = ready else {
-            if gate & STATE == OPEN {
+            if matches!(gate & STATE, OPEN | OPENING) {
                 self.close_from(gate);
             }
             return None;
@@ -296,4 +327,95 @@ fn copy(ring: &RingReader, position: i64, audible: u64, out: &mut [f32]) -> bool
         };
     }
     first.is_none_or(|first| ring.still_holds(first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap_ring_for_test;
+    use std::sync::Barrier;
+
+    #[test]
+    fn canceled_opener_cannot_overwrite_newer_opening() {
+        let gate = GateEngine::new();
+        let (mut writer_a, reader_a) = heap_ring_for_test(11);
+        writer_a.set_fence(1, true);
+        writer_a.write_samples(&[0.25; 480], 1_000);
+
+        let (mut writer_b, reader_b) = heap_ring_for_test(22);
+        writer_b.set_fence(1, true);
+        writer_b.write_samples(&[0.75; 1_440], 1_000);
+
+        let claimed = Barrier::new(2);
+        let resume = Barrier::new(2);
+        let now = Moment::from_readings(1_000, 1_000, 1_000);
+
+        std::thread::scope(|scope| {
+            let opener_a = scope.spawn(|| {
+                gate.open_from_with(CLOSED, &reader_a, 480, 100, || {
+                    claimed.wait();
+                    resume.wait();
+                });
+            });
+
+            // Opener A has claimed OPENING and is suspended before storing offset/floor/session.
+            claimed.wait();
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, OPENING);
+
+            // Closing transitions OPENING -> CANCELING without blocking, and is idempotent.
+            gate.close();
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, CANCELING);
+            gate.close();
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, CANCELING);
+            assert!(!gate.is_open());
+            assert_eq!((gate.closes(), gate.reopens()), (0, 0));
+
+            // While opener A still owns the fields, another opener cannot start a new opening.
+            let client = Client::new();
+            let mut out = [1.0; 480];
+            let cycle_b = Cycle {
+                input_sample_time: 10_000,
+                current_sample_time: 10_480,
+            };
+            gate.read_cycle(&client, Some(&reader_b), cycle_b, &now, &mut out);
+            assert!(out.iter().all(|&x| x == 0.0));
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, CANCELING);
+            assert!(!gate.is_open());
+            assert_eq!((gate.closes(), gate.reopens()), (0, 0));
+
+            // Release opener A: it finishes its stores and releases ownership to CLOSED.
+            resume.wait();
+            opener_a.join().unwrap();
+            assert_eq!(gate.gate.load(Ordering::Acquire) & STATE, CLOSED);
+            assert!(!gate.is_open());
+            assert_eq!((gate.closes(), gate.reopens()), (0, 0));
+
+            // Now a newer opening succeeds with reader_b's state intact.
+            gate.read_cycle(&client, Some(&reader_b), cycle_b, &now, &mut out);
+            assert!(gate.is_open());
+            assert_eq!((gate.closes(), gate.reopens()), (0, 1));
+            let expected_offset = 1_440_u64
+                .wrapping_sub(TARGET_DELAY)
+                .cast_signed()
+                .wrapping_sub(cycle_b.current_sample_time);
+            assert_eq!(gate.offset.load(Ordering::Acquire), expected_offset);
+            assert_eq!(gate.floor.load(Ordering::Acquire), 1_440);
+            assert_eq!(gate.session.load(Ordering::Acquire), 22);
+
+            // Advance reader_b past the fade-in and verify playback delivers reader_b's audio.
+            let mut heard = Vec::new();
+            let mut device = cycle_b.current_sample_time;
+            for _ in 0..4 {
+                writer_b.write_samples(&[0.75; 480], 1_000);
+                let cycle = Cycle {
+                    input_sample_time: device,
+                    current_sample_time: device + 480,
+                };
+                device += 480;
+                gate.read_cycle(&client, Some(&reader_b), cycle, &now, &mut out);
+                heard.extend_from_slice(&out);
+            }
+            assert_eq!(heard.last(), Some(&0.75));
+        });
+    }
 }
