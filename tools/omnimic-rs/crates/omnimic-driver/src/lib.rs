@@ -491,10 +491,14 @@ unsafe extern "C" fn start_io(
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let prev = driver.rt.io_client_count.fetch_add(1, Ordering::AcqRel);
-        if prev == 0 {
+        let current = driver.rt.io_client_count.load(Ordering::Acquire);
+        if current == 0 {
             driver.rt.anchor_clock();
         }
+        driver
+            .rt
+            .io_client_count
+            .store(current.saturating_add(1), Ordering::Release);
         0
     })
 }

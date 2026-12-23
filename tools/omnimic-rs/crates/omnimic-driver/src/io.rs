@@ -325,6 +325,114 @@ impl Default for ClientTable {
     }
 }
 
+/// Number of preallocated clock snapshot slots (must be a power of two).
+const CLOCK_SLOTS: usize = 8;
+const CLOCK_SLOT_MASK: usize = CLOCK_SLOTS.wrapping_sub(1);
+const CLOCK_MAX_LAG: u64 = (CLOCK_SLOTS as u64).wrapping_sub(1);
+
+struct ClockSlot {
+    anchor_host_time: AtomicU64,
+    clock_seed: AtomicU64,
+}
+
+impl ClockSlot {
+    const fn new() -> Self {
+        Self {
+            anchor_host_time: AtomicU64::new(0),
+            clock_seed: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Wait-free versioned multi-slot snapshot for `(anchor_host_time, clock_seed)`.
+///
+/// Writers are serialized off the IO thread by `write_lock`, write into `slots[next & MASK]`
+/// without touching the currently published slot, and then publish `next` with `SeqCst`.
+/// Readers load `g = published.load(Acquire)`, read `slots[g & MASK]`, and only retry
+/// (bounded) if the writer lapped `CLOCK_SLOTS - 1` full publications mid-read.
+pub struct ClockSnapshotRing {
+    slots: [ClockSlot; CLOCK_SLOTS],
+    published: AtomicU64,
+    write_lock: Mutex<()>,
+}
+
+impl ClockSnapshotRing {
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { ClockSlot::new() }; CLOCK_SLOTS],
+            published: AtomicU64::new(0),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Publish a new `(anchor, next_seed)` snapshot into the next ring slot.
+    pub fn publish(&self, anchor: u64) {
+        let _guard = match self.write_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let cur = self.published.load(Ordering::Relaxed);
+        let next = cur.wrapping_add(1);
+        let idx = (next as usize) & CLOCK_SLOT_MASK;
+        if let Some(slot) = self.slots.get(idx) {
+            slot.anchor_host_time.store(anchor, Ordering::Relaxed);
+            slot.clock_seed.store(next, Ordering::Relaxed);
+        }
+        self.published.store(next, Ordering::SeqCst);
+    }
+
+    /// Test hook that invokes `on_mid_write` after writing `anchor_host_time` into the
+    /// next slot but before writing `clock_seed` or advancing `published`.
+    #[cfg(test)]
+    pub(crate) fn publish_with_mid_hook<F: FnOnce()>(&self, anchor: u64, on_mid_write: F) {
+        let _guard = match self.write_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let cur = self.published.load(Ordering::Relaxed);
+        let next = cur.wrapping_add(1);
+        let idx = (next as usize) & CLOCK_SLOT_MASK;
+        if let Some(slot) = self.slots.get(idx) {
+            slot.anchor_host_time.store(anchor, Ordering::Relaxed);
+            on_mid_write();
+            slot.clock_seed.store(next, Ordering::Relaxed);
+        }
+        self.published.store(next, Ordering::SeqCst);
+    }
+
+    /// Wait-free snapshot read on the realtime IO thread.
+    pub fn read(&self) -> (u64, u64) {
+        let mut g = self.published.load(Ordering::Acquire);
+        for _ in 0..CLOCK_SLOTS {
+            let idx = (g as usize) & CLOCK_SLOT_MASK;
+            if let Some(slot) = self.slots.get(idx) {
+                let anchor = slot.anchor_host_time.load(Ordering::Relaxed);
+                let seed = slot.clock_seed.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                let g2 = self.published.load(Ordering::Acquire);
+                if g2.wrapping_sub(g) < CLOCK_MAX_LAG {
+                    return (anchor, seed);
+                }
+                g = g2;
+            }
+        }
+        let idx = (g as usize) & CLOCK_SLOT_MASK;
+        match self.slots.get(idx) {
+            Some(slot) => (
+                slot.anchor_host_time.load(Ordering::Acquire),
+                slot.clock_seed.load(Ordering::Acquire),
+            ),
+            None => (0, 0),
+        }
+    }
+}
+
+impl Default for ClockSnapshotRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Realtime-safe state shared between control plane and IO thread.
 pub struct RtState {
     pub gate: GateEngine,
@@ -332,9 +440,7 @@ pub struct RtState {
     pub clients: ClientTable,
     pub clock: Box<dyn DriverClock>,
     pub timebase: Timebase,
-    clock_seq: AtomicU64,
-    pub anchor_host_time: AtomicU64,
-    pub clock_seed: AtomicU64,
+    pub clock_ring: ClockSnapshotRing,
     pub io_client_count: AtomicU32,
     pub last_session_id: AtomicU64,
     pub poisoned: AtomicBool,
@@ -350,9 +456,7 @@ impl RtState {
             clients: ClientTable::new(),
             clock,
             timebase,
-            clock_seq: AtomicU64::new(0),
-            anchor_host_time: AtomicU64::new(0),
-            clock_seed: AtomicU64::new(0),
+            clock_ring: ClockSnapshotRing::new(),
             io_client_count: AtomicU32::new(0),
             last_session_id: AtomicU64::new(0),
             poisoned: AtomicBool::new(false),
@@ -381,54 +485,19 @@ impl RtState {
 
     /// Anchor the clock on `0 -> 1` client transition in `StartIO`.
     ///
-    /// Publishes `(anchor_host_time, clock_seed)` as a single consistent snapshot via a
-    /// seqlock (`clock_seq` is odd while updating and even once both fields are published).
+    /// Reads `DriverClock::absolute_ticks()` BEFORE mutating any snapshot slot so a panic
+    /// in the clock implementation cannot wedge publication or readers.
     pub fn anchor_clock(&self) {
-        let mut seq = self.clock_seq.load(Ordering::Acquire);
-        loop {
-            if seq & 1 != 0 {
-                std::hint::spin_loop();
-                seq = self.clock_seq.load(Ordering::Acquire);
-                continue;
-            }
-            let odd = seq.wrapping_add(1);
-            match self.clock_seq.compare_exchange_weak(
-                seq,
-                odd,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => seq = actual,
-            }
-        }
-        fence(Ordering::Release);
         let now = self.clock.absolute_ticks();
-        let next_seed = self.clock_seed.load(Ordering::Relaxed).wrapping_add(1);
-        self.anchor_host_time.store(now, Ordering::Relaxed);
-        self.clock_seed.store(next_seed, Ordering::Relaxed);
-        self.clock_seq.store(seq.wrapping_add(2), Ordering::Release);
+        self.clock_ring.publish(now);
         self.gate.close();
     }
 
-    /// Lock-free zero timestamp calculation.
+    /// Wait-free zero timestamp calculation.
     ///
     /// Returns `(sample_time, host_time, seed)`.
     pub fn get_zero_time_stamp(&self) -> (f64, u64, u64) {
-        let (anchor, seed) = loop {
-            let s1 = self.clock_seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let a = self.anchor_host_time.load(Ordering::Relaxed);
-            let seed = self.clock_seed.load(Ordering::Relaxed);
-            fence(Ordering::Acquire);
-            let s2 = self.clock_seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                break (a, seed);
-            }
-        };
+        let (anchor, seed) = self.clock_ring.read();
         let now_ticks = self.clock.absolute_ticks();
         let elapsed_ticks = now_ticks.saturating_sub(anchor);
         let tpp = self.timebase.ticks_per_period();

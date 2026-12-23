@@ -1310,50 +1310,115 @@ fn multithreaded_get_zero_timestamp_do_io_and_ring_swap_stress() {
 fn ring_slot_concurrent_swaps_are_internally_serialized() {
     use crate::io::RingSlot;
     use omnimic_ring::RingReader;
+    use std::sync::Barrier;
+    use std::time::Duration;
 
-    let slot = Arc::new(RingSlot::new());
-    let stop = Arc::new(AtomicBool::new(false));
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let slot = RingSlot::new();
     let uid = unsafe { libc::geteuid() };
 
-    let mut readers = Vec::new();
-    for _ in 0..4 {
-        let slot = Arc::clone(&slot);
-        let stop = Arc::clone(&stop);
-        readers.push(thread::spawn(move || {
-            let mut reads = 0u64;
-            while !stop.load(Ordering::Acquire) {
-                let guard = slot.enter();
-                if let Some(ring) = guard.ring() {
-                    let _ = ring.session_id();
-                    reads += 1;
-                }
-            }
-            reads
-        }));
-    }
+    // Part 1: hold a reader guard across competing swaps and verify reclamation waits until drop.
+    let writer_a = RingWriter::create().expect("create shm ring A");
+    let session_a = writer_a.session_id();
+    let reader_a = RingReader::open_readonly(writer_a.name(), uid).expect("open ring A");
+    assert!(slot.swap_and_retire(Some(Box::new(reader_a))).is_none());
 
-    let mut writers = Vec::new();
-    for _ in 0..4 {
-        let slot = Arc::clone(&slot);
-        writers.push(thread::spawn(move || {
-            for _ in 0..15 {
-                let writer = RingWriter::create().expect("create shm ring");
+    let guard = slot.enter();
+    assert_eq!(
+        guard.ring().expect("ring A attached").session_id(),
+        session_a
+    );
+
+    let reclaimed_a = AtomicBool::new(false);
+    let swaps_started = Barrier::new(3);
+    thread::scope(|s| {
+        let mut guard = Some(guard);
+        for _ in 0..2 {
+            s.spawn(|| {
+                let writer = RingWriter::create().expect("create replacement shm ring");
                 let reader =
-                    RingReader::open_readonly(writer.name(), uid).expect("open shm ring readonly");
-                let old = slot.swap_and_retire(Some(Box::new(reader)));
-                drop(old);
-                thread::yield_now();
-            }
-        }));
-    }
+                    RingReader::open_readonly(writer.name(), uid).expect("open replacement ring");
+                swaps_started.wait();
+                if let Some(old) = slot.swap_and_retire(Some(Box::new(reader)))
+                    && old.session_id() == session_a
+                {
+                    reclaimed_a.store(true, Ordering::Release);
+                }
+            });
+        }
 
-    for w in writers {
-        w.join().expect("writer thread panicked");
-    }
-    stop.store(true, Ordering::Release);
-    for r in readers {
-        r.join().expect("reader thread panicked");
-    }
+        swaps_started.wait();
+        // Give competing writers time to enter swap_and_retire and hit the epoch wait.
+        thread::sleep(Duration::from_millis(25));
+        assert!(
+            !reclaimed_a.load(Ordering::Acquire),
+            "ring A was reclaimed while reader guard was still held"
+        );
+        // Guard still safely accesses ring A.
+        assert_eq!(
+            guard
+                .as_ref()
+                .expect("guard held")
+                .ring()
+                .expect("ring A still valid")
+                .session_id(),
+            session_a
+        );
+        // Dropping the guard unblocks reclamation.
+        drop(guard.take());
+    });
+    assert!(
+        reclaimed_a.load(Ordering::Acquire),
+        "ring A should be reclaimed once reader guard drops"
+    );
+
+    // Part 2: concurrent multi-reader / multi-writer swap stress.
+    let stop = AtomicBool::new(false);
+    thread::scope(|s| {
+        let _stop_guard = StopOnDrop(&stop);
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            readers.push(s.spawn(|| {
+                let mut reads = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    let g = slot.enter();
+                    if let Some(ring) = g.ring() {
+                        let _ = ring.session_id();
+                        reads += 1;
+                    }
+                }
+                reads
+            }));
+        }
+
+        let mut writers = Vec::new();
+        for _ in 0..4 {
+            writers.push(s.spawn(|| {
+                for _ in 0..15 {
+                    let writer = RingWriter::create().expect("create shm ring");
+                    let reader = RingReader::open_readonly(writer.name(), uid)
+                        .expect("open shm ring readonly");
+                    let old = slot.swap_and_retire(Some(Box::new(reader)));
+                    drop(old);
+                    thread::yield_now();
+                }
+            }));
+        }
+
+        for w in writers {
+            w.join().expect("writer thread panicked");
+        }
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            r.join().expect("reader thread panicked");
+        }
+    });
     drop(slot.swap_and_retire(None));
 }
 
@@ -1424,6 +1489,16 @@ fn omrg_revalidates_heartbeat_before_commit() {
 
 #[test]
 fn concurrent_stop_start_and_get_zero_timestamp_never_observes_torn_snapshot() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     const STEP: u64 = 10_000;
     let clock = FakeClock::new(1, 1, STEP);
     let tpp = Timebase::new(1, 1).ticks_per_period() as u64;
@@ -1436,63 +1511,236 @@ fn concurrent_stop_start_and_get_zero_timestamp_never_observes_torn_snapshot() {
     // Seed 1 anchors at `1 * STEP`.
     assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut readers = Vec::new();
-    for tid in 0..4u32 {
-        let stop = Arc::clone(&stop);
-        readers.push(thread::spawn(move || {
-            let d = driver_ptr as AudioServerPlugInDriverRef;
-            let vt = unsafe { &**d };
-            let mut prev_seed = 0u64;
-            while !stop.load(Ordering::Acquire) {
-                let (mut st, mut ht, mut seed) = (0.0, 0, 0);
-                assert_eq!(
-                    unsafe {
-                        (vt.GetZeroTimeStamp)(
-                            d,
-                            OBJ_DEVICE,
-                            tid + 10,
-                            &raw mut st,
-                            &raw mut ht,
-                            &raw mut seed,
-                        )
-                    },
-                    0
-                );
-                assert!(seed >= 1);
-                assert!(
-                    seed >= prev_seed,
-                    "seed went backwards: {seed} < {prev_seed}"
-                );
-                prev_seed = seed;
-                let expected_anchor = seed * STEP;
-                assert!(
-                    ht >= expected_anchor,
-                    "torn snapshot: seed={seed} expected_anchor={expected_anchor} got ht={ht}"
-                );
-                assert_eq!(
-                    ht % tpp,
-                    expected_anchor % tpp,
-                    "torn snapshot: seed={seed} expected_anchor={expected_anchor} got ht={ht}"
-                );
-                assert_eq!((st as u64) % PERIOD, 0);
-            }
-        }));
-    }
+    let stop = AtomicBool::new(false);
+    let start_barrier = Barrier::new(5);
+    let observed_transitions = AtomicUsize::new(0);
 
-    // Repeatedly StopIO -> advance clock by STEP -> StartIO so seed `k` always anchors at `k * STEP`.
-    for _ in 0..400 {
-        assert_eq!(unsafe { (vt.StopIO)(driver.0, OBJ_DEVICE, 1) }, 0);
-        clock.advance(STEP);
-        assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
-    }
+    thread::scope(|s| {
+        let _stop_guard = StopOnDrop(&stop);
+        let mut readers = Vec::new();
+        for tid in 0..4u32 {
+            let stop_ref = &stop;
+            let barrier_ref = &start_barrier;
+            let transitions_ref = &observed_transitions;
+            readers.push(s.spawn(move || {
+                let d = driver_ptr as AudioServerPlugInDriverRef;
+                let vt = unsafe { &**d };
+                let mut prev_seed = 0u64;
+                barrier_ref.wait();
+                while !stop_ref.load(Ordering::Acquire) {
+                    let (mut st, mut ht, mut seed) = (0.0, 0, 0);
+                    assert_eq!(
+                        unsafe {
+                            (vt.GetZeroTimeStamp)(
+                                d,
+                                OBJ_DEVICE,
+                                tid + 10,
+                                &raw mut st,
+                                &raw mut ht,
+                                &raw mut seed,
+                            )
+                        },
+                        0
+                    );
+                    assert!(seed >= 1);
+                    assert!(
+                        seed >= prev_seed,
+                        "seed went backwards: {seed} < {prev_seed}"
+                    );
+                    if prev_seed != 0 && seed > prev_seed {
+                        transitions_ref.fetch_add(1, Ordering::Relaxed);
+                    }
+                    prev_seed = seed;
+                    let expected_anchor = seed * STEP;
+                    assert!(
+                        ht >= expected_anchor,
+                        "torn snapshot: seed={seed} expected_anchor={expected_anchor} got ht={ht}"
+                    );
+                    assert_eq!(
+                        ht % tpp,
+                        expected_anchor % tpp,
+                        "torn snapshot: seed={seed} expected_anchor={expected_anchor} got ht={ht}"
+                    );
+                    assert_eq!((st as u64) % PERIOD, 0);
+                }
+            }));
+        }
 
-    stop.store(true, Ordering::Release);
-    for r in readers {
-        r.join()
-            .expect("reader thread observed torn snapshot or panicked");
-    }
+        start_barrier.wait();
+        // Repeatedly StopIO -> advance clock by STEP -> StartIO so seed `k` always anchors at `k * STEP`.
+        for _ in 0..400 {
+            assert_eq!(unsafe { (vt.StopIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+            clock.advance(STEP);
+            assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+            thread::yield_now();
+        }
+
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            r.join()
+                .expect("reader thread observed torn snapshot or panicked");
+        }
+    });
+
+    assert!(
+        observed_transitions.load(Ordering::Acquire) > 0,
+        "readers did not observe concurrent seed transitions during writer restarts"
+    );
     assert_eq!(unsafe { (vt.StopIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+}
+
+#[test]
+fn get_zero_timestamp_is_wait_free_when_writer_pauses_mid_publication() {
+    use std::sync::mpsc;
+
+    let clock = FakeClock::new(1, 1, 50_000);
+    let driver = DriverGuard::new_with_clock(Arc::clone(&clock));
+    let vt = driver.vtable();
+
+    // Publish seed 1 at anchor = 50_000.
+    assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let clock_ring = &unsafe { &*driver.0.cast::<Driver>() }.rt.clock_ring;
+
+    thread::scope(|s| {
+        s.spawn(move || {
+            clock_ring.publish_with_mid_hook(99_000, || {
+                paused_tx.send(()).expect("signal mid-publication pause");
+                resume_rx.recv().expect("wait for resume signal");
+            });
+        });
+
+        // Wait until the writer has written the new anchor into slot 2 and paused before publishing.
+        paused_rx.recv().expect("writer reached mid-publication");
+
+        // Advance clock to 99_000 while writer is still paused mid-publication.
+        clock.abs_ticks.store(99_000, Ordering::Release);
+        let (mut st, mut ht, mut seed) = (0.0, 0, 0);
+        assert_eq!(
+            unsafe {
+                (vt.GetZeroTimeStamp)(
+                    driver.0,
+                    OBJ_DEVICE,
+                    1,
+                    &raw mut st,
+                    &raw mut ht,
+                    &raw mut seed,
+                )
+            },
+            0
+        );
+        // Must immediately return previous complete snapshot (seed 1, anchor 50_000), never spin.
+        assert_eq!(seed, 1);
+        assert_eq!(ht, 50_000);
+        assert_eq!(st, 0.0);
+
+        resume_tx.send(()).expect("resume writer");
+    });
+
+    // Once writer completes publication, GetZeroTimeStamp observes seed 2 at anchor 99_000.
+    let (mut st, mut ht, mut seed) = (0.0, 0, 0);
+    assert_eq!(
+        unsafe {
+            (vt.GetZeroTimeStamp)(
+                driver.0,
+                OBJ_DEVICE,
+                1,
+                &raw mut st,
+                &raw mut ht,
+                &raw mut seed,
+            )
+        },
+        0
+    );
+    assert_eq!(seed, 2);
+    assert_eq!(ht, 99_000);
+    assert_eq!(st, 0.0);
+}
+
+#[test]
+fn clock_panic_during_start_io_does_not_wedge_get_zero_timestamp_or_restarts() {
+    struct PanickingClock {
+        ticks: Arc<AtomicU64>,
+        panic_next: Arc<AtomicBool>,
+    }
+
+    impl DriverClock for PanickingClock {
+        fn timebase(&self) -> (u32, u32) {
+            (1, 1)
+        }
+
+        fn absolute_ticks(&self) -> u64 {
+            if self.panic_next.swap(false, Ordering::AcqRel) {
+                panic!("simulated absolute_ticks failure during StartIO");
+            }
+            self.ticks.load(Ordering::Acquire)
+        }
+
+        fn continuous_ticks(&self) -> u64 {
+            self.ticks.load(Ordering::Acquire)
+        }
+    }
+
+    let ticks = Arc::new(AtomicU64::new(10_000));
+    let panic_next = Arc::new(AtomicBool::new(false));
+    let driver = DriverGuard(create_with_clock_for_test(Box::new(PanickingClock {
+        ticks: Arc::clone(&ticks),
+        panic_next: Arc::clone(&panic_next),
+    })));
+    let vt = driver.vtable();
+
+    // Initial StartIO publishes seed 1 at anchor 10_000.
+    assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+    assert_eq!(unsafe { (vt.StopIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+
+    // Trigger a panic in DriverClock::absolute_ticks() during StartIO (0 -> 1).
+    ticks.store(20_000, Ordering::Release);
+    panic_next.store(true, Ordering::Release);
+    assert_eq!(
+        unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) },
+        kAudioHardwareUnspecifiedError
+    );
+    assert!(get_omst(&driver).poisoned);
+
+    // Subsequent GetZeroTimeStamp does not hang and still returns the previous snapshot (seed 1).
+    let (mut st, mut ht, mut seed) = (0.0, 0, 0);
+    assert_eq!(
+        unsafe {
+            (vt.GetZeroTimeStamp)(
+                driver.0,
+                OBJ_DEVICE,
+                1,
+                &raw mut st,
+                &raw mut ht,
+                &raw mut seed,
+            )
+        },
+        0
+    );
+    assert_eq!(seed, 1);
+    assert_eq!(ht, 10_000);
+    assert_eq!(st, 0.0);
+
+    // Subsequent clock restart via StartIO also succeeds without hanging and advances to seed 2.
+    assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+    assert_eq!(
+        unsafe {
+            (vt.GetZeroTimeStamp)(
+                driver.0,
+                OBJ_DEVICE,
+                1,
+                &raw mut st,
+                &raw mut ht,
+                &raw mut seed,
+            )
+        },
+        0
+    );
+    assert_eq!(seed, 2);
+    assert_eq!(ht, 20_000);
+    assert_eq!(st, 0.0);
 }
 
 #[test]
