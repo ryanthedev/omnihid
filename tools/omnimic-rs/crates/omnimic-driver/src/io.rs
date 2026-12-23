@@ -13,7 +13,10 @@ use mach2::mach_time::{
 use omnimic_ring::{Client, Clock, Cycle, GateEngine, Moment, RATE, RingReader};
 use std::{
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+    },
 };
 
 /// Samples per zero-timestamp period (`kAudioDevicePropertyZeroTimeStampPeriod`).
@@ -126,6 +129,7 @@ pub struct RingSlot {
     epoch: AtomicU64,
     active0: AtomicUsize,
     active1: AtomicUsize,
+    swap_lock: Mutex<()>,
 }
 
 impl RingSlot {
@@ -135,6 +139,7 @@ impl RingSlot {
             epoch: AtomicU64::new(0),
             active0: AtomicUsize::new(0),
             active1: AtomicUsize::new(0),
+            swap_lock: Mutex::new(()),
         }
     }
 
@@ -166,8 +171,12 @@ impl RingSlot {
     /// Replace the attached ring and wait for all in-flight IO reads from the previous epoch
     /// to finish before returning the old ring for reclamation.
     ///
-    /// Caller MUST serialize calls to `swap` (off the IO thread) under a mutex.
+    /// Writer serialization is enforced internally by `swap_lock` (off the IO thread).
     pub fn swap_and_retire(&self, new_ring: Option<Box<RingReader>>) -> Option<Box<RingReader>> {
+        let _writer_guard = match self.swap_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let new_ptr = match new_ring {
             Some(boxed) => Box::into_raw(boxed),
             None => null_mut(),
@@ -186,8 +195,9 @@ impl RingSlot {
         if old_ptr.is_null() {
             None
         } else {
-            // SAFETY: `old_ptr` came from `Box::into_raw` and no IO thread can reference it
-            // once `old_slot` has drained after `epoch` advanced past `old_epoch`.
+            // SAFETY: `old_ptr` came from `Box::into_raw`, writers are serialized by
+            // `swap_lock`, and no IO thread can reference it once `old_slot` has drained
+            // after `epoch` advanced past `old_epoch`.
             Some(unsafe { Box::from_raw(old_ptr) })
         }
     }
@@ -322,6 +332,7 @@ pub struct RtState {
     pub clients: ClientTable,
     pub clock: Box<dyn DriverClock>,
     pub timebase: Timebase,
+    clock_seq: AtomicU64,
     pub anchor_host_time: AtomicU64,
     pub clock_seed: AtomicU64,
     pub io_client_count: AtomicU32,
@@ -339,6 +350,7 @@ impl RtState {
             clients: ClientTable::new(),
             clock,
             timebase,
+            clock_seq: AtomicU64::new(0),
             anchor_host_time: AtomicU64::new(0),
             clock_seed: AtomicU64::new(0),
             io_client_count: AtomicU32::new(0),
@@ -368,10 +380,34 @@ impl RtState {
     }
 
     /// Anchor the clock on `0 -> 1` client transition in `StartIO`.
+    ///
+    /// Publishes `(anchor_host_time, clock_seed)` as a single consistent snapshot via a
+    /// seqlock (`clock_seq` is odd while updating and even once both fields are published).
     pub fn anchor_clock(&self) {
+        let mut seq = self.clock_seq.load(Ordering::Acquire);
+        loop {
+            if seq & 1 != 0 {
+                std::hint::spin_loop();
+                seq = self.clock_seq.load(Ordering::Acquire);
+                continue;
+            }
+            let odd = seq.wrapping_add(1);
+            match self.clock_seq.compare_exchange_weak(
+                seq,
+                odd,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => seq = actual,
+            }
+        }
+        fence(Ordering::Release);
         let now = self.clock.absolute_ticks();
-        self.anchor_host_time.store(now, Ordering::Release);
-        self.clock_seed.fetch_add(1, Ordering::AcqRel);
+        let next_seed = self.clock_seed.load(Ordering::Relaxed).wrapping_add(1);
+        self.anchor_host_time.store(now, Ordering::Relaxed);
+        self.clock_seed.store(next_seed, Ordering::Relaxed);
+        self.clock_seq.store(seq.wrapping_add(2), Ordering::Release);
         self.gate.close();
     }
 
@@ -380,11 +416,17 @@ impl RtState {
     /// Returns `(sample_time, host_time, seed)`.
     pub fn get_zero_time_stamp(&self) -> (f64, u64, u64) {
         let (anchor, seed) = loop {
-            let s1 = self.clock_seed.load(Ordering::Acquire);
-            let a = self.anchor_host_time.load(Ordering::Acquire);
-            let s2 = self.clock_seed.load(Ordering::Acquire);
+            let s1 = self.clock_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let a = self.anchor_host_time.load(Ordering::Relaxed);
+            let seed = self.clock_seed.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let s2 = self.clock_seq.load(Ordering::Relaxed);
             if s1 == s2 {
-                break (a, s1);
+                break (a, seed);
             }
         };
         let now_ticks = self.clock.absolute_ticks();

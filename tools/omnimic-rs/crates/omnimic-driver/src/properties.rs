@@ -729,6 +729,16 @@ pub unsafe fn set_property_data(
     attach_ring_by_name(driver, &name)
 }
 
+fn is_current_ring_fresh(driver: &Driver) -> bool {
+    let io_guard = driver.rt.ring.enter();
+    if let Some(current) = io_guard.ring() {
+        let now_ns = driver.rt.now_continuous_ns();
+        current.is_fresh(now_ns)
+    } else {
+        false
+    }
+}
+
 /// Off-IO-thread ring attachment with anti-hijack freshness check, UID validation,
 /// `O_RDONLY` mapping, gate close, and IO-epoch retirement of the previous ring.
 pub fn attach_ring_by_name(driver: &Driver, name: &str) -> OSStatus {
@@ -737,15 +747,9 @@ pub fn attach_ring_by_name(driver: &Driver, name: &str) -> OSStatus {
         Err(poisoned) => poisoned.into_inner(),
     };
 
-    // Anti-hijack: reject replacing a currently-attached ring whose heartbeat is still fresh.
-    {
-        let io_guard = driver.rt.ring.enter();
-        if let Some(current) = io_guard.ring() {
-            let now_ns = driver.rt.now_continuous_ns();
-            if current.is_fresh(now_ns) {
-                return kAudioHardwareIllegalOperationError;
-            }
-        }
+    // Anti-hijack: fast-reject replacing a currently-attached ring whose heartbeat is still fresh.
+    if is_current_ring_fresh(driver) {
+        return kAudioHardwareIllegalOperationError;
     }
 
     let override_uid = driver.producer_uid_override();
@@ -757,6 +761,12 @@ pub fn attach_ring_by_name(driver: &Driver, name: &str) -> OSStatus {
         Ok(r) => r,
         Err(_) => return kAudioHardwareIllegalOperationError,
     };
+
+    // Re-validate immediately before committing: the producer can refresh its shared
+    // heartbeat while we resolve the UID and map the candidate ring.
+    if is_current_ring_fresh(driver) {
+        return kAudioHardwareIllegalOperationError;
+    }
 
     driver.rt.gate.close();
     driver

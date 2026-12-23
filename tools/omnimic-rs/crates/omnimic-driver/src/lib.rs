@@ -206,26 +206,38 @@ unsafe extern "C" fn add_ref(in_driver: *mut c_void) -> ULONG {
 }
 
 unsafe extern "C" fn release(in_driver: *mut c_void) -> ULONG {
-    match catch_unwind(AssertUnwindSafe(|| {
+    let remaining = match catch_unwind(AssertUnwindSafe(|| {
         if in_driver.is_null() {
-            return 0;
+            return None;
         }
-        // SAFETY: `in_driver` is a valid driver instance.
+        // SAFETY: `in_driver` is a valid driver instance while its ref_count > 0.
         let driver = unsafe { &*in_driver.cast::<Driver>() };
         let prev = driver.ref_count.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            // SAFETY: reference count reached zero; we have exclusive ownership.
-            drop(unsafe { Box::from_raw(in_driver.cast::<Driver>()) });
-            0
-        } else {
-            prev - 1
-        }
+        Some(prev.saturating_sub(1))
     })) {
-        Ok(count) => count,
+        Ok(Some(rem)) => rem,
+        Ok(None) => return 0,
         Err(_) => {
             mark_poisoned(in_driver);
-            0
+            return 0;
         }
+    };
+
+    if remaining == 0 {
+        // Ownership has transferred to this call; `in_driver` is no longer live
+        // once `Box::from_raw` is dropped, so a panic during destruction must never
+        // dereference `in_driver`.
+        if catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: reference count reached zero; we have exclusive ownership.
+            drop(unsafe { Box::from_raw(in_driver.cast::<Driver>()) });
+        }))
+        .is_err()
+        {
+            FALLBACK_POISONED.store(true, Ordering::Release);
+        }
+        0
+    } else {
+        remaining
     }
 }
 

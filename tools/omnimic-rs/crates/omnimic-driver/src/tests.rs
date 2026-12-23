@@ -1307,6 +1307,233 @@ fn multithreaded_get_zero_timestamp_do_io_and_ring_swap_stress() {
 }
 
 #[test]
+fn ring_slot_concurrent_swaps_are_internally_serialized() {
+    use crate::io::RingSlot;
+    use omnimic_ring::RingReader;
+
+    let slot = Arc::new(RingSlot::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let uid = unsafe { libc::geteuid() };
+
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let slot = Arc::clone(&slot);
+        let stop = Arc::clone(&stop);
+        readers.push(thread::spawn(move || {
+            let mut reads = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                let guard = slot.enter();
+                if let Some(ring) = guard.ring() {
+                    let _ = ring.session_id();
+                    reads += 1;
+                }
+            }
+            reads
+        }));
+    }
+
+    let mut writers = Vec::new();
+    for _ in 0..4 {
+        let slot = Arc::clone(&slot);
+        writers.push(thread::spawn(move || {
+            for _ in 0..15 {
+                let writer = RingWriter::create().expect("create shm ring");
+                let reader =
+                    RingReader::open_readonly(writer.name(), uid).expect("open shm ring readonly");
+                let old = slot.swap_and_retire(Some(Box::new(reader)));
+                drop(old);
+                thread::yield_now();
+            }
+        }));
+    }
+
+    for w in writers {
+        w.join().expect("writer thread panicked");
+    }
+    stop.store(true, Ordering::Release);
+    for r in readers {
+        r.join().expect("reader thread panicked");
+    }
+    drop(slot.swap_and_retire(None));
+}
+
+#[test]
+fn omrg_revalidates_heartbeat_before_commit() {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    struct RefreshingClock {
+        inner: Arc<FakeClock>,
+        calls: AtomicUsize,
+        writer: Arc<Mutex<RingWriter>>,
+    }
+
+    impl DriverClock for RefreshingClock {
+        fn timebase(&self) -> (u32, u32) {
+            (self.inner.numer, self.inner.denom)
+        }
+
+        fn absolute_ticks(&self) -> u64 {
+            self.inner.abs_ticks.load(Ordering::Acquire)
+        }
+
+        fn continuous_ticks(&self) -> u64 {
+            let now_ticks = self.inner.cont_ticks.load(Ordering::Acquire);
+            let call_idx = self.calls.fetch_add(1, Ordering::AcqRel);
+            if call_idx == 1 {
+                // Immediately before the second (pre-commit) freshness check, refresh ring 1.
+                self.writer
+                    .lock()
+                    .unwrap()
+                    .write_samples(&[0.25; 64], self.inner.now_continuous_ns());
+            }
+            now_ticks
+        }
+    }
+
+    let base_clock = FakeClock::new(1, 1, 10_000_000_000);
+    let mut writer1 = RingWriter::create().expect("create shm ring 1");
+    let writer1_session = writer1.session_id();
+    writer1.write_samples(&[0.25; 64], base_clock.now_continuous_ns());
+
+    let writer1_shared = Arc::new(Mutex::new(writer1));
+
+    let hook_clock = RefreshingClock {
+        inner: Arc::clone(&base_clock),
+        calls: AtomicUsize::new(0),
+        writer: Arc::clone(&writer1_shared),
+    };
+
+    let driver = DriverGuard(create_with_clock_for_test(Box::new(hook_clock)));
+
+    // Initial attach of ring 1 succeeds (no existing ring, so continuous_ticks is not called).
+    {
+        let w1 = writer1_shared.lock().unwrap();
+        assert_eq!(set_omrg(&driver, w1.name()), 0);
+    }
+    assert_eq!(get_omst(&driver).session_id, writer1_session);
+
+    // Expire ring 1 so the first freshness check passes, then trigger refresh before commit.
+    base_clock.advance(EXPIRY_US * 1000 + 1);
+    let mut writer2 = RingWriter::create().expect("create shm ring 2");
+    writer2.write_samples(&[0.5; 64], base_clock.now_continuous_ns());
+
+    assert_ne!(set_omrg(&driver, writer2.name()), 0);
+    assert_eq!(get_omst(&driver).session_id, writer1_session);
+}
+
+#[test]
+fn concurrent_stop_start_and_get_zero_timestamp_never_observes_torn_snapshot() {
+    const STEP: u64 = 10_000;
+    let clock = FakeClock::new(1, 1, STEP);
+    let tpp = Timebase::new(1, 1).ticks_per_period() as u64;
+    assert_ne!(STEP % tpp, 0);
+
+    let driver = DriverGuard::new_with_clock(Arc::clone(&clock));
+    let vt = driver.vtable();
+    let driver_ptr = driver.0 as usize;
+
+    // Seed 1 anchors at `1 * STEP`.
+    assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for tid in 0..4u32 {
+        let stop = Arc::clone(&stop);
+        readers.push(thread::spawn(move || {
+            let d = driver_ptr as AudioServerPlugInDriverRef;
+            let vt = unsafe { &**d };
+            let mut prev_seed = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                let (mut st, mut ht, mut seed) = (0.0, 0, 0);
+                assert_eq!(
+                    unsafe {
+                        (vt.GetZeroTimeStamp)(
+                            d,
+                            OBJ_DEVICE,
+                            tid + 10,
+                            &raw mut st,
+                            &raw mut ht,
+                            &raw mut seed,
+                        )
+                    },
+                    0
+                );
+                assert!(seed >= 1);
+                assert!(seed >= prev_seed, "seed went backwards: {seed} < {prev_seed}");
+                prev_seed = seed;
+                let expected_anchor = seed * STEP;
+                assert!(
+                    ht >= expected_anchor,
+                    "torn snapshot: seed={seed} expected_anchor={expected_anchor} got ht={ht}"
+                );
+                assert_eq!(
+                    ht % tpp,
+                    expected_anchor % tpp,
+                    "torn snapshot: seed={seed} expected_anchor={expected_anchor} got ht={ht}"
+                );
+                assert_eq!((st as u64) % PERIOD, 0);
+            }
+        }));
+    }
+
+    // Repeatedly StopIO -> advance clock by STEP -> StartIO so seed `k` always anchors at `k * STEP`.
+    for _ in 0..400 {
+        assert_eq!(unsafe { (vt.StopIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+        clock.advance(STEP);
+        assert_eq!(unsafe { (vt.StartIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+    }
+
+    stop.store(true, Ordering::Release);
+    for r in readers {
+        r.join().expect("reader thread observed torn snapshot or panicked");
+    }
+    assert_eq!(unsafe { (vt.StopIO)(driver.0, OBJ_DEVICE, 1) }, 0);
+}
+
+#[test]
+fn release_panic_during_final_destruction_does_not_dereference_freed_driver() {
+    struct PanickingDropClock {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl DriverClock for PanickingDropClock {
+        fn timebase(&self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn absolute_ticks(&self) -> u64 {
+            1
+        }
+        fn continuous_ticks(&self) -> u64 {
+            1
+        }
+    }
+
+    impl Drop for PanickingDropClock {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+            panic!("simulated panic in final destruction");
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let driver = create_with_clock_for_test(Box::new(PanickingDropClock {
+        dropped: Arc::clone(&dropped),
+    }));
+    let vt = unsafe { &**driver };
+
+    // AddRef -> Release (2 -> 1) keeps driver alive and does not drop clock.
+    assert_eq!(unsafe { (vt.AddRef)(driver.cast()) }, 2);
+    assert_eq!(unsafe { (vt.Release)(driver.cast()) }, 1);
+    assert!(!dropped.load(Ordering::Acquire));
+
+    // Final Release (1 -> 0) drops Box<Driver>, catches the Drop panic without UAF, returns 0.
+    assert_eq!(unsafe { (vt.Release)(driver.cast()) }, 0);
+    assert!(dropped.load(Ordering::Acquire));
+    assert!(crate::FALLBACK_POISONED.load(Ordering::Acquire));
+}
+
+#[test]
 fn info_plist_template_has_required_keys_and_placeholders() {
     let plist = include_str!("../Info.plist.template");
     for required in [
