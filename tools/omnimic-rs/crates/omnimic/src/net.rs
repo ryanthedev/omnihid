@@ -105,7 +105,8 @@ pub fn discover(overlay: &[Ipv4Addr]) -> io::Result<Vec<Interface>> {
         };
         // The kernel may leave the netmask's family unset, so only trust `AF_INET` ones.
         // SAFETY: as above.
-        let prefix_len = unsafe { ipv4(entry.ifa_netmask) }.map_or(32, |m| m.to_bits().count_ones());
+        let prefix_len =
+            unsafe { ipv4(entry.ifa_netmask) }.map_or(32, |m| m.to_bits().count_ones());
         // SAFETY: as above.
         let name = unsafe { CStr::from_ptr(entry.ifa_name) };
         let flags = libc::c_int::from_ne_bytes(entry.ifa_flags.to_ne_bytes());
@@ -244,7 +245,10 @@ pub fn wait(endpoints: &[Endpoint], wakeup: &Wakeup, timeout: Duration) -> io::R
         events: libc::POLLIN,
         revents: 0,
     };
-    let mut fds: Vec<_> = endpoints.iter().map(|e| poll(e.socket.as_raw_fd())).collect();
+    let mut fds: Vec<_> = endpoints
+        .iter()
+        .map(|e| poll(e.socket.as_raw_fd()))
+        .collect();
     fds.push(poll(wakeup.0.as_raw_fd()));
     let count = libc::nfds_t::try_from(fds.len()).map_err(io::Error::other)?;
     let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);

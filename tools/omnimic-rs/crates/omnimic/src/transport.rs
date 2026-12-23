@@ -1,9 +1,7 @@
 //! Studio end of one remote: the SSH control channel and its UDP media path.
 use crate::{
     audio::rt::{Qos, set_qos},
-    net::{
-        Discover, Endpoint, Wakeup, candidates, now_ms, now_us, refresh, wait,
-    },
+    net::{Discover, Endpoint, Wakeup, candidates, now_ms, now_us, refresh, wait},
     proto::{
         crypto::{REKEY_MS, REKEY_SEQ, Secret, Session, Sessions},
         handshake::{CandidateAddr, Class, Message, read_frame, write_frame},
@@ -565,9 +563,9 @@ impl<'a> Media<'a> {
                 (8, 0, u64::from_be_bytes(challenge))
             }
             Body::Pcm(pcm) => {
-                let bytes = packet[HEADER..].chunks_exact_mut(2);
-                for (bytes, sample) in bytes.zip(&pcm.samples) {
-                    bytes.copy_from_slice(&sample.to_le_bytes());
+                let (bytes, _) = packet[HEADER..].as_chunks_mut::<2>();
+                for (bytes, sample) in bytes.iter_mut().zip(&pcm.samples) {
+                    *bytes = sample.to_le_bytes();
                 }
                 (960, pcm.timestamp, 0)
             }
@@ -595,7 +593,9 @@ impl<'a> Media<'a> {
         let endpoint = &self.endpoints[route.endpoint];
         if endpoint.socket.send_to(packet, route.peer).is_err() {
             // The interface may have changed, so look again soon.
-            self.refreshed = self.refreshed.min(now_ms().saturating_sub(REFRESH_MS - 200));
+            self.refreshed = self
+                .refreshed
+                .min(now_ms().saturating_sub(REFRESH_MS - 200));
         }
         Ok(())
     }
@@ -807,9 +807,8 @@ impl<'a> Media<'a> {
             (LAN, &self.paths.lan)
         };
         // Name a route only while the sink answers on it.
-        let route = route.filter(|_| {
-            stats.qualified(now) || self.ack.is_some_and(|(at, ..)| now - at < 250)
-        });
+        let route = route
+            .filter(|_| stats.qualified(now) || self.ack.is_some_and(|(at, ..)| now - at < 250));
         let ack = self.ack.filter(|(at, ..)| now - at < 250);
         let (_, _, last) = self.ack.unwrap_or_default();
         let ms = |samples: u32| f64::from(samples) / 48.;
@@ -829,9 +828,7 @@ impl<'a> Media<'a> {
             depth_ms: ms(last.depth_samples),
             target_ms: ms(last.target_samples),
             playout_alive: self.phase == Phase::Active
-                && ack.is_some_and(|(_, _, a)| {
-                    playout_alive(&a, self.generation.unwrap_or(0))
-                }),
+                && ack.is_some_and(|(_, _, a)| playout_alive(&a, self.generation.unwrap_or(0))),
             render_alive: ack.is_some_and(|(_, _, a)| a.callback_age_us < 60_000),
             remote_route_gen: last.rendered_gen,
             reconnects: status.reconnects,
@@ -891,7 +888,10 @@ mod tests {
             let lan: Vec<_> = lan.iter().map(|p| *p.peer.ip()).collect();
             (lan, overlay.map(|p| (p.endpoint, *p.peer.ip())))
         };
-        assert_eq!(ips(pair(&endpoints, &theirs, None, true)), (vec![near], None));
+        assert_eq!(
+            ips(pair(&endpoints, &theirs, None, true)),
+            (vec![near], None)
+        );
         let overlay = Some((1, far));
         assert_eq!(
             ips(pair(&endpoints, &theirs, Some(far), true)),

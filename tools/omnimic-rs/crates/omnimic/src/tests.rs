@@ -335,3 +335,30 @@ fn interleaved_dedup() {
         0o600
     );
 }
+#[test]
+fn pretty_status_shows_routes_and_levels() {
+    let status = serde_json::json!({
+        "slot": 0, "locked": null, "effective_target": 0, "muted": false, "route_gen": 7,
+        "capture": {"state": "running", "input_device": "Mic", "rms_dbfs": -20.04,
+                    "peak_dbfs": -6.0, "frozen_resets": 2, "last_error": null},
+        "remotes": {"ska": {"slot": 0, "connected": true, "path_kind": "lan",
+                    "route_ip": "192.168.1.9", "rtt_ms": 1.26, "last_error": null}},
+    });
+    let text = pretty(&status);
+    for part in [
+        "slot 0  locked -  target 0  muted false  route_gen 7",
+        "capture running  Mic  rms -20.0 dBFS  peak -6.0 dBFS  frozen_resets 2",
+        "ska (slot 0) up  via lan  ip 192.168.1.9  rtt_ms 1.3",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(!text.contains("last error"));
+}
+#[test]
+fn only_a_missing_config_is_optional() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    assert!(Config::load_optional(&path).unwrap().is_none());
+    fs::write(&path, "{").unwrap();
+    assert!(Config::load_optional(&path).is_err());
+}

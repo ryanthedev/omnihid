@@ -220,3 +220,55 @@ fn exchange(
 pub fn answer(control: &Mutex<Control>, client: UnixStream) -> io::Result<()> {
     exchange(client, |line| crate::transport::lock(control).command(line))
 }
+
+/// `status` as text for people.
+pub fn pretty(status: &Value) -> String {
+    let text = |v: &Value| match v {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) if n.is_f64() => format!("{:.1}", n.as_f64().unwrap_or(f64::NAN)),
+        other => other.to_string(),
+    };
+    let capture = &status["capture"];
+    let mut out = format!(
+        "slot {}  locked {}  target {}  muted {}  route_gen {}\n",
+        text(&status["slot"]),
+        text(&status["locked"]),
+        text(&status["effective_target"]),
+        text(&status["muted"]),
+        text(&status["route_gen"]),
+    );
+    out += &format!(
+        "capture {}  {}  rms {} dBFS  peak {} dBFS  frozen_resets {}",
+        text(&capture["state"]),
+        text(&capture["input_device"]),
+        text(&capture["rms_dbfs"]),
+        text(&capture["peak_dbfs"]),
+        text(&capture["frozen_resets"]),
+    );
+    if !capture["last_error"].is_null() {
+        out += &format!("  last error: {}", text(&capture["last_error"]));
+    }
+    for (name, r) in status["remotes"].as_object().into_iter().flatten() {
+        let link = if r["connected"] == true { "up" } else { "down" };
+        out += &format!("\n{name} (slot {}) {link}", text(&r["slot"]));
+        for (label, key) in [
+            ("via", "path_kind"),
+            ("ip", "route_ip"),
+            ("rtt_ms", "rtt_ms"),
+            ("jitter_ms", "jitter_ms"),
+            ("loss_pct", "loss_pct"),
+            ("underruns", "underruns"),
+            ("overflows", "overflows"),
+            ("playing", "playout_alive"),
+            ("route_gen", "remote_route_gen"),
+            ("reconnects", "reconnects"),
+        ] {
+            out += &format!("  {label} {}", text(&r[key]));
+        }
+        if !r["last_error"].is_null() {
+            out += &format!("  last error: {}", text(&r["last_error"]));
+        }
+    }
+    out
+}

@@ -122,6 +122,13 @@ impl Config {
     pub fn load(path: &Path) -> io::Result<Self> {
         Ok(serde_json::from_slice(&std::fs::read(path)?)?)
     }
+    /// Like [`Config::load`], but `None` when there is no file.
+    pub fn load_optional(path: &Path) -> io::Result<Option<Self>> {
+        match Self::load(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
 }
 pub fn migrate(path: &Path) -> io::Result<()> {
     let config = Config::load(path)?;

@@ -338,10 +338,7 @@ impl<W: Write> Receiving<W> {
                     // Socket positions may have moved. The next packet restores its path.
                     self.peers = [None; 2];
                     let candidates = candidates(&self.endpoints);
-                    write_frame(
-                        &mut self.control,
-                        &Message::CandidatesUpdate { candidates },
-                    )?;
+                    write_frame(&mut self.control, &Message::CandidatesUpdate { candidates })?;
                 }
             }
         }
@@ -432,8 +429,8 @@ impl<W: Write> Receiving<W> {
             return;
         }
         let mut samples = [0; jitter::FRAME];
-        for (sample, bytes) in samples.iter_mut().zip(body.chunks_exact(2)) {
-            *sample = i16::from_le_bytes([bytes[0], bytes[1]]);
+        for (sample, bytes) in samples.iter_mut().zip(body.as_chunks::<2>().0) {
+            *sample = i16::from_le_bytes(*bytes);
         }
         let packet = Packet {
             route_gen: header.route_gen,
@@ -572,7 +569,8 @@ pub fn serve<B: AudioBackend>(
     } = options;
     // Fail before the handshake when the device is missing. The default output, which
     // would play the microphone aloud, is never a substitute.
-    let device = resolve_output(&backend, &DeviceSelector::Name(device)).map_err(io::Error::other)?;
+    let device =
+        resolve_output(&backend, &DeviceSelector::Name(device)).map_err(io::Error::other)?;
     let mut endpoints = Vec::new();
     refresh(&mut endpoints, &discover, &overlay)?;
     write_frame(
@@ -630,7 +628,11 @@ pub fn serve<B: AudioBackend>(
             .any(|e| e.interface.class == Class::Lan && e.interface.contains(ip)),
         _ => false,
     };
-    let path = if studio.iter().any(near) { LAN } else { OVERLAY };
+    let path = if studio.iter().any(near) {
+        LAN
+    } else {
+        OVERLAY
+    };
 
     let (packets, consumer) = RingBuffer::new(RING);
     let shared = Arc::new(Shared::default());
@@ -725,7 +727,10 @@ fn healthy<B: AudioBackend>(
 /// Describe the output that `omnimic sink` would use.
 pub fn check_device<B: AudioBackend>(backend: &B, name: &str) -> Value {
     let found = resolve_output(backend, &DeviceSelector::Name(name.into()));
-    let format = found.as_ref().ok().map(|d| backend.check_format(d.id, Direction::Output));
+    let format = found
+        .as_ref()
+        .ok()
+        .map(|d| backend.check_format(d.id, Direction::Output));
     match found {
         Ok(d) => json!({
             "ok": true,
@@ -833,7 +838,10 @@ mod tests {
         }
         let heard = play(&mut playout, 3);
         assert!(heard.iter().any(|x| (x - 0.25).abs() < 1e-3));
-        assert_eq!(unpack(shared.rendered.load(Ordering::Relaxed)), (3, PLAYING));
+        assert_eq!(
+            unpack(shared.rendered.load(Ordering::Relaxed)),
+            (3, PLAYING)
+        );
         assert!(shared.rendered_samples.load(Ordering::Relaxed) > 0);
 
         shared.raise(4, false);

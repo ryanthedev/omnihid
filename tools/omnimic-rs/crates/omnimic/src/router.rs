@@ -217,7 +217,10 @@ impl Router {
             allow_virtual_input: false,
         };
         let mut tail = LogTail::new(config.log_path.clone().into());
-        let (overlay_ips, prefer_lan) = (config.network.overlay_ips.clone(), config.network.prefer_lan);
+        let (overlay_ips, prefer_lan) = (
+            config.network.overlay_ips.clone(),
+            config.network.prefer_lan,
+        );
         let overlay = overlay_v4(overlay_ips.values());
         let mut remotes = Vec::new();
         for (key, s) in &config.slots {
@@ -336,7 +339,7 @@ impl Router {
                         Supervisor::new(backend, clock, capture_config, capture_io, shared);
                     supervise(supervisor, &live, &stop, &log);
                 })?;
-                Source::Capture(reader, Pipeline::new(settings))
+                Source::Capture(Box::new((reader, Pipeline::new(settings))))
             }
         };
         let dsp = Dsp {
@@ -394,7 +397,10 @@ fn supervise<B: AudioBackend, C: Clock>(
         }
         let device = supervisor.device().map(|d| d.name.clone());
         if state == State::Running && known.1 != Some(stats.starts) {
-            log(&format!("capturing from {}", device.as_deref().unwrap_or("?")));
+            log(&format!(
+                "capturing from {}",
+                device.as_deref().unwrap_or("?")
+            ));
             known.1 = Some(stats.starts);
         }
         known.0 = stats.faults;
@@ -452,7 +458,7 @@ impl Tone {
     }
 }
 enum Source {
-    Capture(CaptureReader, Pipeline),
+    Capture(Box<(CaptureReader, Pipeline)>),
     Tone(Tone),
 }
 struct Output {
@@ -472,8 +478,8 @@ struct Dsp {
 impl Dsp {
     fn run(mut self, stop: &AtomicBool, log: &Log) {
         let ms = Duration::from_millis;
-        if let Err(e) = set_qos(Qos::UserInteractive)
-            .and_then(|()| set_time_constraint(ms(10), ms(3), ms(8)))
+        if let Err(e) =
+            set_qos(Qos::UserInteractive).and_then(|()| set_time_constraint(ms(10), ms(3), ms(8)))
         {
             log(&format!("DSP thread is not real-time: {e}"));
         }
@@ -490,7 +496,8 @@ impl Dsp {
         self.shared.set_route_gen(route_gen);
         let (frame, limiting) = match &mut self.source {
             Source::Tone(tone) => (tone.read(route_gen, now_ns), false),
-            Source::Capture(reader, pipeline) => {
+            Source::Capture(capture) => {
+                let (reader, pipeline) = &mut **capture;
                 let mut frame = reader.read(now_ns);
                 if let Some(frame) = &mut frame {
                     // Resets all history first when the route generation changed.
@@ -553,7 +560,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("router.lock");
         let held = acquire(&path).unwrap();
-        assert_eq!(acquire(&path).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            acquire(&path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         drop(held);
         acquire(&path).unwrap();
     }
