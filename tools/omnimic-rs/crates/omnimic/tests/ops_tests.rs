@@ -147,7 +147,7 @@ impl World {
 case "$1" in
 --version) if [ -e "$HOME/runs-old" ]; then echo "omnimic old"; else echo "omnimic {VERSION}"; fi;;
 sink)
-  [ "$*" = "sink --check-device BlackHole 2ch" ] || exit 64
+  [ "$*" = "sink --check-device auto" ] || exit 64
   if [ -e "$HOME/no-device" ]; then echo '{{"ok":false}}'; exit 1; fi
   if [ -e "$HOME/report" ]; then
     cat "$HOME/report"
@@ -534,7 +534,7 @@ fn only_a_wrong_sample_rate_is_a_recoverable_device_error() {
     let device_check = |world: &World| {
         let checks =
             world.with(|ops| diag::diagnose(ops, &world.source(), MicAuthorization::Authorized));
-        let check = checks.into_iter().find(|c| c.name == "ska BlackHole 2ch");
+        let check = checks.into_iter().find(|c| c.name == "ska virtual mic");
         check.expect("the device was checked")
     };
     for (complaint, verdict, report) in cases {
@@ -1231,7 +1231,7 @@ fn diag_fails_a_cdhash_only_signature_with_a_way_out() {
             "code signature",
             "control socket",
             "ska binary",
-            "vana BlackHole 2ch",
+            "vana virtual mic",
         ]
         .map(find)
     };

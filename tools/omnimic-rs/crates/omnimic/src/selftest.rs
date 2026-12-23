@@ -3,14 +3,16 @@
 //! Tier 1 measures what each sink's render callback writes to BlackHole. It needs no consent
 //! from macOS. Tier 2 records BlackHole's input, as a meeting app does, which does need it.
 use crate::{
-    config::Config,
-    control,
+    audio::hal::HalBackend,
+    config::{Config, LocalMode},
+    control, driver,
     dsp::{
         BLOCK, Frame, RATE,
         pipeline::{Pipeline, Settings},
     },
     ops::{Call, Ops, VERSION, remote_path},
     router::{self, Router},
+    sink::{self, AUTO_DEVICE},
     transport::{Energy, Launch, Log, Remote},
 };
 use serde::Deserialize;
@@ -83,7 +85,7 @@ impl Probe {
             return Loopback::Passed;
         }
         Loopback::Failed(if active && self.peak == 0. {
-            "BlackHole's input is silent although microphone access is granted. Check its \
+            "Virtual mic input is silent although microphone access is granted. Check its \
              volume and mute in Audio MIDI Setup"
                 .into()
         } else {
@@ -245,6 +247,8 @@ struct Remotes<'a> {
     socket: PathBuf,
     /// SSH alias by name.
     aliases: BTreeMap<String, String>,
+    /// Local Studio slot name when `OmniMic.driver` is installed on Studio.
+    local_name: Option<String>,
     remote_bin: String,
 }
 impl Remotes<'_> {
@@ -287,6 +291,28 @@ impl Stage for Remotes<'_> {
                 && s.playout_alive == (r.name == name)
                 && u64::from(s.remote_route_gen) >= generation
         })?;
+        if let Some(local) = &self.local_name {
+            let want_local = local == name;
+            let deadline = Instant::now() + SWITCH;
+            loop {
+                let ls = self.router.local_status();
+                if ls.driver_installed
+                    && ls.local_active == want_local
+                    && u64::from(ls.local_route_gen) >= generation
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "Studio local virtual mic ({local}) did not reach active={want_local} at gen {generation}"
+                        ),
+                    ));
+                }
+                thread::sleep(self.ops.timing.poll);
+            }
+        }
         thread::sleep(SETTLE);
         Ok(())
     }
@@ -294,6 +320,7 @@ impl Stage for Remotes<'_> {
         let read = |r: &Arc<Remote>| Ok((r.energy(SWITCH)?, r.status().reconnects));
         let remotes = self.router.remotes();
         let before: Vec<io::Result<_>> = remotes.iter().map(read).collect();
+        let local_before = self.local_name.as_ref().map(|_| self.router.local_energy());
         thread::sleep(WINDOW);
         let level = |(r, before): (&Arc<Remote>, io::Result<(Energy, u64)>)| {
             let (from, connection) = before?;
@@ -306,11 +333,26 @@ impl Stage for Remotes<'_> {
             }
             Ok(((to.power - from.power) / samples as f64).max(0.).sqrt())
         };
-        remotes
+        let mut results: BTreeMap<String, io::Result<f64>> = remotes
             .iter()
             .zip(before)
             .map(|pair| (pair.0.name.clone(), level(pair)))
-            .collect()
+            .collect();
+        if let (Some(local_name), Some((from_power, from_samples))) =
+            (&self.local_name, local_before)
+        {
+            let (to_power, to_samples) = self.router.local_energy();
+            let samples = to_samples.saturating_sub(from_samples);
+            let res = if samples < u64::from(RATE) / 2 {
+                Err(io::Error::other(format!(
+                    "Studio local output was interrupted: {samples} samples in {WINDOW:?}"
+                )))
+            } else {
+                Ok(((to_power - from_power) / samples as f64).max(0.).sqrt())
+            };
+            results.insert(local_name.clone(), res);
+        }
+        results
     }
     fn recorded(&mut self) -> BTreeMap<String, io::Result<Probe>> {
         let command = format!(
@@ -332,10 +374,24 @@ impl Stage for Remotes<'_> {
                 .iter()
                 .map(|(name, alias)| (name.clone(), scope.spawn(|| probe(alias))))
                 .collect();
-            started
+            let local_probe = self.local_name.as_ref().map(|local_name| {
+                (
+                    local_name.clone(),
+                    scope.spawn(|| {
+                        let backend = HalBackend::new().map_err(io::Error::other)?;
+                        let val = sink::probe_input(backend, AUTO_DEVICE, WINDOW);
+                        serde_json::from_value::<Probe>(val).map_err(io::Error::other)
+                    }),
+                )
+            });
+            let mut map: BTreeMap<String, io::Result<Probe>> = started
                 .into_iter()
                 .map(|(name, t)| (name, t.join().expect("probe thread panicked")))
-                .collect()
+                .collect();
+            if let Some((local_name, t)) = local_probe {
+                map.insert(local_name, t.join().expect("local probe thread panicked"));
+            }
+            map
         })
     }
 }
@@ -402,7 +458,21 @@ pub fn selftest(
     let slots = dir.path().join("slots.log");
     std::fs::write(&slots, "")?;
     config.log_path = crate::ops::utf8(&slots)?.into();
-    config.privacy = crate::config::Privacy::default();
+    config.privacy = crate::config::Privacy {
+        local_mode: LocalMode::Follow,
+        ..crate::config::Privacy::default()
+    };
+    let local_name = config
+        .slots
+        .values()
+        .find(|s| s.ssh.is_none())
+        .map(|s| s.name.clone())
+        .filter(|_| driver::probe_live_hal().is_ok_and(|h| h.healthy()));
+    if let Some(local) = &local_name {
+        ops.say(format!(
+            "OmniMic.driver live on Studio: verifying 3-Mac isolation including local slot {local}"
+        ));
+    }
     let remote_bin = config.remote_bin.clone();
     let options = router::Options {
         launch: wiring.launch,
@@ -410,14 +480,18 @@ pub fn selftest(
         ..router::Options::new(dir.path().into(), config, Some(TONE_HZ), Arc::clone(&log))
     };
     let no_microphone = || Err::<crate::audio::hal::HalBackend, _>(io::Error::other("unused"));
+    let mut names: Vec<_> = aliases.keys().cloned().collect();
+    if let Some(local) = &local_name {
+        names.push(local.clone());
+    }
     let mut stage = Remotes {
         ops,
         router: Router::start(options, no_microphone, log)?,
         socket: dir.path().join("control.sock"),
         remote_bin,
-        aliases: aliases.clone(),
+        aliases,
+        local_name,
     };
-    let names: Vec<_> = aliases.into_keys().collect();
     Ok(judge(&mut stage, &names, &|line| ops.say(line)))
 }
 

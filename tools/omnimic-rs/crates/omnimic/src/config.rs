@@ -63,11 +63,14 @@ fn slots<'de, D: Deserializer<'de>>(d: D) -> Result<Slots, D::Error> {
 }
 fn input<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let name = Option::<String>::deserialize(d)?;
-    if name
-        .as_ref()
-        .is_some_and(|s| s.to_ascii_lowercase().contains("blackhole"))
-    {
-        return Err(D::Error::custom("BlackHole input would cause feedback"));
+    if let Some(s) = name.as_ref() {
+        let lower = s.to_ascii_lowercase();
+        if lower.contains("blackhole") {
+            return Err(D::Error::custom("BlackHole input would cause feedback"));
+        }
+        if lower.contains("omnimic") {
+            return Err(D::Error::custom("OmniMic input would cause feedback"));
+        }
     }
     Ok(name)
 }
@@ -208,10 +211,19 @@ pub enum RebootMutePolicy {
     Preserve,
     AlwaysMuted,
 }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalMode {
+    #[default]
+    Follow,
+    Always,
+    Off,
+}
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Privacy {
     pub reboot_mute_policy: RebootMutePolicy,
+    pub local_mode: LocalMode,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

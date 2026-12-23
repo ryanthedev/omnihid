@@ -63,6 +63,7 @@ pub struct Pcm {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteStatus {
     pub connected: bool,
+    pub sink_backend: Option<&'static str>,
     pub route_ip: Option<Ipv4Addr>,
     pub path_kind: Option<&'static str>,
     pub rtt_ms: Option<f64>,
@@ -390,7 +391,15 @@ impl Transport {
         };
         // Whatever the ring still holds was captured for a connection that is gone.
         let ready_ns = now_ns();
-        (self.log)(&format!("{} ready on {device}", self.remote.name));
+        let sink_backend = if device == omnimic_ring::OMNIMIC_UID {
+            "shm_driver"
+        } else {
+            "hal_playback"
+        };
+        (self.log)(&format!(
+            "{} ready on {device} ({sink_backend})",
+            self.remote.name
+        ));
 
         let (forward, updates) = mpsc::channel();
         let ended = AtomicBool::new(false);
@@ -402,6 +411,7 @@ impl Transport {
             (session_id, session),
             outbox,
             ready_ns,
+            sink_backend,
         );
         thread::scope(|scope| {
             let ended = &ended;
@@ -519,6 +529,7 @@ struct Media<'a> {
     sent: Box<[Sent]>,
     /// When the sink became ready. Earlier audio is not for this connection.
     ready_ns: u64,
+    sink_backend: &'static str,
     generation: Option<u32>,
     phase: Phase,
     burst: (u32, u32, u64),
@@ -543,6 +554,7 @@ impl<'a> Media<'a> {
         (session_id, session): (u64, Session),
         control: Sender<Message>,
         ready_ns: u64,
+        sink_backend: &'static str,
     ) -> Self {
         let now = now_ms();
         let mut media = Self {
@@ -562,6 +574,7 @@ impl<'a> Media<'a> {
             flow: Flow::Lan,
             sent: vec![Sent::default(); OUTSTANDING].into(),
             ready_ns,
+            sink_backend,
             generation: None,
             phase: Phase::Silent,
             burst: (0, 0, 0),
@@ -918,6 +931,7 @@ impl<'a> Media<'a> {
         let mut status = lock(&self.shared.remote.status);
         *status = RemoteStatus {
             connected: true,
+            sink_backend: Some(self.sink_backend),
             route_ip: route.map(|r| *r.peer.ip()),
             path_kind: route.map(|_| path_kind),
             rtt_ms: route.and(self.srtt_us[slot(path)]).map(|us| us / 1000.),

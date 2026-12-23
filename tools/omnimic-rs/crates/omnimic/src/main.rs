@@ -27,7 +27,7 @@ use omnimic::{
     },
     bench,
     config::{self, Config},
-    control, deploy, devices, diag, install, net,
+    control, deploy, devices, diag, driver, install, net,
     ops::{self, Layout, Ops, System, Timing},
     router::{self, Router},
     selftest::{self, Wiring},
@@ -110,8 +110,65 @@ enum Cmd {
         #[arg(long, value_name = "SECS", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=3600))]
         duration: u64,
     },
+    /// Build, inspect, install, or uninstall the OmniMic.driver CoreAudio HAL plug-in.
+    Driver {
+        #[command(subcommand)]
+        action: DriverAction,
+    },
     /// Stop v2 and return to the backed-up v1. Needs no network.
     RollbackV1,
+}
+#[derive(Subcommand)]
+enum DriverAction {
+    /// Compile and sign OmniMic.driver for a target producer UID.
+    Build {
+        /// Output directory for OmniMic.driver.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Target producer UID embedded in Info.plist (defaults to current UID).
+        #[arg(long, value_name = "UID")]
+        producer_uid: Option<u32>,
+        /// Sign ad hoc if no Developer ID Application certificate is available.
+        #[arg(long)]
+        allow_adhoc: bool,
+    },
+    /// Show OmniMic.driver installation and live HAL status.
+    Status {
+        /// Output JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Query a remote alias, or "all" configured remotes.
+        #[arg(long, value_name = "ALIAS|all")]
+        remote: Option<String>,
+    },
+    /// Install OmniMic.driver locally or on remote Macs.
+    Install {
+        /// Prebuilt OmniMic.driver bundle to install instead of building from source.
+        #[arg(long, value_name = "PATH")]
+        bundle: Option<PathBuf>,
+        /// Install on a remote alias, or "all" configured remotes.
+        #[arg(long, value_name = "ALIAS|all")]
+        remote: Option<String>,
+        /// Reinstall even when the installed bundle SHA-256 and live HAL already match.
+        #[arg(long)]
+        force: bool,
+        /// Sign ad hoc if no Developer ID Application certificate is available.
+        #[arg(long)]
+        allow_adhoc: bool,
+    },
+    /// Transactional root-only bundle installation (invoked via sudo).
+    #[command(hide = true)]
+    ApplyRoot {
+        /// Staged OmniMic.driver bundle to install.
+        #[arg(long, value_name = "PATH")]
+        bundle: PathBuf,
+    },
+    /// Uninstall OmniMic.driver locally or on remote Macs.
+    Uninstall {
+        /// Uninstall on a remote alias, or "all" configured remotes.
+        #[arg(long, value_name = "ALIAS|all")]
+        remote: Option<String>,
+    },
 }
 #[derive(clap::Args)]
 struct Signing {
@@ -121,8 +178,16 @@ struct Signing {
     allow_adhoc: bool,
 }
 #[derive(clap::Args)]
-#[group(required = true, multiple = false)]
 struct SinkArgs {
+    #[command(flatten)]
+    mode: SinkMode,
+    /// Output/input device name, or "auto" (OmniMic if live, else BlackHole 2ch).
+    #[arg(long, value_name = "NAME", default_value = sink::AUTO_DEVICE)]
+    device: String,
+}
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+struct SinkMode {
     /// Serve one router over stdin and stdout.
     #[arg(long)]
     udp: bool,
@@ -180,26 +245,26 @@ fn run(dir: PathBuf, test_tone: Option<u32>) -> io::Result<()> {
     Err(error)
 }
 fn serve(dir: &Path, args: SinkArgs) -> io::Result<()> {
-    if args.udp {
+    if args.mode.udp {
         // Most sinks have no config. The router then supplies what they need.
         let config = Config::load_optional(&dir.join("config.json"))?;
         let ips = config.map(|c| c.network.overlay_ips).unwrap_or_default();
         let options = sink::Options {
             lock_path: dir.join("sink.lock"),
-            device: sink::DEVICE.into(),
+            device: args.device,
             discover: std::sync::Arc::new(net::discover),
             overlay: net::overlay_v4(ips.values()),
         };
         return sink::serve(hal()?, io::stdin(), io::stdout(), options);
     }
-    let report = if let Some(name) = args.check_device {
+    let report = if let Some(name) = args.mode.check_device {
         sink::check_device(&hal()?, &name)
     } else {
-        let secs = args.probe_input.unwrap_or(1);
+        let secs = args.mode.probe_input.unwrap_or(1);
         request_access(REQUEST_TIMEOUT);
         let backend = hal()?;
         eprintln!("microphone access: {:?}", backend.mic_authorization());
-        sink::probe_input(backend, sink::DEVICE, Duration::from_secs(secs))
+        sink::probe_input(backend, &args.device, Duration::from_secs(secs))
     };
     writeln!(io::stdout(), "{report}")?;
     if report["ok"] != true {
@@ -279,6 +344,66 @@ fn operate(command: Cmd, layout: &Layout) -> io::Result<ExitCode> {
         Cmd::Bench { offline, duration } => {
             return bench(layout, offline, duration).map(done);
         }
+        Cmd::Driver { action } => {
+            let is_tty = io::stdin().is_terminal();
+            match action {
+                DriverAction::Build {
+                    out,
+                    producer_uid,
+                    allow_adhoc,
+                } => {
+                    let bundle = driver::build(
+                        &ops,
+                        &running()?,
+                        out.as_deref(),
+                        producer_uid,
+                        allow_adhoc,
+                    )?;
+                    println!("{}", bundle.display());
+                }
+                DriverAction::Status { json, remote } => {
+                    let cfg = Config::load_optional(&layout.config())?;
+                    let report = driver::status(&ops, cfg.as_ref(), remote.as_deref())?;
+                    if json {
+                        println!("{report}");
+                    } else {
+                        println!("{}", driver::format_status(&report, remote.is_some()));
+                    }
+                }
+                DriverAction::Install {
+                    bundle,
+                    remote,
+                    force,
+                    allow_adhoc,
+                } => {
+                    let cfg = Config::load_optional(&layout.config())?;
+                    driver::install(
+                        &ops,
+                        cfg.as_ref(),
+                        &running()?,
+                        driver::InstallOpts {
+                            bundle,
+                            remote,
+                            force,
+                            allow_adhoc,
+                            is_tty,
+                        },
+                    )?;
+                }
+                DriverAction::ApplyRoot { bundle } => {
+                    driver::apply_root(
+                        &ops,
+                        &bundle,
+                        &driver::ApplyPaths::system(),
+                        &driver::probe_live_hal,
+                    )?;
+                }
+                DriverAction::Uninstall { remote } => {
+                    let cfg = Config::load_optional(&layout.config())?;
+                    driver::uninstall(&ops, cfg.as_ref(), remote.as_deref(), is_tty)?;
+                }
+            }
+        }
         _ => unreachable!("handled by the caller"),
     }
     Ok(ExitCode::SUCCESS)
@@ -341,6 +466,7 @@ fn execute(command: Cmd) -> io::Result<ExitCode> {
         | Cmd::Selftest
         | Cmd::Diag
         | Cmd::Bench { .. }
+        | Cmd::Driver { .. }
         | Cmd::RollbackV1) => return operate(operation, &layout),
     };
     let reply = control::request(&layout.socket(), &request)?;
@@ -368,8 +494,16 @@ mod tests {
             "omnimic devices",
             // The router runs exactly this over SSH.
             "omnimic sink --udp",
+            "omnimic sink --udp --device auto",
+            "omnimic sink --udp --device BlackHole",
+            "omnimic sink --check-device auto",
             "omnimic sink --check-device BlackHole",
             "omnimic sink --probe-input 3",
+            "omnimic driver build --out /tmp/out --producer-uid 501 --allow-adhoc",
+            "omnimic driver status --json --remote all",
+            "omnimic driver install --remote ska --force --allow-adhoc",
+            "omnimic driver apply-root --bundle /tmp/OmniMic.driver",
+            "omnimic driver uninstall --remote all",
             "omnimic deploy --allow-adhoc",
             "omnimic install --allow-adhoc",
             "omnimic rollback-v1",

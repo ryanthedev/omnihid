@@ -1,10 +1,10 @@
 //! `omnimic diag`: check every link of the chain, and say what to do about a broken one.
 use crate::{
     audio::{backend::MicAuthorization, tcc::Requirement},
-    config::Config,
-    control,
+    config::{Config, LocalMode},
+    control, driver,
     ops::{Call, Ops, remote_path, utf8},
-    sink::{DEVICE, DeviceHealth, authorization_name},
+    sink::{AUTO_DEVICE, DeviceHealth, authorization_name},
 };
 use serde_json::Value;
 use std::{
@@ -218,18 +218,24 @@ fn remote_checks(ops: &Ops<'_>, config: &Config, alias: &str, version: &str) -> 
             return vec![Check::fail(name, e.to_string(), next)];
         }
     };
-    let name = format!("{alias} {DEVICE}");
-    let install = format!("install {DEVICE} on {alias}, or restart its coreaudiod");
+    let name = format!("{alias} virtual mic");
+    let install = format!(
+        "install OmniMic.driver (`omnimic driver install --remote {alias}`) or BlackHole 2ch on {alias}, or restart its coreaudiod"
+    );
     let device = match ask(&format!(
         "sink --check-device {}",
-        crate::ops::quote(DEVICE)
+        crate::ops::quote(AUTO_DEVICE)
     )) {
         Err(e) => Check::fail(name, e.to_string(), install),
         Ok(r) if !r.ok() => Check::fail(name, r.explain(), install),
         Ok(r) => match serde_json::from_str::<Value>(r.stdout.trim()) {
             Err(e) => Check::fail(name, format!("unclear report: {e}"), deploy),
             Ok(report) => match DeviceHealth::of(&report) {
-                DeviceHealth::Ready => Check::ok(name, "usable"),
+                DeviceHealth::Ready => {
+                    let backend = report["backend"].as_str().unwrap_or("unknown");
+                    let dev_name = report["name"].as_str().unwrap_or("device");
+                    Check::ok(name, format!("usable ({backend}: {dev_name})"))
+                }
                 DeviceHealth::WrongRate(error) => Check::warn(
                     name,
                     error,
@@ -241,6 +247,45 @@ fn remote_checks(ops: &Ops<'_>, config: &Config, alias: &str, version: &str) -> 
         },
     };
     vec![parity, device]
+}
+fn studio_virtual_mic_check(config: &Config, status: Option<&Value>) -> Check {
+    let name = "studio virtual mic";
+    if config.privacy.local_mode == LocalMode::Off {
+        return Check::ok(name, "disabled (local_mode=off)");
+    }
+    let mode = serde_json::to_value(config.privacy.local_mode)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| "follow".into());
+    match driver::probe_live_hal() {
+        Ok(h) if h.healthy() => {
+            let active = status
+                .and_then(|s| s["local_active"].as_bool())
+                .map_or("unknown", |b| if b { "true" } else { "false" });
+            Check::ok(
+                name,
+                format!(
+                    "OmniMic_UID live (48 kHz, 1 in / 0 out, clients {}, mode {mode}, active {active})",
+                    h.driver_clients
+                ),
+            )
+        }
+        Ok(h) if h.live && h.poisoned => Check::fail(
+            name,
+            "OmniMic.driver is poisoned",
+            "run omnimic driver install --force",
+        ),
+        Ok(_) => Check::warn(
+            name,
+            format!("OmniMic.driver not installed or not live (local_mode={mode})"),
+            "run omnimic driver install",
+        ),
+        Err(e) => Check::warn(
+            name,
+            format!("could not probe local HAL: {e}"),
+            "check CoreAudio and run omnimic driver status",
+        ),
+    }
 }
 fn path_check(config: &Config, name: &str, status: Option<&Value>) -> Check {
     let title = format!("{name} UDP");
@@ -349,6 +394,7 @@ pub fn diagnose(ops: &Ops<'_>, running: &Path, own: MicAuthorization) -> Vec<Che
     let Some(config) = config else {
         return checks;
     };
+    checks.push(studio_virtual_mic_check(&config, status.as_ref()));
     checks.push(serial_log_check(Path::new(&config.log_path)));
     if let Some(error) = status.as_ref().and_then(|s| s["slot_log_error"].as_str()) {
         checks.push(Check::fail(

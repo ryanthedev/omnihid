@@ -168,11 +168,16 @@ impl Control {
             Switching { from, to, .. } => json!({"state":"switching","from":from,"to":to}),
         };
         let s = self.routing.load();
-        let (capture, remotes) = match &self.live {
-            Some(live) => (live.capture_json(), live.remotes_json()),
+        let (capture, remotes, local) = match &self.live {
+            Some(live) => (
+                live.capture_json(),
+                live.remotes_json(),
+                Some(live.local_status()),
+            ),
             None => (
                 json!({"running":false,"input_device":self.config.input_device}),
                 json!({}),
+                None,
             ),
         };
         let connected: Vec<_> = remotes
@@ -182,6 +187,12 @@ impl Control {
             .filter(|(_, r)| r["connected"] == true)
             .map(|(name, _)| name)
             .collect();
+        let driver_installed = local.as_ref().is_some_and(|l| l.driver_installed);
+        let driver_clients = local.as_ref().map_or(0, |l| l.driver_clients);
+        let local_mode = local
+            .as_ref()
+            .map_or(self.config.privacy.local_mode, |l| l.local_mode);
+        let local_active = local.as_ref().is_some_and(|l| l.local_active);
         json!({
         "slot":s.observed_slot,
         "locked":s.locked_slot,
@@ -194,6 +205,10 @@ impl Control {
         "slot_state":state,
         "slot_log_error":self.untracked,
         "ble_connected":self.fsm.ble_connected,
+        "driver_installed":driver_installed,
+        "driver_clients":driver_clients,
+        "local_mode":local_mode,
+        "local_active":local_active,
         "capture":capture,
         "remotes":remotes
         })
@@ -292,6 +307,15 @@ pub fn pretty(status: &Value) -> String {
     if !capture["last_error"].is_null() {
         out += &format!("  last error: {}", text(&capture["last_error"]));
     }
+    if status.get("local_mode").is_some() {
+        out += &format!(
+            "\nlocal mode {}  active {}  driver_installed {}  driver_clients {}",
+            text(&status["local_mode"]),
+            text(&status["local_active"]),
+            text(&status["driver_installed"]),
+            text(&status["driver_clients"]),
+        );
+    }
     for (name, r) in status["remotes"].as_object().into_iter().flatten() {
         let link = if r["connected"] == true { "up" } else { "down" };
         out += &format!("\n{name} (slot {}) {link}", text(&r["slot"]));
@@ -308,6 +332,9 @@ pub fn pretty(status: &Value) -> String {
             ("reconnects", "reconnects"),
         ] {
             out += &format!("  {label} {}", text(&r[key]));
+        }
+        if !r["sink_backend"].is_null() {
+            out += &format!("  backend {}", text(&r["sink_backend"]));
         }
         if !r["last_error"].is_null() {
             out += &format!("  last error: {}", text(&r["last_error"]));

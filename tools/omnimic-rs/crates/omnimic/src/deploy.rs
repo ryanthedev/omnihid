@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     ops::{Call, Input, Ops, quote, remote_path},
-    sink::{DEVICE, DeviceHealth},
+    sink::{AUTO_DEVICE, DEVICE, DeviceHealth},
 };
 use serde_json::Value;
 use std::{fs, io, path::Path, time::Duration};
@@ -18,7 +18,7 @@ fn same_name(a: &str, b: &str) -> bool {
 /// Only the remote knows which paths are the same file, so it is what protects v1's sink.
 fn script(config: &Config, size: u64, version: &str) -> String {
     let dest = remote_path(&config.remote_bin);
-    let (version, device) = (quote(version), quote(DEVICE));
+    let (version, device) = (quote(version), quote(AUTO_DEVICE));
     let legacy: Vec<_> = [Some(V1_SINK), config.remote_sink.as_deref()]
         .into_iter()
         .flatten()
@@ -90,8 +90,12 @@ pub fn deploy(ops: &Ops<'_>, config: &Config, binary: &Path, allow_adhoc: bool) 
                 let report = |line: &str| serde_json::from_str::<Value>(line).ok();
                 let report = reply.stdout.lines().rev().find_map(report);
                 if let Some(DeviceHealth::WrongRate(e)) = report.as_ref().map(DeviceHealth::of) {
+                    let dev_name = report
+                        .as_ref()
+                        .and_then(|r| r["name"].as_str())
+                        .unwrap_or(DEVICE);
                     ops.say(format!(
-                        "{alias}: WARNING: {DEVICE}: {e}. The sink corrects this when it starts"
+                        "{alias}: WARNING: {dev_name}: {e}. The sink corrects this when it starts"
                     ));
                 }
             }

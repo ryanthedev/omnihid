@@ -1,14 +1,18 @@
-//! Remote end: authenticated UDP audio in, BlackHole out.
+//! Remote end: authenticated UDP audio in, OmniMic.driver or BlackHole out.
 use crate::{
     audio::{
         backend::{
-            AudioBackend, BackendError, Clock, Direction, MicAuthorization, PullSource, event,
+            AudioBackend, BackendError, Clock, DeviceId, DeviceInfo, Direction, MicAuthorization,
+            PullSource, RingDriverStatus, event,
         },
         capture::capture_channel,
-        hal::MachClock,
-        playback::{PlaybackIo, PlaybackShared, open_sink},
-        rt::{Qos, set_qos},
-        supervisor::{CaptureConfig, DeviceSelector, State, Supervisor, resolve_output},
+        hal::{HalBackend, MachClock},
+        playback::{BufferMut, PlaybackIo, PlaybackShared, open_sink},
+        rt::{Qos, set_qos, set_time_constraint},
+        supervisor::{
+            CaptureConfig, DeviceSelector, ResolveError, State, Supervisor, resolve_input_by_uid,
+            resolve_output,
+        },
     },
     dsp::{BLOCK, FrameFlags, resample::Resampler},
     net::{Discover, Endpoint, Waker, Wakeup, candidates, now_ms, refresh, wait, waker},
@@ -20,9 +24,13 @@ use crate::{
         telemetry::PLAYING,
     },
 };
+use omnimic_ring::{
+    OMNIMIC_NAME, OMNIMIC_UID, PROP_RING_SELECTOR, PROP_STATUS_SELECTOR, RingWriter,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::{Value, json};
 use std::{
+    any::Any,
     fs::{File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -33,11 +41,277 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+pub const AUTO_DEVICE: &str = "auto";
 pub const DEVICE: &str = "BlackHole 2ch";
+const SHM_BLOCK: usize = 240;
+const SHM_PERIOD_NS: u64 = 5_000_000;
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
+const ATTACH_RETRY_WINDOW: Duration = Duration::from_millis(500);
+
+/// Custom HAL property bridge for `OmniMic.driver` (`'omrg'` and `'omst'`).
+pub trait RingDriverBridge {
+    fn attach_ring(&self, id: DeviceId, name: &str) -> Result<(), BackendError>;
+    fn driver_status(&self, id: DeviceId) -> Result<RingDriverStatus, BackendError>;
+}
+impl RingDriverBridge for HalBackend {
+    fn attach_ring(&self, id: DeviceId, name: &str) -> Result<(), BackendError> {
+        self.set_string_property(id, PROP_RING_SELECTOR, name)
+    }
+    fn driver_status(&self, id: DeviceId) -> Result<RingDriverStatus, BackendError> {
+        self.get_status_plist(id, PROP_STATUS_SELECTOR)
+    }
+}
+pub(crate) fn hal_bridge<B: 'static>(backend: &B) -> Option<&dyn RingDriverBridge> {
+    (backend as &dyn Any)
+        .downcast_ref::<HalBackend>()
+        .map(|h| h as &dyn RingDriverBridge)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkBackendKind {
+    ShmDriver,
+    HalPlayback,
+}
+impl SinkBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ShmDriver => "shm_driver",
+            Self::HalPlayback => "hal_playback",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedTarget {
+    ShmDriver(DeviceInfo),
+    HalPlayback(DeviceInfo),
+}
+impl ResolvedTarget {
+    pub(crate) fn device(&self) -> &DeviceInfo {
+        match self {
+            Self::ShmDriver(d) | Self::HalPlayback(d) => d,
+        }
+    }
+    pub(crate) fn kind(&self) -> SinkBackendKind {
+        match self {
+            Self::ShmDriver(_) => SinkBackendKind::ShmDriver,
+            Self::HalPlayback(_) => SinkBackendKind::HalPlayback,
+        }
+    }
+}
+
+/// Resolve `OmniMic_UID` when it is live and input-only (`output_channels == 0`).
+pub(crate) fn find_omnimic_driver<B: AudioBackend>(backend: &B) -> Option<DeviceInfo> {
+    resolve_input_by_uid(backend, OMNIMIC_UID)
+        .ok()
+        .filter(|d| d.output_channels == 0 && d.input_channels > 0)
+}
+
+/// Resolve `--device`: `"auto"` prefers live `OmniMic_UID` (`output_channels == 0`),
+/// falling back to `BlackHole 2ch`, and failing if neither exists (never speakers).
+pub(crate) fn resolve_sink_target<B: AudioBackend>(
+    backend: &B,
+    name: &str,
+) -> Result<ResolvedTarget, ResolveError> {
+    if name == AUTO_DEVICE {
+        if let Some(driver) = find_omnimic_driver(backend) {
+            return Ok(ResolvedTarget::ShmDriver(driver));
+        }
+        return resolve_output(backend, &DeviceSelector::Name(DEVICE.into()))
+            .map(ResolvedTarget::HalPlayback);
+    }
+    if name == OMNIMIC_NAME || name == OMNIMIC_UID {
+        return find_omnimic_driver(backend)
+            .map(ResolvedTarget::ShmDriver)
+            .ok_or_else(|| ResolveError::Missing(DeviceSelector::Uid(OMNIMIC_UID.into())));
+    }
+    resolve_output(backend, &DeviceSelector::Name(name.into())).map(ResolvedTarget::HalPlayback)
+}
+
+/// Create a `RingWriter`, attach it to `OmniMic.driver` via `'omrg'`, wait for `'omst'`
+/// `session_id` confirmation, and `shm_unlink()` the name.
+pub(crate) fn attach_ring_writer(
+    bridge: &dyn RingDriverBridge,
+    device_id: DeviceId,
+    initial_route_gen: u32,
+    clock: &impl Clock,
+) -> io::Result<RingWriter> {
+    let mut writer = RingWriter::create().map_err(io::Error::other)?;
+    writer.set_fence(initial_route_gen, false);
+    writer.write_samples(&[], clock.continuous_ns());
+
+    let retry_until = Instant::now() + ATTACH_RETRY_WINDOW;
+    loop {
+        match bridge.attach_ring(device_id, writer.name()) {
+            Ok(()) => break,
+            Err(BackendError::Os(_)) if Instant::now() < retry_until => {
+                // Previous producer's anti-hijack freshness window (250ms) may still be expiring.
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "failed to attach shm ring to OmniMic.driver: {e}"
+                )));
+            }
+        }
+    }
+
+    let deadline = Instant::now() + ATTACH_TIMEOUT;
+    loop {
+        match bridge.driver_status(device_id) {
+            Ok(status) if status.poisoned => {
+                return Err(io::Error::other("OmniMic.driver is poisoned"));
+            }
+            Ok(status) if status.attached && status.session_id == writer.session_id() => {
+                break;
+            }
+            Ok(_) if Instant::now() < deadline => {
+                writer.write_samples(&[], clock.continuous_ns());
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(status) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "OmniMic.driver did not confirm session {} (got session {}, attached {})",
+                        writer.session_id(),
+                        status.session_id,
+                        status.attached
+                    ),
+                ));
+            }
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "failed to read OmniMic.driver status: {e}"
+                )));
+            }
+        }
+    }
+
+    writer.unlink().map_err(io::Error::other)?;
+    Ok(writer)
+}
+
+/// Time-constrained pump thread that pulls 240/480-sample blocks from `PlaybackIo`
+/// and writes them into `OmniMic.driver`'s shared-memory ring.
+pub struct ShmFeeder {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<Box<PlaybackIo>>,
+}
+impl ShmFeeder {
+    fn start(
+        mut writer: RingWriter,
+        mut io: Box<PlaybackIo>,
+        shared: Arc<Shared>,
+        initial_fence: u64,
+    ) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("shm-feeder".into())
+            .spawn(move || {
+                let ms = Duration::from_millis;
+                let _ = set_qos(Qos::UserInteractive)
+                    .and_then(|()| set_time_constraint(ms(5), ms(1), ms(4)));
+                let clock = MachClock::new();
+                let mut buf = [0.0_f32; BLOCK];
+                let mut last_fence = initial_fence;
+                let mut next_ns = clock.now_ns();
+                while !stopped.load(Ordering::Relaxed) {
+                    let now = clock.now_ns();
+                    if now < next_ns {
+                        thread::sleep(Duration::from_nanos(next_ns - now));
+                    }
+                    let now = clock.now_ns();
+                    let behind_ns = now.saturating_sub(next_ns);
+                    // Pull 240 samples (5 ms) normally, or 480 samples (10 ms) if one tick behind.
+                    let frames = if behind_ns >= SHM_PERIOD_NS {
+                        BLOCK
+                    } else {
+                        SHM_BLOCK
+                    };
+                    let step_ns = if frames == BLOCK {
+                        SHM_PERIOD_NS * 2
+                    } else {
+                        SHM_PERIOD_NS
+                    };
+                    if behind_ns > SHM_PERIOD_NS * 4 {
+                        next_ns = now + SHM_PERIOD_NS;
+                    } else {
+                        next_ns += step_ns;
+                    }
+
+                    // Update fence_pos + fence BEFORE render so old samples cannot leak.
+                    let fence_word = shared.fence.load(Ordering::Acquire);
+                    if fence_word != last_fence {
+                        last_fence = fence_word;
+                        let (route_gen, active) = unpack(fence_word);
+                        writer.set_fence(route_gen, active != 0);
+                    }
+
+                    io.render(&mut [BufferMut {
+                        data: &mut buf[..frames],
+                        channels: 1,
+                    }]);
+                    writer.write_samples(&buf[..frames], clock.continuous_ns());
+                }
+                let (route_gen, _) = unpack(last_fence);
+                writer.set_fence(route_gen.saturating_add(1), false);
+                io
+            })?;
+        Ok(Self { stop, handle })
+    }
+    pub fn stop(self) -> Box<PlaybackIo> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.join().expect("shm-feeder thread panicked")
+    }
+}
+
+/// Active output backend for a running sink.
+pub enum SinkOutput<P> {
+    ShmDriver {
+        device_id: DeviceId,
+        device_uid: String,
+        feeder: ShmFeeder,
+    },
+    HalPlayback {
+        device_id: DeviceId,
+        device_uid: String,
+        stream: P,
+    },
+}
+impl<P> SinkOutput<P> {
+    fn device_id(&self) -> DeviceId {
+        match self {
+            Self::ShmDriver { device_id, .. } | Self::HalPlayback { device_id, .. } => *device_id,
+        }
+    }
+    fn device_uid(&self) -> &str {
+        match self {
+            Self::ShmDriver { device_uid, .. } | Self::HalPlayback { device_uid, .. } => device_uid,
+        }
+    }
+    fn kind(&self) -> SinkBackendKind {
+        match self {
+            Self::ShmDriver { .. } => SinkBackendKind::ShmDriver,
+            Self::HalPlayback { .. } => SinkBackendKind::HalPlayback,
+        }
+    }
+    fn close<B: AudioBackend<Playback = P>>(self, backend: &mut B) -> Box<PlaybackIo> {
+        match self {
+            Self::ShmDriver { feeder, .. } => feeder.stop(),
+            Self::HalPlayback { stream, .. } => backend.close_playback(stream),
+        }
+    }
+}
 /// Age at which received audio is no longer played. The Studio relies on a sink that lost
 /// its media being silent after `SILENCE_LEASE_MS`, which is a little longer.
 const EXPIRY_US: u64 = 250_000;
@@ -682,8 +956,19 @@ fn announce(clock: &impl Clock, output: &mut impl Write, ready: &Message) -> io:
 }
 
 /// Serve one Studio connection over `input` and `output`. Returns `Ok` when it closes.
-pub fn serve<B: AudioBackend>(
+pub fn serve<B: AudioBackend + 'static>(
+    backend: B,
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+    options: Options,
+) -> io::Result<()> {
+    serve_with_driver(backend, None, input, output, options)
+}
+
+/// Serve one Studio connection with an optional explicit [`RingDriverBridge`] (for tests).
+pub fn serve_with_driver<B: AudioBackend + 'static>(
     mut backend: B,
+    explicit_bridge: Option<&dyn RingDriverBridge>,
     mut input: impl Read + Send + 'static,
     mut output: impl Write + Send + 'static,
     options: Options,
@@ -697,8 +982,7 @@ pub fn serve<B: AudioBackend>(
     } = options;
     // Fail before the handshake when the device is missing. The default output, which
     // would play the microphone aloud, is never a substitute.
-    let device =
-        resolve_output(&backend, &DeviceSelector::Name(device)).map_err(io::Error::other)?;
+    let target = resolve_sink_target(&backend, &device).map_err(io::Error::other)?;
     let mut endpoints = Vec::new();
     refresh(&mut endpoints, &discover, &overlay)?;
     write_frame(
@@ -766,10 +1050,43 @@ pub fn serve<B: AudioBackend>(
     let (packets, consumer) = RingBuffer::new(RING);
     let shared = Arc::new(Shared::default());
     shared.raise(route_gen, false);
+    let initial_fence = shared.fence.load(Ordering::Acquire);
     let clock = MachClock::new();
     let source = Playout::new(path, consumer, Arc::clone(&shared), clock);
     let (io, playback) = PlaybackIo::new(Box::new(source));
-    let stream = open_sink(&mut backend, &device.uid, io).map_err(|(e, _)| io::Error::other(e))?;
+
+    let sink_output: SinkOutput<B::Playback> = match target {
+        ResolvedTarget::ShmDriver(device) => {
+            backend
+                .check_format(device.id, Direction::Input)
+                .map_err(io::Error::other)?;
+            let bridge = explicit_bridge
+                .or_else(|| hal_bridge(&backend))
+                .ok_or_else(|| {
+                    io::Error::other("HAL driver bridge is unavailable for OmniMic_UID")
+                })?;
+            let writer = attach_ring_writer(bridge, device.id, route_gen, &clock)?;
+            let feeder = ShmFeeder::start(writer, io, Arc::clone(&shared), initial_fence)?;
+            SinkOutput::ShmDriver {
+                device_id: device.id,
+                device_uid: device.uid,
+                feeder,
+            }
+        }
+        ResolvedTarget::HalPlayback(device) => {
+            let stream =
+                open_sink(&mut backend, &device.uid, io).map_err(|(e, _)| io::Error::other(e))?;
+            SinkOutput::HalPlayback {
+                device_id: device.id,
+                device_uid: device.uid,
+                stream,
+            }
+        }
+    };
+    let device_id = sink_output.device_id();
+    let device_uid = sink_output.device_uid().to_owned();
+    let backend_kind = sink_output.kind();
+
     let result = (|| {
         let until = Instant::now() + RENDER_WAIT;
         while playback.callbacks() < 2 {
@@ -782,7 +1099,7 @@ pub fn serve<B: AudioBackend>(
             thread::sleep(Duration::from_millis(5));
         }
         let ready = Message::Ready {
-            device_uid: device.uid.clone(),
+            device_uid: device_uid.clone(),
             render_callbacks: playback.callbacks(),
         };
         let drained = announce(&clock, &mut output, &ready)?;
@@ -810,8 +1127,17 @@ pub fn serve<B: AudioBackend>(
             let receiver = scope.spawn(move || receiving.run(&inbox, &wakeup, stop));
             let mut health = Ok(());
             let mut watch = (playback.callbacks(), Instant::now());
+            let bridge = explicit_bridge.or_else(|| hal_bridge(&backend));
             while !receiver.is_finished() {
-                health = healthy(&backend, device.id, &device.uid, &playback, &mut watch);
+                health = healthy(
+                    &backend,
+                    bridge,
+                    backend_kind,
+                    device_id,
+                    &device_uid,
+                    &playback,
+                    &mut watch,
+                );
                 if health.is_err() {
                     break;
                 }
@@ -821,12 +1147,14 @@ pub fn serve<B: AudioBackend>(
             health.and(receiver.join().expect("receiver thread panicked"))
         })
     })();
-    backend.close_playback(stream);
+    sink_output.close(&mut backend);
     result
 }
 /// Exit on any device trouble. The Studio reconnects, which starts over cleanly.
 fn healthy<B: AudioBackend>(
     backend: &B,
+    bridge: Option<&dyn RingDriverBridge>,
+    kind: SinkBackendKind,
     id: u32,
     uid: &str,
     playback: &PlaybackShared,
@@ -848,29 +1176,91 @@ fn healthy<B: AudioBackend>(
         return Err(io::Error::other("output device disappeared"));
     }
     if events & (event::NOMINAL_RATE | event::STREAM_CONFIG) != 0 {
+        let direction = match kind {
+            SinkBackendKind::ShmDriver => Direction::Input,
+            SinkBackendKind::HalPlayback => Direction::Output,
+        };
         backend
-            .check_format(id, Direction::Output)
+            .check_format(id, direction)
             .map_err(io::Error::other)?;
+    }
+    if kind == SinkBackendKind::ShmDriver
+        && let Some(bridge) = bridge
+        && let Ok(status) = bridge.driver_status(id)
+        && status.poisoned
+    {
+        return Err(io::Error::other("OmniMic.driver is poisoned"));
     }
     Ok(())
 }
 
 /// Describe the output that `omnimic sink` would use. It is `ok` if the sink could open it.
-pub fn check_device<B: AudioBackend>(backend: &B, name: &str) -> Value {
-    let device = match resolve_output(backend, &DeviceSelector::Name(name.into())) {
-        Ok(device) => device,
-        Err(e) => return json!({"ok": false, "name": name, "error": e.to_string()}),
+pub fn check_device<B: AudioBackend + 'static>(backend: &B, name: &str) -> Value {
+    check_device_with(backend, hal_bridge(backend), name)
+}
+
+/// Like [`check_device`], with an optional explicit [`RingDriverBridge`] for tests.
+pub fn check_device_with<B: AudioBackend>(
+    backend: &B,
+    bridge: Option<&dyn RingDriverBridge>,
+    name: &str,
+) -> Value {
+    let target = match resolve_sink_target(backend, name) {
+        Ok(target) => target,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "name": name,
+                "backend": Value::Null,
+                "output_channels": 0,
+                "driver_clients": Value::Null,
+                "error": e.to_string(),
+            });
+        }
     };
-    let error = backend.check_format(device.id, Direction::Output).err();
-    // Opening the sink corrects a wrong rate, but nothing else.
-    let recoverable = matches!(error, Some(BackendError::Rate(_)));
+    let kind = target.kind();
+    let device = target.device();
+    let direction = match kind {
+        SinkBackendKind::ShmDriver => Direction::Input,
+        SinkBackendKind::HalPlayback => Direction::Output,
+    };
+    let mut error = backend
+        .check_format(device.id, direction)
+        .err()
+        .map(|e| e.to_string());
+    // Opening a HalPlayback sink corrects a wrong rate, but nothing else.
+    let recoverable = kind == SinkBackendKind::HalPlayback
+        && matches!(
+            backend.check_format(device.id, direction),
+            Err(BackendError::Rate(_))
+        );
+    let mut driver_clients = None;
+    if kind == SinkBackendKind::ShmDriver
+        && let Some(bridge) = bridge
+    {
+        match bridge.driver_status(device.id) {
+            Ok(status) => {
+                driver_clients = Some(status.client_count);
+                if status.poisoned && error.is_none() {
+                    error = Some("OmniMic.driver is poisoned".into());
+                }
+            }
+            Err(e) => {
+                if error.is_none() {
+                    error = Some(format!("driver status unreadable: {e}"));
+                }
+            }
+        }
+    }
     json!({
         "ok": error.is_none() || recoverable,
+        "backend": kind.as_str(),
         "name": device.name,
         "uid": device.uid,
         "output_channels": device.output_channels,
+        "driver_clients": driver_clients,
         "sample_rate": device.sample_rate,
-        "format_error": error.map(|e| e.to_string()),
+        "format_error": error,
         "recoverable": recoverable,
     })
 }
@@ -906,11 +1296,23 @@ pub fn authorization_name(status: MicAuthorization) -> &'static str {
     }
 }
 /// Record the loopback device's input, as a meeting app would, and measure it.
+/// When `name` is `"auto"`, records `OmniMic` if live (`OmniMic_UID`), else `BlackHole 2ch`.
 pub fn probe_input<B: AudioBackend>(backend: B, name: &str, duration: Duration) -> Value {
     let authorization = authorization_name(backend.mic_authorization());
+    let (selector, label) = if name == AUTO_DEVICE {
+        if find_omnimic_driver(&backend).is_some() {
+            (DeviceSelector::Uid(OMNIMIC_UID.into()), OMNIMIC_NAME)
+        } else {
+            (DeviceSelector::Name(DEVICE.into()), DEVICE)
+        }
+    } else if name == OMNIMIC_UID {
+        (DeviceSelector::Uid(OMNIMIC_UID.into()), OMNIMIC_NAME)
+    } else {
+        (DeviceSelector::Name(name.into()), name)
+    };
     let (io, mut reader, shared) = capture_channel();
     let config = CaptureConfig {
-        input: Some(DeviceSelector::Name(name.into())),
+        input: Some(selector),
         allow_virtual_input: true,
     };
     let clock = MachClock::new();
@@ -943,7 +1345,7 @@ pub fn probe_input<B: AudioBackend>(backend: B, name: &str, duration: Duration) 
     };
     json!({
         "ok": started && samples > 0 && supervisor.stats().faults == 0,
-        "device": name,
+        "device": label,
         "authorization": authorization,
         "rms": rms,
         "peak": peak,
@@ -1580,5 +1982,112 @@ mod tests {
         // This waits, because a process that another test is spawning right now may hold a
         // copy of the descriptor until it executes.
         acquire(&path).unwrap();
+    }
+
+    struct MockBridge {
+        status: RingDriverStatus,
+    }
+    impl RingDriverBridge for MockBridge {
+        fn attach_ring(&self, _: DeviceId, _: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn driver_status(&self, _: DeviceId) -> Result<RingDriverStatus, BackendError> {
+            Ok(self.status)
+        }
+    }
+
+    fn omnimic_device(id: DeviceId) -> DeviceInfo {
+        DeviceInfo {
+            id,
+            uid: OMNIMIC_UID.into(),
+            name: OMNIMIC_NAME.into(),
+            transport: crate::audio::backend::Transport::Virtual,
+            input_channels: 1,
+            output_channels: 0,
+            sample_rate: 48_000.,
+        }
+    }
+    fn blackhole_device(id: DeviceId) -> DeviceInfo {
+        DeviceInfo {
+            id,
+            uid: "BlackHole2ch_UID".into(),
+            name: DEVICE.into(),
+            transport: crate::audio::backend::Transport::Virtual,
+            input_channels: 2,
+            output_channels: 2,
+            sample_rate: 48_000.,
+        }
+    }
+    fn speakers_device(id: DeviceId) -> DeviceInfo {
+        DeviceInfo {
+            id,
+            uid: "BuiltInSpeakerDevice".into(),
+            name: "Mac Studio Speakers".into(),
+            transport: crate::audio::backend::Transport::BuiltIn,
+            input_channels: 0,
+            output_channels: 2,
+            sample_rate: 48_000.,
+        }
+    }
+
+    #[test]
+    fn check_device_auto_prefers_omnimic_then_blackhole_and_never_speakers() {
+        use crate::audio::backend::FakeBackend;
+        let bridge = MockBridge {
+            status: RingDriverStatus {
+                session_id: 42,
+                closes: 0,
+                reopens: 0,
+                version: 1,
+                poisoned: false,
+                client_count: 3,
+                attached: true,
+            },
+        };
+
+        // Both OmniMic and BlackHole present -> auto selects shm_driver.
+        let both = FakeBackend::new(
+            vec![omnimic_device(1), blackhole_device(2), speakers_device(3)],
+            None,
+        );
+        let report = check_device_with(&both, Some(&bridge), AUTO_DEVICE);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["backend"], "shm_driver");
+        assert_eq!(report["uid"], OMNIMIC_UID);
+        assert_eq!(report["output_channels"], 0);
+        assert_eq!(report["driver_clients"], 3);
+
+        // Explicit BlackHole override still selects hal_playback even when OmniMic is present.
+        let explicit = check_device_with(&both, Some(&bridge), DEVICE);
+        assert_eq!(explicit["ok"], true, "{explicit}");
+        assert_eq!(explicit["backend"], "hal_playback");
+        assert_eq!(explicit["uid"], "BlackHole2ch_UID");
+        assert_eq!(explicit["output_channels"], 2);
+        assert!(explicit["driver_clients"].is_null());
+
+        // Only BlackHole + Speakers -> auto falls back to hal_playback (BlackHole 2ch).
+        let bh_only = FakeBackend::new(vec![blackhole_device(2), speakers_device(3)], None);
+        let fallback = check_device_with(&bh_only, Some(&bridge), AUTO_DEVICE);
+        assert_eq!(fallback["ok"], true, "{fallback}");
+        assert_eq!(fallback["backend"], "hal_playback");
+        assert_eq!(fallback["uid"], "BlackHole2ch_UID");
+        assert_eq!(fallback["output_channels"], 2);
+
+        // Only Speakers -> auto fails (never opens speakers).
+        let speakers_only = FakeBackend::new(vec![speakers_device(3)], None);
+        let missing = check_device_with(&speakers_only, Some(&bridge), AUTO_DEVICE);
+        assert_eq!(missing["ok"], false, "{missing}");
+        assert!(missing["backend"].is_null());
+
+        // Poisoned OmniMic.driver -> ok is false.
+        let poisoned_bridge = MockBridge {
+            status: RingDriverStatus {
+                poisoned: true,
+                ..bridge.status
+            },
+        };
+        let poisoned = check_device_with(&both, Some(&poisoned_bridge), AUTO_DEVICE);
+        assert_eq!(poisoned["ok"], false, "{poisoned}");
+        assert_eq!(poisoned["backend"], "shm_driver");
     }
 }

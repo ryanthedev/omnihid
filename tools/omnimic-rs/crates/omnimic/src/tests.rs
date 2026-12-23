@@ -30,6 +30,9 @@ fn invalid_config() {
         r#""slots":{"4":{"name":"x","ssh":null}}"#,
         r#""slots":{"1":{"name":"a","ssh":null},"0":{"name":"a","ssh":"a"}}"#,
         r#""input_device":"bLaCkHoLe 2ch""#,
+        r#""input_device":"OmniMic""#,
+        r#""input_device":"OMNIMIC virtual""#,
+        r#""privacy":{"local_mode":"invalid"}"#,
         r#""network":{"x":1}"#,
         r#""privacy":{"reboot_mute_policy":"off"}"#,
         r#""logging":{"max_files":0}"#,
@@ -484,4 +487,45 @@ fn only_a_missing_config_is_optional() {
     assert!(Config::load_optional(&path).unwrap().is_none());
     fs::write(&path, "{").unwrap();
     assert!(Config::load_optional(&path).is_err());
+}
+#[test]
+fn local_mode_defaults_to_follow_and_parses_all_variants() {
+    let default_cfg: Config = serde_json::from_str("{}").unwrap();
+    assert_eq!(default_cfg.privacy.local_mode, LocalMode::Follow);
+    for (raw, expected) in [
+        ("follow", LocalMode::Follow),
+        ("always", LocalMode::Always),
+        ("off", LocalMode::Off),
+    ] {
+        let cfg: Config =
+            serde_json::from_str(&format!(r#"{{"privacy":{{"local_mode":"{raw}"}}}}"#)).unwrap();
+        assert_eq!(cfg.privacy.local_mode, expected);
+    }
+}
+#[test]
+fn status_includes_driver_local_and_sink_backend_fields() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.privacy.local_mode = LocalMode::Always;
+    let control = Control::new(cfg, dir.path().join("state.json")).unwrap();
+    let status = control.status();
+    assert_eq!(status["driver_installed"], false);
+    assert_eq!(status["driver_clients"], 0);
+    assert_eq!(status["local_mode"], "always");
+    assert_eq!(status["local_active"], false);
+
+    let with_backend = serde_json::json!({
+        "slot": 1, "locked": null, "effective_target": 1, "muted": false, "route_gen": 3,
+        "driver_installed": true, "driver_clients": 2, "local_mode": "follow", "local_active": true,
+        "capture": {"state": "running", "input_device": "PodMic USB", "rms_dbfs": -18.0,
+                    "peak_dbfs": -5.0, "frozen_resets": 0, "last_error": null},
+        "remotes": {"ska": {"slot": 0, "connected": true, "sink_backend": "shm_driver",
+                    "path_kind": "lan", "route_ip": "192.168.1.9", "rtt_ms": 1.2, "last_error": null}},
+    });
+    let text = pretty(&with_backend);
+    assert!(
+        text.contains("local mode follow  active true  driver_installed true  driver_clients 2"),
+        "{text}"
+    );
+    assert!(text.contains("backend shm_driver"), "{text}");
 }

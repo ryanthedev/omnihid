@@ -1,27 +1,30 @@
 //! `omnimic run`: follow the active slot and send the microphone only there.
 use crate::{
     audio::{
-        backend::{AudioBackend, Clock, MicAuthorization},
+        backend::{AudioBackend, Clock, Direction, MicAuthorization, event},
         capture::{CaptureReader, CaptureShared, capture_channel},
-        hal::MachClock,
+        hal::{HalBackend, MachClock},
         rt::{Qos, set_qos, set_time_constraint},
         supervisor::{CaptureConfig, DeviceSelector, State, Stats, Supervisor},
     },
-    config::Config,
+    config::{Config, LocalMode},
     control::{Control, answer, bind},
     dsp::{
         BLOCK, Frame, FrameFlags, RATE,
         dither::Dither,
         meter::Meter,
         pipeline::{Pipeline, Settings},
+        resample::Resampler,
     },
     log_tail::LogTail,
     logger::Logger,
     net::{Discover, Waker, overlay_v4, waker},
-    state::Routing,
+    sink::{RingDriverBridge, attach_ring_writer, find_omnimic_driver},
+    state::{Routing, Snapshot},
     transport::{Launch, Log, Pcm, REKEY_AFTER_MS, Remote, RoundTrips, Transport, lock},
 };
-use rtrb::{Producer, RingBuffer};
+use omnimic_ring::{OMNIMIC_UID, RingWriter};
+use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -30,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -46,6 +49,51 @@ const FRAME_NS: u64 = 10_000_000;
 const RING: usize = 16;
 /// RMS 0.177, as v1's selftest expects.
 const TONE_PEAK: f64 = 0.25;
+/// Local shm pump block size: 5 ms at 48 kHz.
+const LOCAL_BLOCK: usize = 240;
+const LOCAL_PERIOD_NS: u64 = 5_000_000;
+/// Target FIFO depth for Studio's local Resampler (12.5 ms, within 10-15 ms).
+const LOCAL_TARGET_SAMPLES: usize = 600;
+const LOCAL_FIFO_CAP: usize = 4096;
+const LOCAL_MAX_FILL: usize = 1920;
+
+/// Whether Studio's local virtual mic should be active under `mode`.
+pub fn local_is_active(mode: LocalMode, local_slot: Option<u8>, route: Snapshot) -> bool {
+    match mode {
+        LocalMode::Off => false,
+        LocalMode::Always => !route.muted,
+        LocalMode::Follow => {
+            !route.muted && local_slot.is_some() && route.effective_target == local_slot
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalStatus {
+    pub driver_installed: bool,
+    pub driver_clients: u32,
+    pub local_mode: LocalMode,
+    pub local_active: bool,
+    pub local_route_gen: u32,
+}
+
+#[derive(Default)]
+struct LocalEnergy {
+    samples: AtomicU64,
+    power: AtomicU64,
+}
+impl LocalEnergy {
+    fn record(&self, pcm: &[f32]) {
+        let p: f64 = pcm.iter().map(|x| f64::from(*x).powi(2)).sum();
+        let total = f64::from_bits(self.power.load(Ordering::Relaxed)) + p;
+        self.power.store(total.to_bits(), Ordering::Relaxed);
+        self.samples.fetch_add(pcm.len() as u64, Ordering::Release);
+    }
+    fn snapshot(&self) -> (f64, u64) {
+        let samples = self.samples.load(Ordering::Acquire);
+        (f64::from_bits(self.power.load(Ordering::Relaxed)), samples)
+    }
+}
 
 #[derive(Default)]
 struct CaptureStatus {
@@ -62,6 +110,8 @@ pub struct Live {
     /// Level after processing, which is what remotes receive.
     output: Meter,
     remotes: Vec<Arc<Remote>>,
+    local: Mutex<LocalStatus>,
+    local_energy: LocalEnergy,
 }
 fn dbfs(level: f32) -> f64 {
     (20. * f64::from(level).log10()).max(-120.)
@@ -100,12 +150,19 @@ impl Live {
             "last_error": capture.stats.last_error,
         })
     }
+    pub fn local_status(&self) -> LocalStatus {
+        lock(&self.local).clone()
+    }
+    pub fn local_energy(&self) -> (f64, u64) {
+        self.local_energy.snapshot()
+    }
     pub fn remotes_json(&self) -> Value {
         let one = |r: &Arc<Remote>| {
             let s = r.status();
             let value = json!({
                 "slot": r.slot,
                 "connected": s.connected,
+                "sink_backend": s.sink_backend,
                 "route_ip": s.route_ip,
                 "path_kind": s.path_kind,
                 "rtt_ms": s.rtt_ms,
@@ -200,6 +257,7 @@ pub struct Router {
     socket: PathBuf,
     threads: Vec<(String, JoinHandle<()>)>,
     remotes: Vec<Arc<Remote>>,
+    live: Arc<Live>,
     _lock: File,
 }
 impl Router {
@@ -236,6 +294,12 @@ impl Router {
             config.network.prefer_lan,
         );
         let overlay = overlay_v4(overlay_ips.values());
+        let local_mode = config.privacy.local_mode;
+        let local_slot: Option<u8> = config
+            .slots
+            .iter()
+            .find(|(_, s)| s.ssh.is_none())
+            .and_then(|(k, _)| k.parse().ok());
         let mut remotes = Vec::new();
         for (key, s) in &config.slots {
             if let Some(alias) = &s.ssh {
@@ -251,6 +315,11 @@ impl Router {
             shared: Arc::clone(&shared),
             output: Meter::new(),
             remotes: all.clone(),
+            local: Mutex::new(LocalStatus {
+                local_mode,
+                ..LocalStatus::default()
+            }),
+            local_energy: LocalEnergy::default(),
         });
 
         let mut control = Control::new(config, dir.join("state.json"))?;
@@ -270,8 +339,31 @@ impl Router {
             socket,
             threads: Vec::new(),
             remotes: all.clone(),
+            live: Arc::clone(&live),
             _lock: lock_file,
         };
+        let (local_output, local_consumer) = if local_mode != LocalMode::Off {
+            let (producer, consumer) = RingBuffer::new(RING);
+            (
+                Some(LocalShmOutput {
+                    local_slot,
+                    mode: local_mode,
+                    ring: producer,
+                }),
+                Some(consumer),
+            )
+        } else {
+            (None, None)
+        };
+        {
+            let routing = Arc::clone(&routing);
+            let live = Arc::clone(&live);
+            let stop = Arc::clone(&stop);
+            let log = Arc::clone(&log);
+            router.spawn("local-shm".into(), move || {
+                run_local_shm(local_mode, local_slot, local_consumer, routing, live, stop, log);
+            })?;
+        }
         let mut outputs = Vec::new();
         for (alias, remote) in remotes {
             let (producer, consumer) = RingBuffer::new(RING);
@@ -356,6 +448,7 @@ impl Router {
             routing,
             live,
             outputs,
+            local_output,
             dither: Dither::new(0x6f6d_6963),
         };
         router.spawn("dsp".into(), move || dsp.run(&stop, &log))?;
@@ -368,6 +461,12 @@ impl Router {
     }
     pub fn remotes(&self) -> &[Arc<Remote>] {
         &self.remotes
+    }
+    pub fn local_status(&self) -> LocalStatus {
+        self.live.local_status()
+    }
+    pub fn local_energy(&self) -> (f64, u64) {
+        self.live.local_energy()
     }
     /// Block until a thread ends, which none should. The caller exits so that launchd
     /// starts a clean router, instead of running on without one of its parts.
@@ -509,6 +608,288 @@ enum Source {
     Capture(Box<Processed>),
     Tone(Tone),
 }
+struct LocalFrame {
+    route_gen: u32,
+    samples: [f32; BLOCK],
+}
+struct LocalShmOutput {
+    local_slot: Option<u8>,
+    mode: LocalMode,
+    ring: Producer<LocalFrame>,
+}
+
+/// Zero-alloc local f32 -> Resampler (10-15 ms target fill) -> RingWriter pump core.
+/// Bridges PodMic USB crystal drift against `mach_absolute_time()` without a jitter buffer
+/// or i16 quantization.
+struct LocalPumpCore {
+    mode: LocalMode,
+    local_slot: Option<u8>,
+    resampler: Resampler,
+    fifo: [f32; LOCAL_FIFO_CAP],
+    fifo_len: usize,
+    primed: bool,
+    last_route_gen: u32,
+    last_active: bool,
+}
+impl LocalPumpCore {
+    fn new(mode: LocalMode, local_slot: Option<u8>, initial_route_gen: u32) -> Self {
+        Self {
+            mode,
+            local_slot,
+            resampler: Resampler::new(),
+            fifo: [0.0; LOCAL_FIFO_CAP],
+            fifo_len: 0,
+            primed: false,
+            last_route_gen: initial_route_gen,
+            last_active: false,
+        }
+    }
+    fn step(
+        &mut self,
+        consumer: &mut Consumer<LocalFrame>,
+        writer: &mut RingWriter,
+        route: Snapshot,
+        now_continuous_ns: u64,
+        energy: Option<&LocalEnergy>,
+    ) -> bool {
+        let active = local_is_active(self.mode, self.local_slot, route);
+        if route.route_gen != self.last_route_gen || active != self.last_active {
+            self.fifo_len = 0;
+            self.resampler.reset();
+            self.primed = false;
+            // Immediately set active=0 and bump fence_pos + fence on mute / route_gen change.
+            writer.set_fence(route.route_gen, false);
+            if active {
+                writer.set_fence(route.route_gen, true);
+            }
+            self.last_route_gen = route.route_gen;
+            self.last_active = active;
+        }
+        while let Ok(frame) = consumer.pop() {
+            if !active || frame.route_gen != route.route_gen {
+                continue;
+            }
+            if self.fifo_len + BLOCK > LOCAL_MAX_FILL {
+                let drop_n = (self.fifo_len + BLOCK).saturating_sub(LOCAL_MAX_FILL);
+                let drop_n = drop_n.min(self.fifo_len);
+                self.fifo.copy_within(drop_n..self.fifo_len, 0);
+                self.fifo_len -= drop_n;
+            }
+            self.fifo[self.fifo_len..self.fifo_len + BLOCK].copy_from_slice(&frame.samples);
+            self.fifo_len += BLOCK;
+        }
+        let mut out = [0.0_f32; LOCAL_BLOCK];
+        if active {
+            if !self.primed && self.fifo_len >= BLOCK {
+                self.primed = true;
+            }
+            if self.primed {
+                let error = self.fifo_len as f64 - LOCAL_TARGET_SAMPLES as f64;
+                let ppm = (error * 0.5).clamp(-500.0, 500.0);
+                self.resampler.drift().set_ppm(ppm);
+                let progress = self
+                    .resampler
+                    .process(&self.fifo[..self.fifo_len], &mut out);
+                if progress.read > 0 {
+                    self.fifo.copy_within(progress.read..self.fifo_len, 0);
+                    self.fifo_len -= progress.read;
+                }
+                if progress.written < LOCAL_BLOCK {
+                    out[progress.written..].fill(0.0);
+                    self.primed = false;
+                }
+                writer.write_samples(&out, now_continuous_ns);
+            } else {
+                writer.write_samples(&[], now_continuous_ns);
+            }
+        } else {
+            writer.write_samples(&[], now_continuous_ns);
+        }
+        if let Some(energy) = energy {
+            energy.record(&out);
+        }
+        active
+    }
+    fn shutdown(&mut self, writer: &mut RingWriter) {
+        self.fifo_len = 0;
+        self.resampler.reset();
+        self.primed = false;
+        self.last_active = false;
+        writer.set_fence(self.last_route_gen.saturating_add(1), false);
+    }
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
+/// Manages Studio's local `OmniMic.driver` attachment and pump loop, surviving dynamic
+/// driver load/unload and `coreaudiod` restarts without crashing the router.
+fn run_local_shm(
+    mode: LocalMode,
+    local_slot: Option<u8>,
+    mut consumer: Option<Consumer<LocalFrame>>,
+    routing: Arc<Routing>,
+    live: Arc<Live>,
+    stop: Arc<AtomicBool>,
+    log: Log,
+) {
+    let mut hal = match HalBackend::new() {
+        Ok(hal) => hal,
+        Err(e) => {
+            log(&format!("local virtual mic HAL unavailable: {e}"));
+            return;
+        }
+    };
+    let clock = MachClock::new();
+    while !stop.load(Ordering::Relaxed) {
+        let events = hal.take_events();
+        if events & event::SERVICE_RESTARTED != 0 {
+            let _ = hal.rebuild_listeners();
+        }
+        if let Some(c) = consumer.as_mut() {
+            while c.pop().is_ok() {}
+        }
+        let Some(dev) = find_omnimic_driver(&hal) else {
+            *lock(&live.local) = LocalStatus {
+                driver_installed: false,
+                driver_clients: 0,
+                local_mode: mode,
+                local_active: false,
+                local_route_gen: routing.load().route_gen,
+            };
+            sleep_interruptible(Duration::from_millis(250), &stop);
+            continue;
+        };
+        let clients = hal
+            .driver_status(dev.id)
+            .map(|s| s.client_count)
+            .unwrap_or(0);
+        if mode == LocalMode::Off {
+            *lock(&live.local) = LocalStatus {
+                driver_installed: true,
+                driver_clients: clients,
+                local_mode: mode,
+                local_active: false,
+                local_route_gen: routing.load().route_gen,
+            };
+            sleep_interruptible(Duration::from_millis(500), &stop);
+            continue;
+        }
+        if let Err(e) = hal.check_format(dev.id, Direction::Input) {
+            log(&format!("Studio OmniMic.driver format error: {e}"));
+            sleep_interruptible(Duration::from_millis(500), &stop);
+            continue;
+        }
+        let initial_gen = routing.load().route_gen;
+        let mut writer = match attach_ring_writer(&hal, dev.id, initial_gen, &clock) {
+            Ok(writer) => writer,
+            Err(e) => {
+                log(&format!("Studio local virtual mic attach failed: {e}"));
+                *lock(&live.local) = LocalStatus {
+                    driver_installed: true,
+                    driver_clients: clients,
+                    local_mode: mode,
+                    local_active: false,
+                    local_route_gen: initial_gen,
+                };
+                sleep_interruptible(Duration::from_millis(500), &stop);
+                continue;
+            }
+        };
+        log("Studio local virtual mic attached to OmniMic");
+        let ms = Duration::from_millis;
+        let _ = set_qos(Qos::UserInteractive)
+            .and_then(|()| set_time_constraint(ms(5), ms(1), ms(4)));
+
+        let mut core = LocalPumpCore::new(mode, local_slot, initial_gen);
+        let Some(c) = consumer.as_mut() else {
+            core.shutdown(&mut writer);
+            break;
+        };
+        let mut next_ns = clock.now_ns();
+        let mut last_poll = Instant::now();
+        let mut driver_clients = clients;
+        while !stop.load(Ordering::Relaxed) {
+            let now = clock.now_ns();
+            if now < next_ns {
+                thread::sleep(Duration::from_nanos(next_ns - now));
+            }
+            let now = clock.now_ns();
+            if now > next_ns + LOCAL_PERIOD_NS * 4 {
+                next_ns = now + LOCAL_PERIOD_NS;
+            } else {
+                next_ns += LOCAL_PERIOD_NS;
+            }
+            let route = routing.load();
+            let active = core.step(
+                c,
+                &mut writer,
+                route,
+                clock.continuous_ns(),
+                Some(&live.local_energy),
+            );
+            let ev = hal.take_events();
+            if ev != 0 || last_poll.elapsed() >= Duration::from_millis(200) {
+                last_poll = Instant::now();
+                let mut detached = ev & event::SERVICE_RESTARTED != 0;
+                if !detached {
+                    match hal.device_by_uid(OMNIMIC_UID) {
+                        Ok(Some(id)) if id == dev.id => {}
+                        _ => detached = true,
+                    }
+                }
+                if !detached {
+                    match hal.driver_status(dev.id) {
+                        Ok(status)
+                            if !status.poisoned
+                                && status.attached
+                                && status.session_id == writer.session_id() =>
+                        {
+                            driver_clients = status.client_count;
+                        }
+                        _ => detached = true,
+                    }
+                }
+                if detached {
+                    log("Studio local virtual mic detached (driver unloaded or restarted)");
+                    core.shutdown(&mut writer);
+                    if ev & event::SERVICE_RESTARTED != 0 {
+                        let _ = hal.rebuild_listeners();
+                    }
+                    *lock(&live.local) = LocalStatus {
+                        driver_installed: false,
+                        driver_clients: 0,
+                        local_mode: mode,
+                        local_active: false,
+                        local_route_gen: route.route_gen,
+                    };
+                    break;
+                }
+                *lock(&live.local) = LocalStatus {
+                    driver_installed: true,
+                    driver_clients,
+                    local_mode: mode,
+                    local_active: active,
+                    local_route_gen: route.route_gen,
+                };
+            } else {
+                let mut st = lock(&live.local);
+                st.driver_installed = true;
+                st.local_active = active;
+                st.local_route_gen = route.route_gen;
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            core.shutdown(&mut writer);
+        }
+    }
+}
+
 struct Output {
     slot: u8,
     ring: Producer<Pcm>,
@@ -521,6 +902,7 @@ struct Dsp {
     routing: Arc<Routing>,
     live: Arc<Live>,
     outputs: Vec<Output>,
+    local_output: Option<LocalShmOutput>,
     dither: Dither,
 }
 impl Dsp {
@@ -555,20 +937,29 @@ impl Dsp {
         };
         self.live.output.update(&frame.pcm, limiting);
         let route = self.routing.load();
-        if route.route_gen == frame.route_gen
-            && let Some(target) = route.effective_target
-            && let Some(output) = self.outputs.iter_mut().find(|o| o.slot == target)
-        {
-            let mut samples = [0; BLOCK];
-            self.dither.process(&frame.pcm, &mut samples);
-            // A full ring means that the remote is offline, where stale audio is useless.
-            let _ = output.ring.push(Pcm {
-                route_gen: frame.route_gen,
-                captured_ns,
-                timestamp: frame.seq * BLOCK as u64,
-                samples,
-            });
-            output.waker.wake();
+        if route.route_gen == frame.route_gen {
+            if let Some(local) = &mut self.local_output
+                && local_is_active(local.mode, local.local_slot, route)
+            {
+                let _ = local.ring.push(LocalFrame {
+                    route_gen: frame.route_gen,
+                    samples: frame.pcm,
+                });
+            }
+            if let Some(target) = route.effective_target
+                && let Some(output) = self.outputs.iter_mut().find(|o| o.slot == target)
+            {
+                let mut samples = [0; BLOCK];
+                self.dither.process(&frame.pcm, &mut samples);
+                // A full ring means that the remote is offline, where stale audio is useless.
+                let _ = output.ring.push(Pcm {
+                    route_gen: frame.route_gen,
+                    captured_ns,
+                    timestamp: frame.seq * BLOCK as u64,
+                    samples,
+                });
+                output.waker.wake();
+            }
         }
         true
     }
@@ -627,8 +1018,11 @@ mod tests {
                 shared,
                 output: Meter::new(),
                 remotes: vec![],
+                local: Mutex::default(),
+                local_energy: LocalEnergy::default(),
             }),
             outputs: outputs.into(),
+            local_output: None,
             dither: Dither::new(1),
         };
         (io, dsp, routing, consumers)
@@ -746,5 +1140,78 @@ mod tests {
             assert!(Instant::now() < deadline, "the lock was never released");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn local_mode_gating_rules() {
+        let routing = Routing::new(false);
+        // Active on local slot 1.
+        routing.publish(Some(1), None, false, false, true);
+        let on_local = routing.load();
+        assert!(local_is_active(LocalMode::Follow, Some(1), on_local));
+        assert!(local_is_active(LocalMode::Always, Some(1), on_local));
+        assert!(!local_is_active(LocalMode::Off, Some(1), on_local));
+
+        // Active on remote slot 0.
+        routing.publish(Some(0), None, false, false, true);
+        let on_remote = routing.load();
+        assert!(!local_is_active(LocalMode::Follow, Some(1), on_remote));
+        assert!(local_is_active(LocalMode::Always, Some(1), on_remote));
+        assert!(!local_is_active(LocalMode::Off, Some(1), on_remote));
+
+        // Muted -> inactive in all modes.
+        routing.publish(Some(1), None, true, false, false);
+        let muted = routing.load();
+        assert!(!local_is_active(LocalMode::Follow, Some(1), muted));
+        assert!(!local_is_active(LocalMode::Always, Some(1), muted));
+        assert!(!local_is_active(LocalMode::Off, Some(1), muted));
+    }
+
+    #[test]
+    fn local_pump_core_fences_immediately_on_mute_route_change_and_shutdown() {
+        let (mut writer, reader) = omnimic_ring::heap_ring_for_test(7);
+        let (mut prod, mut cons) = RingBuffer::new(RING);
+        let routing = Routing::new(false);
+        routing.publish(Some(1), None, false, false, true);
+        let route = routing.load();
+        let mut core = LocalPumpCore::new(LocalMode::Follow, Some(1), 0);
+        let energy = LocalEnergy::default();
+
+        // Push two f32 frames and step: audio should flow through Resampler into RingWriter.
+        for _ in 0..2 {
+            prod.push(LocalFrame {
+                route_gen: route.route_gen,
+                samples: [0.25_f32; BLOCK],
+            })
+            .unwrap();
+        }
+        assert!(core.step(
+            &mut cons,
+            &mut writer,
+            route,
+            1_000_000,
+            Some(&energy),
+        ));
+        assert_eq!(reader.fence(), (route.route_gen, true));
+        assert!(writer.write_pos() >= LOCAL_BLOCK as u64);
+        let (power, samples) = energy.snapshot();
+        assert!(samples >= LOCAL_BLOCK as u64 && power > 0.0);
+
+        // Mute -> immediately sets active = false and bumps fence_pos + fence.
+        routing.publish(Some(1), None, true, false, false);
+        let muted = routing.load();
+        assert!(!core.step(
+            &mut cons,
+            &mut writer,
+            muted,
+            2_000_000,
+            Some(&energy),
+        ));
+        assert_eq!(reader.fence(), (muted.route_gen, false));
+
+        // Shutdown -> bumps generation with active = false.
+        core.shutdown(&mut writer);
+        let (gen_after, active_after) = reader.fence();
+        assert!(!active_after && gen_after > muted.route_gen);
     }
 }

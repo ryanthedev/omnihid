@@ -294,10 +294,20 @@ impl Ops<'_> {
     }
     /// The Developer ID to sign with. `None` is an ad-hoc signature, which only an explicit
     /// `allow_adhoc` permits, and only when there is no Developer ID.
-    fn identity(&self, allow_adhoc: bool) -> io::Result<Option<Identity>> {
+    pub fn identity(&self, allow_adhoc: bool) -> io::Result<Option<Identity>> {
+        self.identity_for(allow_adhoc, None)
+    }
+    /// Like [`Ops::identity`], preferring a Developer ID whose name contains `team_id` when set.
+    pub fn identity_for(
+        &self,
+        allow_adhoc: bool,
+        team_id: Option<&str>,
+    ) -> io::Result<Option<Identity>> {
         let args = ["find-identity", "-v", "-p", "codesigning"];
         let listed = self.check(&Call::new("/usr/bin/security", args))?.stdout;
-        let found = developer_id(&listed);
+        let found = team_id
+            .and_then(|team| developer_id_for_team(&listed, team))
+            .or_else(|| developer_id(&listed));
         if found.is_none() && !allow_adhoc {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -356,10 +366,19 @@ pub struct Identity {
 }
 /// The first Developer ID in the output of `security find-identity`.
 pub fn developer_id(listed: &str) -> Option<Identity> {
+    developer_id_matching(listed, |_| true)
+}
+/// The first Developer ID matching `team_id` (e.g. `"L766335HP7"`).
+pub fn developer_id_for_team(listed: &str, team_id: &str) -> Option<Identity> {
+    let needle = format!("({team_id})");
+    developer_id_matching(listed, |name| name.contains(&needle))
+}
+fn developer_id_matching(listed: &str, pred: impl Fn(&str) -> bool) -> Option<Identity> {
     listed.lines().find_map(|line| {
         let (head, name) = line.trim().strip_suffix('"')?.split_once('"')?;
         let hash = head.split_whitespace().last()?;
         (name.starts_with("Developer ID Application: ")
+            && pred(name)
             && hash.len() == 40
             && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| Identity {
@@ -367,6 +386,15 @@ pub fn developer_id(listed: &str) -> Option<Identity> {
             name: name.into(),
         })
     })
+}
+/// Locate the cargo workspace root from a binary inside `target/`.
+pub fn workspace_root(running: &Path) -> Option<PathBuf> {
+    running
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == "target"))
+        .and_then(Path::parent)
+        .filter(|root| root.join("Cargo.toml").exists())
+        .map(PathBuf::from)
 }
 pub fn utf8(path: &Path) -> io::Result<&str> {
     path.to_str()
