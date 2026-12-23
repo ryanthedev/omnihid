@@ -34,10 +34,7 @@ const VERIFY_POLL: Duration = Duration::from_millis(150);
 
 /// Render `Info.plist` from `Info.plist.template`, substituting version and producer UID.
 pub fn render_info_plist(template: &str, version: &str, producer_uid: u32) -> io::Result<String> {
-    if version.is_empty()
-        || version.contains('<')
-        || version.contains('>')
-        || version.contains('&')
+    if version.is_empty() || version.contains('<') || version.contains('>') || version.contains('&')
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -142,13 +139,18 @@ pub fn bundle_sha256(bundle: &Path) -> io::Result<String> {
 
 fn find_workspace(running: &Path) -> io::Result<PathBuf> {
     if let Some(root) = workspace_root(running)
-        && root.join("crates/omnimic-driver/Info.plist.template").exists()
+        && root
+            .join("crates/omnimic-driver/Info.plist.template")
+            .exists()
     {
         return Ok(root);
     }
     if let Ok(cwd) = std::env::current_dir() {
         for dir in cwd.ancestors() {
-            if dir.join("crates/omnimic-driver/Info.plist.template").exists() {
+            if dir
+                .join("crates/omnimic-driver/Info.plist.template")
+                .exists()
+            {
                 return Ok(dir.to_path_buf());
             }
             let nested = dir.join("tools/omnimic-rs");
@@ -261,9 +263,7 @@ pub fn assemble_and_sign(
             ]
         }
         None => {
-            ops.say(
-                "WARNING: --allow-adhoc: signing OmniMic.driver ad hoc without Developer ID.",
-            );
+            ops.say("WARNING: --allow-adhoc: signing OmniMic.driver ad hoc without Developer ID.");
             vec![
                 "--force",
                 "--timestamp=none",
@@ -363,22 +363,32 @@ pub fn local_status(
     } else {
         (None, None)
     };
-    let (hal_live, hal_healthy, in_ch, out_ch, rate, clients, attached, session_id, poisoned, hal_err) =
-        match hal {
-            Ok(h) => (
-                h.live,
-                h.healthy(),
-                h.input_channels,
-                h.output_channels,
-                h.sample_rate,
-                h.driver_clients,
-                h.attached,
-                h.session_id,
-                h.poisoned,
-                None,
-            ),
-            Err(e) => (false, false, 0, 0, 0.0, 0, false, 0, false, Some(e)),
-        };
+    let (
+        hal_live,
+        hal_healthy,
+        in_ch,
+        out_ch,
+        rate,
+        clients,
+        attached,
+        session_id,
+        poisoned,
+        hal_err,
+    ) = match hal {
+        Ok(h) => (
+            h.live,
+            h.healthy(),
+            h.input_channels,
+            h.output_channels,
+            h.sample_rate,
+            h.driver_clients,
+            h.attached,
+            h.session_id,
+            h.poisoned,
+            None,
+        ),
+        Err(e) => (false, false, 0, 0, 0.0, 0, false, 0, false, Some(e)),
+    };
     json!({
         "installed": installed,
         "bundle_path": bundle_path.display().to_string(),
@@ -402,10 +412,10 @@ fn read_plist_fields(ops: &Ops<'_>, plist: &Path) -> (Option<String>, Option<u64
     let Ok(path_str) = utf8(plist) else {
         return (None, None);
     };
-    let Ok(reply) = ops
-        .runner
-        .run(&Call::new("/usr/bin/plutil", ["-convert", "json", "-o", "-", path_str]))
-    else {
+    let Ok(reply) = ops.runner.run(&Call::new(
+        "/usr/bin/plutil",
+        ["-convert", "json", "-o", "-", path_str],
+    )) else {
         return (None, None);
     };
     if !reply.ok() {
@@ -429,7 +439,9 @@ fn resolve_remote_aliases(config: &Config, target: &str) -> io::Result<Vec<Strin
         aliases.sort();
         aliases.dedup();
         if aliases.is_empty() {
-            return Err(io::Error::other("no remote slots configured in config.json"));
+            return Err(io::Error::other(
+                "no remote slots configured in config.json",
+            ));
         }
         return Ok(aliases);
     }
@@ -450,13 +462,13 @@ fn resolve_remote_aliases(config: &Config, target: &str) -> io::Result<Vec<Strin
 }
 
 /// `omnimic driver status [--json] [--remote <alias|all>]`
-pub fn status(
-    ops: &Ops<'_>,
-    config: Option<&Config>,
-    remote: Option<&str>,
-) -> io::Result<Value> {
+pub fn status(ops: &Ops<'_>, config: Option<&Config>, remote: Option<&str>) -> io::Result<Value> {
     let Some(remote) = remote else {
-        return Ok(local_status(ops, Path::new(INSTALLED_BUNDLE), probe_live_hal()));
+        return Ok(local_status(
+            ops,
+            Path::new(INSTALLED_BUNDLE),
+            probe_live_hal(),
+        ));
     };
     let config = config.ok_or_else(|| {
         io::Error::new(
@@ -474,9 +486,9 @@ pub fn status(
             Duration::from_secs(20),
         );
         let entry = match ops.runner.run(&call) {
-            Ok(r) if r.ok() => serde_json::from_str::<Value>(r.stdout.trim()).unwrap_or_else(|e| {
-                json!({"ok": false, "error": format!("invalid json from {alias}: {e}")})
-            }),
+            Ok(r) if r.ok() => serde_json::from_str::<Value>(r.stdout.trim()).unwrap_or_else(
+                |e| json!({"ok": false, "error": format!("invalid json from {alias}: {e}")}),
+            ),
             Ok(r) => json!({"ok": false, "error": r.explain()}),
             Err(e) => json!({"ok": false, "error": e.to_string()}),
         };
@@ -553,11 +565,7 @@ fn run_interactive(program: &str, args: &[String]) -> io::Result<()> {
 
 /// Probe `sudo -n true` locally; run via `sudo -n` if permitted, interactive `sudo` if TTY,
 /// or fail immediately with the exact runnable command if headless.
-pub fn run_local_sudo(
-    ops: &Ops<'_>,
-    sudo_args: &[String],
-    is_tty: bool,
-) -> io::Result<()> {
+pub fn run_local_sudo(ops: &Ops<'_>, sudo_args: &[String], is_tty: bool) -> io::Result<()> {
     let exact = format!(
         "sudo {}",
         sudo_args
@@ -566,7 +574,9 @@ pub fn run_local_sudo(
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let probe = ops.runner.run(&Call::new("/usr/bin/sudo", ["-n", "true"]))?;
+    let probe = ops
+        .runner
+        .run(&Call::new("/usr/bin/sudo", ["-n", "true"]))?;
     if probe.ok() {
         let mut args = vec!["-n".to_owned()];
         args.extend(sudo_args.iter().cloned());
@@ -581,9 +591,7 @@ pub fn run_local_sudo(
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!(
-            "sudo requires a password in non-interactive mode. Run interactively:\n  {exact}"
-        ),
+        format!("sudo requires a password in non-interactive mode. Run interactively:\n  {exact}"),
     ))
 }
 
@@ -595,7 +603,11 @@ pub fn run_remote_sudo(
     remote_cmd: &str,
     is_tty: bool,
 ) -> io::Result<()> {
-    let exact = format!("ssh -t {} {}", quote(alias), quote(&format!("sudo {remote_cmd}")));
+    let exact = format!(
+        "ssh -t {} {}",
+        quote(alias),
+        quote(&format!("sudo {remote_cmd}"))
+    );
     let probe = ops.runner.run(&Call::ssh(
         alias,
         "sudo -n true".into(),
@@ -662,7 +674,13 @@ pub fn install_local(
         Some(path) => path.clone(),
         None => {
             _tmp_dir = tempfile::tempdir()?;
-            build(ops, running, Some(_tmp_dir.path()), Some(ops.layout.uid), opts.allow_adhoc)?
+            build(
+                ops,
+                running,
+                Some(_tmp_dir.path()),
+                Some(ops.layout.uid),
+                opts.allow_adhoc,
+            )?
         }
     };
     let candidate_sha = bundle_sha256(&bundle)?;
@@ -700,11 +718,8 @@ fn install_remote(
     let mut failed = Vec::new();
     for alias in aliases {
         let result = (|| -> io::Result<()> {
-            let uid_reply = ops.check(&Call::ssh(
-                &alias,
-                "id -u".into(),
-                Duration::from_secs(15),
-            ))?;
+            let uid_reply =
+                ops.check(&Call::ssh(&alias, "id -u".into(), Duration::from_secs(15)))?;
             let remote_uid: u32 = uid_reply.stdout.trim().parse().map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -717,7 +732,13 @@ fn install_remote(
                 Some(path) => path.clone(),
                 None => {
                     _tmp_dir = tempfile::tempdir()?;
-                    build(ops, running, Some(_tmp_dir.path()), Some(remote_uid), opts.allow_adhoc)?
+                    build(
+                        ops,
+                        running,
+                        Some(_tmp_dir.path()),
+                        Some(remote_uid),
+                        opts.allow_adhoc,
+                    )?
                 }
             };
             let candidate_sha = bundle_sha256(&bundle)?;
@@ -769,10 +790,7 @@ fn install_remote(
             ops.check(&upload)?;
 
             let remote_bundle = format!("{remote_stage}/{}", file_name.to_string_lossy());
-            let apply_cmd = format!(
-                "{bin} driver apply-root --bundle {}",
-                quote(&remote_bundle)
-            );
+            let apply_cmd = format!("{bin} driver apply-root --bundle {}", quote(&remote_bundle));
             run_remote_sudo(ops, &alias, &apply_cmd, opts.is_tty)?;
             let _ = ops.runner.run(&Call::ssh(
                 &alias,
@@ -882,7 +900,10 @@ pub fn apply_root(
     if !candidate.join(plist_rel).is_file() || !candidate.join(exec_rel).is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{} is not a valid OmniMic.driver bundle", candidate.display()),
+            format!(
+                "{} is not a valid OmniMic.driver bundle",
+                candidate.display()
+            ),
         ));
     }
 
@@ -968,12 +989,17 @@ pub fn apply_root(
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("driver verification failed after {:?}: {last_reason}", paths.verify_timeout),
+            format!(
+                "driver verification failed after {:?}: {last_reason}",
+                paths.verify_timeout
+            ),
         ))
     })();
 
     if let Err(err) = verify {
-        ops.say(format!("apply-root verification failed ({err}); rolling back"));
+        ops.say(format!(
+            "apply-root verification failed ({err}); rolling back"
+        ));
         let _ = fs::remove_dir_all(&paths.hal_bundle);
         if had_previous && backup_bundle.exists() {
             let _ = fs::rename(&backup_bundle, &paths.hal_bundle);
@@ -1179,7 +1205,9 @@ mod tests {
             if call.program == "/usr/bin/sudo" && call.args == ["-n", "true"] {
                 return Ok(fail_reply(1, "sudo: a password is required"));
             }
-            if call.program == "/usr/bin/ssh" && call.args.last().map(String::as_str) == Some("sudo -n true") {
+            if call.program == "/usr/bin/ssh"
+                && call.args.last().map(String::as_str) == Some("sudo -n true")
+            {
                 return Ok(fail_reply(1, "sudo: a password is required"));
             }
             panic!("unexpected call in non-tty sudo test: {call:?}");
@@ -1210,7 +1238,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(local_err.kind(), io::ErrorKind::PermissionDenied);
         let msg = local_err.to_string();
-        assert!(msg.contains("sudo '/usr/local/bin/omnimic' 'driver' 'apply-root'"), "{msg}");
+        assert!(
+            msg.contains("sudo '/usr/local/bin/omnimic' 'driver' 'apply-root'"),
+            "{msg}"
+        );
 
         let remote_err = run_remote_sudo(
             &ops,
@@ -1261,8 +1292,8 @@ mod tests {
         };
 
         // Fail HAL verification -> must auto-rollback to old-driver.
-        let err = apply_root(&ops, &candidate, &paths, &|| Err("driver missing".into()))
-            .unwrap_err();
+        let err =
+            apply_root(&ops, &candidate, &paths, &|| Err("driver missing".into())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(
             fs::read(installed.join("Contents/MacOS/OmniMic")).unwrap(),
@@ -1288,7 +1319,12 @@ mod tests {
             b"new-driver"
         );
         assert_eq!(
-            fs::read(paths.backup_dir.join("OmniMic.driver/Contents/MacOS/OmniMic")).unwrap(),
+            fs::read(
+                paths
+                    .backup_dir
+                    .join("OmniMic.driver/Contents/MacOS/OmniMic")
+            )
+            .unwrap(),
             b"old-driver"
         );
     }

@@ -361,7 +361,15 @@ impl Router {
             let stop = Arc::clone(&stop);
             let log = Arc::clone(&log);
             router.spawn("local-shm".into(), move || {
-                run_local_shm(local_mode, local_slot, local_consumer, routing, live, stop, log);
+                run_local_shm(
+                    local_mode,
+                    local_slot,
+                    local_consumer,
+                    routing,
+                    live,
+                    stop,
+                    log,
+                );
             })?;
         }
         let mut outputs = Vec::new();
@@ -803,8 +811,8 @@ fn run_local_shm(
         };
         log("Studio local virtual mic attached to OmniMic");
         let ms = Duration::from_millis;
-        let _ = set_qos(Qos::UserInteractive)
-            .and_then(|()| set_time_constraint(ms(5), ms(1), ms(4)));
+        let _ =
+            set_qos(Qos::UserInteractive).and_then(|()| set_time_constraint(ms(5), ms(1), ms(4)));
 
         let mut core = LocalPumpCore::new(mode, local_slot, initial_gen);
         let Some(c) = consumer.as_mut() else {
@@ -1185,13 +1193,7 @@ mod tests {
             })
             .unwrap();
         }
-        assert!(core.step(
-            &mut cons,
-            &mut writer,
-            route,
-            1_000_000,
-            Some(&energy),
-        ));
+        assert!(core.step(&mut cons, &mut writer, route, 1_000_000, Some(&energy),));
         assert_eq!(reader.fence(), (route.route_gen, true));
         assert!(writer.write_pos() >= LOCAL_BLOCK as u64);
         let (power, samples) = energy.snapshot();
@@ -1200,13 +1202,7 @@ mod tests {
         // Mute -> immediately sets active = false and bumps fence_pos + fence.
         routing.publish(Some(1), None, true, false, false);
         let muted = routing.load();
-        assert!(!core.step(
-            &mut cons,
-            &mut writer,
-            muted,
-            2_000_000,
-            Some(&energy),
-        ));
+        assert!(!core.step(&mut cons, &mut writer, muted, 2_000_000, Some(&energy),));
         assert_eq!(reader.fence(), (muted.route_gen, false));
 
         // Shutdown -> bumps generation with active = false.
