@@ -6,9 +6,9 @@ use crate::{
     },
     config::Config,
     ops::{Call, Identity, Input, Ops, quote, remote_path, utf8, workspace_root},
-    sink::{RingDriverBridge, find_omnimic_driver},
+    sink::RingDriverBridge,
 };
-use omnimic_ring::{DRIVER_BUNDLE_ID, RATE};
+use omnimic_ring::{DRIVER_BUNDLE_ID, OMNIMIC_UID, RATE};
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, OsStr},
@@ -314,25 +314,134 @@ fn read_regular_file_at(parent: &OwnedFd, name: &CStr, label: &str) -> io::Resul
     Ok(buf)
 }
 
+/// Snapshot of a bundle's normalized digest and `Info.plist` fields read ONCE through
+/// pinned `openat` (`O_NOFOLLOW | O_NONBLOCK`) + `fstat` bounded readers.
+#[derive(Debug, Clone)]
+pub struct BundleSnapshot {
+    pub sha256: String,
+    pub version: Option<String>,
+    pub producer_uid: Option<u64>,
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Parse top-level `CFBundleShortVersionString` and `OmniMicProducerUID` directly from
+/// bounded XML `Info.plist` bytes without invoking `plutil` on untrusted pathnames.
+fn parse_info_plist_fields(plist_bytes: &[u8]) -> (Option<String>, Option<u64>) {
+    let Ok(xml) = std::str::from_utf8(plist_bytes) else {
+        return (None, None);
+    };
+    let mut version = None;
+    let mut producer_uid = None;
+    let mut dict_depth = 0usize;
+    let mut pending_key: Option<&str> = None;
+    let mut rest = xml;
+
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let Some(end) = after_comment.find("-->") else {
+                break;
+            };
+            rest = &after_comment[end + 3..];
+            continue;
+        }
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let tag = rest[1..close].trim();
+        rest = &rest[close + 1..];
+
+        if tag.starts_with('?') || tag.starts_with('!') {
+            continue;
+        }
+        if tag == "dict" || tag.starts_with("dict ") {
+            if dict_depth == 1 {
+                pending_key = None;
+            }
+            dict_depth += 1;
+            continue;
+        }
+        if tag == "/dict" {
+            dict_depth = dict_depth.saturating_sub(1);
+            if dict_depth == 1 {
+                pending_key = None;
+            }
+            continue;
+        }
+        if dict_depth != 1 {
+            continue;
+        }
+        if tag == "key" {
+            let Some(end) = rest.find("</key>") else {
+                break;
+            };
+            pending_key = Some(rest[..end].trim());
+            rest = &rest[end + "</key>".len()..];
+            continue;
+        }
+        let Some(key) = pending_key.take() else {
+            continue;
+        };
+        if tag == "string" {
+            let Some(end) = rest.find("</string>") else {
+                break;
+            };
+            if key == "CFBundleShortVersionString" {
+                version = Some(unescape_xml(rest[..end].trim()));
+            }
+            rest = &rest[end + "</string>".len()..];
+        } else if tag == "integer" {
+            let Some(end) = rest.find("</integer>") else {
+                break;
+            };
+            if key == "OmniMicProducerUID" {
+                producer_uid = rest[..end].trim().parse::<u64>().ok();
+            }
+            rest = &rest[end + "</integer>".len()..];
+        }
+    }
+
+    (version, producer_uid)
+}
+
+/// Read `Contents/MacOS/OmniMic` and `Contents/Info.plist` ONCE through pinned `openat`
+/// (`O_NOFOLLOW | O_NONBLOCK`) + `fstat` bounded readers, deriving both the normalized
+/// SHA-256 fingerprint and parsed `Info.plist` fields from the same snapshot.
+pub fn read_bounded_bundle_snapshot(bundle: &Path) -> io::Result<BundleSnapshot> {
+    let root_fd = open_dir_pinned(bundle)?;
+    let contents_fd = openat_dir(&root_fd, c"Contents", "Contents")?;
+    let macos_fd = openat_dir(&contents_fd, c"MacOS", "Contents/MacOS")?;
+    let raw_bin = read_regular_file_at(&macos_fd, c"OmniMic", "Contents/MacOS/OmniMic")?;
+    let plist_bytes = read_regular_file_at(&contents_fd, c"Info.plist", "Contents/Info.plist")?;
+
+    let bin = normalize_macho_for_hash(&raw_bin);
+    let mut combined = Vec::with_capacity(bin.len() + plist_bytes.len() + 16);
+    combined.extend_from_slice(&(bin.len() as u64).to_le_bytes());
+    combined.extend_from_slice(&bin);
+    combined.extend_from_slice(&(plist_bytes.len() as u64).to_le_bytes());
+    combined.extend_from_slice(&plist_bytes);
+    let sha256 = sha256_hex(&combined);
+    let (version, producer_uid) = parse_info_plist_fields(&plist_bytes);
+
+    Ok(BundleSnapshot {
+        sha256,
+        version,
+        producer_uid,
+    })
+}
+
 /// Deterministic, signature-independent SHA-256 fingerprint of an `OmniMic.driver` bundle
 /// (normalized Mach-O binary + Info.plist). Re-signing with `--timestamp` yields the same hash.
 /// Uses pinned `openat` + `fstat` readers to avoid path-reopen TOCTOU and FIFO blocking.
 pub fn bundle_sha256(bundle: &Path) -> io::Result<String> {
-    let root_fd = open_dir_pinned(bundle)?;
-    let contents_fd = openat_dir(&root_fd, c"Contents", "Contents")?;
-    let macos_fd = openat_dir(&contents_fd, c"MacOS", "Contents/MacOS")?;
-    let bin = normalize_macho_for_hash(&read_regular_file_at(
-        &macos_fd,
-        c"OmniMic",
-        "Contents/MacOS/OmniMic",
-    )?);
-    let plist = read_regular_file_at(&contents_fd, c"Info.plist", "Contents/Info.plist")?;
-    let mut combined = Vec::with_capacity(bin.len() + plist.len() + 16);
-    combined.extend_from_slice(&(bin.len() as u64).to_le_bytes());
-    combined.extend_from_slice(&bin);
-    combined.extend_from_slice(&(plist.len() as u64).to_le_bytes());
-    combined.extend_from_slice(&plist);
-    Ok(sha256_hex(&combined))
+    read_bounded_bundle_snapshot(bundle).map(|s| s.sha256)
 }
 
 fn find_workspace(running: &Path) -> io::Result<PathBuf> {
@@ -515,9 +624,18 @@ impl HalProbeResult {
 }
 
 /// Probe the live CoreAudio HAL for `OmniMic_UID`.
+/// Distinguishes confirmed absence (`Ok(HalProbeResult { live: false, .. })`) from HAL
+/// enumeration errors (`Err(...)`).
 pub fn probe_live_hal() -> Result<HalProbeResult, String> {
     let hal = HalBackend::new().map_err(|e| e.to_string())?;
-    let Some(dev) = find_omnimic_driver(&hal) else {
+    probe_hal_with(&hal)
+}
+
+fn probe_hal_with<B: AudioBackend + RingDriverBridge>(
+    backend: &B,
+) -> Result<HalProbeResult, String> {
+    let devices = backend.list_devices().map_err(|e| e.to_string())?;
+    let Some(dev) = devices.into_iter().find(|d| d.uid == OMNIMIC_UID) else {
         return Ok(HalProbeResult {
             live: false,
             input_channels: 0,
@@ -529,9 +647,10 @@ pub fn probe_live_hal() -> Result<HalProbeResult, String> {
             poisoned: false,
         });
     };
-    hal.check_format(dev.id, Direction::Input)
+    backend
+        .check_format(dev.id, Direction::Input)
         .map_err(|e| e.to_string())?;
-    let status = hal.driver_status(dev.id).map_err(|e| e.to_string())?;
+    let status = backend.driver_status(dev.id).map_err(|e| e.to_string())?;
     Ok(HalProbeResult {
         live: true,
         input_channels: dev.input_channels,
@@ -545,8 +664,19 @@ pub fn probe_live_hal() -> Result<HalProbeResult, String> {
 }
 
 /// Inspect the installed bundle's signing policy (`developer_id`, `adhoc`, or `invalid`).
+/// Runs `codesign --verify --deep --strict` before inspecting identity metadata (`codesign -dvv`)
+/// so a tampered or invalidly signed bundle never qualifies for idempotent skip.
 fn inspect_bundle_signing(ops: &Ops<'_>, bundle_path: &Path) -> Option<&'static str> {
     let path_str = utf8(bundle_path).ok()?;
+    let Ok(verify) = ops.runner.run(&Call::new(
+        "/usr/bin/codesign",
+        ["--verify", "--deep", "--strict", path_str],
+    )) else {
+        return Some("invalid");
+    };
+    if !verify.ok() {
+        return Some("invalid");
+    }
     let Ok(reply) = ops
         .runner
         .run(&Call::new("/usr/bin/codesign", ["-dvv", path_str]))
@@ -573,21 +703,20 @@ pub fn local_status(
     hal: Result<HalProbeResult, String>,
 ) -> Value {
     let installed = bundle_path.exists();
-    let sha256 = if installed {
-        bundle_sha256(bundle_path).ok()
+    let snapshot = if installed {
+        read_bounded_bundle_snapshot(bundle_path).ok()
     } else {
         None
     };
+    let sha256 = snapshot.as_ref().map(|s| s.sha256.clone());
     let signing = if installed {
         inspect_bundle_signing(ops, bundle_path)
     } else {
         None
     };
-    let (version, producer_uid) = if installed {
-        read_plist_fields(ops, &bundle_path.join("Contents/Info.plist"))
-    } else {
-        (None, None)
-    };
+    let (version, producer_uid) = snapshot
+        .map(|s| (s.version, s.producer_uid))
+        .unwrap_or((None, None));
     let (
         hal_live,
         hal_healthy,
@@ -632,27 +761,6 @@ pub fn local_status(
         "poisoned": poisoned,
         "hal_error": hal_err,
     })
-}
-
-fn read_plist_fields(ops: &Ops<'_>, plist: &Path) -> (Option<String>, Option<u64>) {
-    let Ok(path_str) = utf8(plist) else {
-        return (None, None);
-    };
-    let Ok(reply) = ops.runner.run(&Call::new(
-        "/usr/bin/plutil",
-        ["-convert", "json", "-o", "-", path_str],
-    )) else {
-        return (None, None);
-    };
-    if !reply.ok() {
-        return (None, None);
-    }
-    let Ok(val) = serde_json::from_str::<Value>(&reply.stdout) else {
-        return (None, None);
-    };
-    let version = val["CFBundleShortVersionString"].as_str().map(String::from);
-    let uid = val["OmniMicProducerUID"].as_u64();
-    (version, uid)
 }
 
 fn resolve_remote_aliases(config: &Config, target: &str) -> io::Result<Vec<String>> {
@@ -756,11 +864,13 @@ fn format_one_status(v: &Value) -> String {
     )
 }
 
-/// Whether `installed_status` already matches `candidate_sha256` with a healthy live HAL device
-/// AND satisfies the requested signing policy (`allow_adhoc == false` requires Developer ID).
+/// Whether `installed_status` already matches `candidate_sha256` and `expected_uid` with a
+/// healthy live HAL device AND satisfies the requested signing policy (`allow_adhoc == false`
+/// requires Developer ID).
 pub fn is_idempotent_match(
     installed_status: &Value,
     candidate_sha256: &str,
+    expected_uid: u32,
     allow_adhoc: bool,
 ) -> bool {
     let signing_ok = match installed_status["signing"].as_str() {
@@ -772,6 +882,7 @@ pub fn is_idempotent_match(
         && installed_status["hal_healthy"] == true
         && installed_status["poisoned"] != true
         && installed_status["sha256"].as_str() == Some(candidate_sha256)
+        && installed_status["producer_uid"].as_u64() == Some(u64::from(expected_uid))
         && signing_ok
 }
 
@@ -911,14 +1022,16 @@ pub fn install(
     )
 }
 
-fn validate_bundle_producer_uid(ops: &Ops<'_>, bundle: &Path, expected_uid: u32) -> io::Result<()> {
-    let plist = bundle.join("Contents/Info.plist");
-    let (_, uid) = read_plist_fields(ops, &plist);
-    if uid != Some(u64::from(expected_uid)) {
+fn validate_snapshot_producer_uid(
+    bundle: &Path,
+    producer_uid: Option<u64>,
+    expected_uid: u32,
+) -> io::Result<()> {
+    if producer_uid != Some(u64::from(expected_uid)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "bundle {} has OmniMicProducerUID={uid:?}, but target requires {expected_uid}; \
+                "bundle {} has OmniMicProducerUID={producer_uid:?}, but target requires {expected_uid}; \
                  rebuild with `omnimic driver build --producer-uid {expected_uid}` or omit --bundle",
                 bundle.display()
             ),
@@ -950,6 +1063,127 @@ fn format_install_retry_cmd(running: &Path, remote: Option<&str>, opts: &Install
     parts.join(" ")
 }
 
+fn format_uninstall_retry_cmd(running: &Path, remote: Option<&str>) -> String {
+    let mut parts = vec![
+        quote(&running.display().to_string()),
+        "driver".to_owned(),
+        "uninstall".to_owned(),
+    ];
+    if let Some(alias) = remote {
+        parts.push("--remote".to_owned());
+        parts.push(quote(alias));
+    }
+    parts.join(" ")
+}
+
+/// Build the privileged `sh -c` command passed to `sudo` on a remote host: creates a root-owned
+/// `0700` temp dir (`mktemp -d /tmp/omnimic-root.XXXXXX`, cleaned via `trap ... EXIT`), copies
+/// the staged binary into it, verifies `shasum -a 256 -c` against `expected_sha256` on that
+/// root-owned copy, and runs it with `subcommand_args`.
+fn build_verified_root_exec_cmd(
+    staged_bin: &str,
+    expected_sha256: &str,
+    subcommand_args: &[&str],
+) -> String {
+    const SCRIPT: &str = "set -eu; umask 077; \
+        r=$(/usr/bin/mktemp -d /tmp/omnimic-root.XXXXXX); \
+        trap 'rm -rf \"$r\"' EXIT; \
+        chmod 0700 \"$r\"; \
+        /bin/cp \"$1\" \"$r/omnimic\"; \
+        chmod 0700 \"$r/omnimic\"; \
+        printf '%s  %s\\n' \"$2\" \"$r/omnimic\" | /usr/bin/shasum -a 256 -c - >/dev/null; \
+        shift 2; \
+        \"$r/omnimic\" \"$@\"";
+    let mut parts = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        quote(SCRIPT),
+        "_".to_owned(),
+        quote(staged_bin),
+        quote(expected_sha256),
+    ];
+    for arg in subcommand_args {
+        parts.push(quote(arg));
+    }
+    parts.join(" ")
+}
+
+struct RemoteStage {
+    dir: String,
+    bin: String,
+    bundle: Option<String>,
+}
+
+/// Upload a verified temporary `omnimic` installer (and optional driver bundle) into an exclusive
+/// `0700` staging directory on `alias`, verifying SHA-256 and `--version` with cleanup on failure.
+fn upload_verified_temp_installer(
+    ops: &Ops<'_>,
+    alias: &str,
+    installer_bytes: &[u8],
+    installer_sha: &str,
+    installer_version: &str,
+    bundle: Option<&Path>,
+) -> io::Result<RemoteStage> {
+    let tar_dir = tempfile::tempdir()?;
+    let stage_root = tar_dir.path().join("payload");
+    fs::create_dir_all(&stage_root)?;
+    let staged_bin = stage_root.join("omnimic");
+    fs::write(&staged_bin, installer_bytes)?;
+    fs::set_permissions(&staged_bin, Permissions::from_mode(0o755))?;
+
+    let mut tar_args = vec![
+        "-C".to_owned(),
+        utf8(&stage_root)?.to_owned(),
+        "-cf".to_owned(),
+    ];
+    let tar_path = tar_dir.path().join("driver-payload.tar");
+    tar_args.push(utf8(&tar_path)?.to_owned());
+    tar_args.push("omnimic".to_owned());
+
+    let bundle_file_name = if let Some(bundle_path) = bundle {
+        let name = bundle_path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bundle path has no name"))?
+            .to_string_lossy()
+            .into_owned();
+        stage_bundle_checked(bundle_path, &stage_root.join(&name))?;
+        tar_args.push(name.clone());
+        Some(name)
+    } else {
+        None
+    };
+
+    ops.check(&Call::new("/usr/bin/tar", tar_args))?;
+
+    let upload_cmd = format!(
+        "set -eu; umask 077; \
+         s=$(/usr/bin/mktemp -d /tmp/omnimic-driver.XXXXXXXX); \
+         trap 'rm -rf \"$s\"' EXIT; \
+         chmod 0700 \"$s\" && tar -C \"$s\" -xf - && \
+         chmod 0755 \"$s/omnimic\" && \
+         got_sha=$(/usr/bin/shasum -a 256 \"$s/omnimic\" | awk '{{print $1}}') && \
+         [ \"$got_sha\" = {sha} ] && \
+         got_ver=$(\"$s/omnimic\" --version) && \
+         [ \"$got_ver\" = {ver} ] && \
+         trap - EXIT && printf '%s\\n' \"$s\"",
+        sha = quote(installer_sha),
+        ver = quote(installer_version),
+    );
+    let mut upload = Call::ssh(alias, upload_cmd, Duration::from_secs(60));
+    upload.stdin = Input::File(tar_path);
+    let upload_reply = ops.check(&upload)?;
+    let dir = upload_reply.stdout.trim().to_owned();
+    if !dir.starts_with("/tmp/omnimic-driver.") || dir.chars().any(char::is_whitespace) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{alias}: unexpected remote staging directory {dir:?}"),
+        ));
+    }
+    let bin = format!("{dir}/omnimic");
+    let bundle = bundle_file_name.map(|name| format!("{dir}/{name}"));
+    Ok(RemoteStage { dir, bin, bundle })
+}
+
 pub fn install_local(
     ops: &Ops<'_>,
     running: &Path,
@@ -957,35 +1191,43 @@ pub fn install_local(
     installed_bundle: &Path,
     hal: Result<HalProbeResult, String>,
 ) -> io::Result<()> {
-    if let Some(path) = &opts.bundle {
-        validate_bundle_producer_uid(ops, path, ops.layout.uid)?;
-    } else if !opts.is_tty {
-        // Probe sudo before spending time on cargo build + codesign, and return a
-        // re-runnable command that does not reference a dropped temporary directory.
-        let probe = ops
-            .runner
-            .run(&Call::new("/usr/bin/sudo", ["-n", "true"]))?;
-        if !probe.ok() {
-            let retry = format_install_retry_cmd(running, None, opts);
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "sudo requires a password in non-interactive mode. Run interactively:\n  {retry}"
-                ),
-            ));
+    let prebuilt_snapshot = if let Some(path) = &opts.bundle {
+        let snap = read_bounded_bundle_snapshot(path)?;
+        validate_snapshot_producer_uid(path, snap.producer_uid, ops.layout.uid)?;
+        Some(snap)
+    } else {
+        if !opts.is_tty {
+            // Probe sudo before spending time on cargo build + codesign, and return a
+            // re-runnable command that does not reference a dropped temporary directory.
+            let probe = ops
+                .runner
+                .run(&Call::new("/usr/bin/sudo", ["-n", "true"]))?;
+            if !probe.ok() {
+                let retry = format_install_retry_cmd(running, None, opts);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "sudo requires a password in non-interactive mode. Run interactively:\n  {retry}"
+                    ),
+                ));
+            }
         }
-    }
+        None
+    };
 
-    let bundle = match &opts.bundle {
-        Some(path) => path.clone(),
+    let (bundle, candidate_sha) = match (&opts.bundle, prebuilt_snapshot) {
+        (Some(path), Some(snap)) => (path.clone(), snap.sha256),
         // Build into the workspace's persistent target output directory so the artifact
         // remains on disk if a later step requires an interactive retry.
-        None => build(ops, running, None, Some(ops.layout.uid), opts.allow_adhoc)?,
+        _ => {
+            let built = build(ops, running, None, Some(ops.layout.uid), opts.allow_adhoc)?;
+            let sha = read_bounded_bundle_snapshot(&built)?.sha256;
+            (built, sha)
+        }
     };
-    let candidate_sha = bundle_sha256(&bundle)?;
     if !opts.force {
         let current = local_status(ops, installed_bundle, hal);
-        if is_idempotent_match(&current, &candidate_sha, opts.allow_adhoc) {
+        if is_idempotent_match(&current, &candidate_sha, ops.layout.uid, opts.allow_adhoc) {
             ops.say(format!(
                 "OmniMic.driver is already installed and live ({})",
                 &candidate_sha[..12]
@@ -1036,11 +1278,12 @@ fn install_remote(
 
             let persistent_retry = format_install_retry_cmd(running, Some(&alias), opts);
 
-            // When `--bundle` is already available, validate its UID and check read-only
-            // idempotency BEFORE rejecting headless sudo, so no-op runs never require sudo.
+            // When `--bundle` is already available, read it ONCE via the bounded snapshot helper,
+            // validate its UID from those bytes, and check read-only idempotency BEFORE rejecting
+            // headless sudo, so no-op runs never require sudo.
             let prebuilt_sha = if let Some(path) = &opts.bundle {
-                validate_bundle_producer_uid(ops, path, remote_uid)?;
-                let sha = bundle_sha256(path)?;
+                let snap = read_bounded_bundle_snapshot(path)?;
+                validate_snapshot_producer_uid(path, snap.producer_uid, remote_uid)?;
                 if !opts.force {
                     let st_call = Call::ssh(
                         &alias,
@@ -1050,16 +1293,16 @@ fn install_remote(
                     if let Ok(reply) = ops.runner.run(&st_call)
                         && reply.ok()
                         && let Ok(val) = serde_json::from_str::<Value>(reply.stdout.trim())
-                        && is_idempotent_match(&val, &sha, opts.allow_adhoc)
+                        && is_idempotent_match(&val, &snap.sha256, remote_uid, opts.allow_adhoc)
                     {
                         ops.say(format!(
                             "{alias}: OmniMic.driver already installed and live ({})",
-                            &sha[..12]
+                            &snap.sha256[..12]
                         ));
                         return Ok(());
                     }
                 }
-                Some(sha)
+                Some(snap.sha256)
             } else {
                 None
             };
@@ -1093,71 +1336,23 @@ fn install_remote(
                         Some(remote_uid),
                         opts.allow_adhoc,
                     )?;
-                    let sha = bundle_sha256(&built)?;
+                    let sha = read_bounded_bundle_snapshot(&built)?.sha256;
                     (built, sha)
                 }
             };
 
-            // Stage both the driver bundle and a verified temporary `omnimic` installer binary
-            // so clean machines without `remote_bin` can be provisioned.
-            let tar_dir = tempfile::tempdir()?;
-            let stage_root = tar_dir.path().join("payload");
-            fs::create_dir_all(&stage_root)?;
-            let staged_bin = stage_root.join("omnimic");
-            fs::write(&staged_bin, &installer_bytes)?;
-            fs::set_permissions(&staged_bin, Permissions::from_mode(0o755))?;
-            let file_name = bundle.file_name().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "bundle path has no name")
-            })?;
-            stage_bundle_checked(&bundle, &stage_root.join(file_name))?;
-
-            let tar_path = tar_dir.path().join("driver-payload.tar");
-            ops.check(&Call::new(
-                "/usr/bin/tar",
-                [
-                    "-C",
-                    utf8(&stage_root)?,
-                    "-cf",
-                    utf8(&tar_path)?,
-                    "omnimic",
-                    file_name.to_string_lossy().as_ref(),
-                ],
-            ))?;
-
-            // Create an exclusive private remote temp dir (`mktemp -d`, mode 0700) with an
-            // EXIT trap so upload, extraction, or verification failures always clean up.
-            let upload_cmd = format!(
-                "set -eu; umask 077; \
-                 s=$(/usr/bin/mktemp -d /tmp/omnimic-driver.XXXXXXXX); \
-                 trap 'rm -rf \"$s\"' EXIT; \
-                 chmod 0700 \"$s\" && tar -C \"$s\" -xf - && \
-                 chmod 0755 \"$s/omnimic\" && \
-                 got_sha=$(/usr/bin/shasum -a 256 \"$s/omnimic\" | awk '{{print $1}}') && \
-                 [ \"$got_sha\" = {sha} ] && \
-                 got_ver=$(\"$s/omnimic\" --version) && \
-                 [ \"$got_ver\" = {ver} ] && \
-                 trap - EXIT && printf '%s\\n' \"$s\"",
-                sha = quote(&installer_sha),
-                ver = quote(&installer_version),
-            );
-            let mut upload = Call::ssh(&alias, upload_cmd, Duration::from_secs(60));
-            upload.stdin = Input::File(tar_path);
-            let upload_reply = ops.check(&upload)?;
-            let remote_stage = upload_reply.stdout.trim().to_owned();
-            if !remote_stage.starts_with("/tmp/omnimic-driver.")
-                || remote_stage.chars().any(char::is_whitespace)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{alias}: unexpected remote staging directory {remote_stage:?}"),
-                ));
-            }
-
-            let remote_bin_tmp = format!("{remote_stage}/omnimic");
+            let stage = upload_verified_temp_installer(
+                ops,
+                &alias,
+                &installer_bytes,
+                &installer_sha,
+                &installer_version,
+                Some(&bundle),
+            )?;
             let cleanup = || {
                 let _ = ops.runner.run(&Call::ssh(
                     &alias,
-                    format!("rm -rf {}", quote(&remote_stage)),
+                    format!("rm -rf {}", quote(&stage.dir)),
                     Duration::from_secs(15),
                 ));
             };
@@ -1165,13 +1360,13 @@ fn install_remote(
             if !opts.force {
                 let st_call = Call::ssh(
                     &alias,
-                    format!("{} driver status --json", quote(&remote_bin_tmp)),
+                    format!("{} driver status --json", quote(&stage.bin)),
                     Duration::from_secs(20),
                 );
                 if let Ok(reply) = ops.runner.run(&st_call)
                     && reply.ok()
                     && let Ok(val) = serde_json::from_str::<Value>(reply.stdout.trim())
-                    && is_idempotent_match(&val, &candidate_sha, opts.allow_adhoc)
+                    && is_idempotent_match(&val, &candidate_sha, remote_uid, opts.allow_adhoc)
                 {
                     cleanup();
                     ops.say(format!(
@@ -1182,17 +1377,23 @@ fn install_remote(
                 }
             }
 
-            let remote_bundle = format!("{remote_stage}/{}", file_name.to_string_lossy());
-            let adhoc_flag = if opts.allow_adhoc {
-                " --allow-adhoc"
-            } else {
-                ""
-            };
-            let apply_cmd = format!(
-                "{} driver apply-root --bundle {} --expected-uid {remote_uid}{adhoc_flag}",
-                quote(&remote_bin_tmp),
-                quote(&remote_bundle),
-            );
+            let remote_bundle = stage
+                .bundle
+                .as_deref()
+                .ok_or_else(|| io::Error::other("missing staged remote bundle path"))?;
+            let remote_uid_str = remote_uid.to_string();
+            let mut sub_args = vec![
+                "driver",
+                "apply-root",
+                "--bundle",
+                remote_bundle,
+                "--expected-uid",
+                &remote_uid_str,
+            ];
+            if opts.allow_adhoc {
+                sub_args.push("--allow-adhoc");
+            }
+            let apply_cmd = build_verified_root_exec_cmd(&stage.bin, &installer_sha, &sub_args);
             let apply_res = run_remote_sudo_with_retry(
                 ops,
                 &alias,
@@ -1655,7 +1856,8 @@ pub fn apply_root(
         ["-lint", utf8(&staged_bundle.join(plist_rel))?],
     ))?;
     // Validate OmniMicProducerUID directly on the staged immutable Info.plist before RENAME_SWAP.
-    validate_bundle_producer_uid(ops, &staged_bundle, expected_uid)?;
+    let staged_snap = read_bounded_bundle_snapshot(&staged_bundle)?;
+    validate_snapshot_producer_uid(&staged_bundle, staged_snap.producer_uid, expected_uid)?;
 
     // 2. Atomically install into HAL and preserve any previous bundle in a
     //    transaction-specific backup directory OUTSIDE /Library/Audio/Plug-Ins/HAL/.
@@ -1841,11 +2043,60 @@ pub fn uninstall(
             )
         })?;
         let aliases = resolve_remote_aliases(config, remote)?;
-        let bin = remote_path(&config.remote_bin);
-        let remote_cmd = format!("{bin} driver uninstall-root");
+        let installer_bytes = fs::read(running)?;
+        let installer_sha = sha256_hex(&installer_bytes);
+        let installer_version = ops.version(running)?;
         let mut failed = Vec::new();
         for alias in aliases {
-            if let Err(e) = run_remote_sudo(ops, &alias, &remote_cmd, is_tty) {
+            let result = (|| -> io::Result<()> {
+                let persistent_retry = format_uninstall_retry_cmd(running, Some(&alias));
+                if !is_tty {
+                    let probe = ops.runner.run(&Call::ssh(
+                        &alias,
+                        "sudo -n true".into(),
+                        Duration::from_secs(15),
+                    ))?;
+                    if !probe.ok() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "remote sudo on {alias} requires a password in non-interactive mode. \
+                                 Run interactively:\n  {persistent_retry}"
+                            ),
+                        ));
+                    }
+                }
+                let stage = upload_verified_temp_installer(
+                    ops,
+                    &alias,
+                    &installer_bytes,
+                    &installer_sha,
+                    &installer_version,
+                    None,
+                )?;
+                let cleanup = || {
+                    let _ = ops.runner.run(&Call::ssh(
+                        &alias,
+                        format!("rm -rf {}", quote(&stage.dir)),
+                        Duration::from_secs(15),
+                    ));
+                };
+                let uninstall_cmd = build_verified_root_exec_cmd(
+                    &stage.bin,
+                    &installer_sha,
+                    &["driver", "uninstall-root"],
+                );
+                let res = run_remote_sudo_with_retry(
+                    ops,
+                    &alias,
+                    &uninstall_cmd,
+                    is_tty,
+                    Some(&persistent_retry),
+                );
+                cleanup();
+                res
+            })();
+            if let Err(e) = result {
                 ops.say(format!("{alias}: FAILED: {e}"));
                 failed.push(format!("{alias}: {e}"));
             } else {
@@ -1966,17 +2217,15 @@ mod tests {
         let installed = make_bundle(&hal_dir, "0.1.0", 501, b"driver-bytes");
 
         let runner = MockRunner::new(|call| {
-            if call.program == "/usr/bin/plutil" {
-                return Ok(ok_reply(
-                    r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":501}"#,
-                ));
+            if call.program == "/usr/bin/codesign" {
+                if call.args.first().map(String::as_str) == Some("--verify") {
+                    return Ok(ok_reply(""));
+                }
+                if call.args.first().map(String::as_str) == Some("-dvv") {
+                    return Ok(ok_reply(VALID_CODESIGN_DVV));
+                }
             }
-            if call.program == "/usr/bin/codesign"
-                && call.args.first().map(String::as_str) == Some("-dvv")
-            {
-                return Ok(ok_reply(VALID_CODESIGN_DVV));
-            }
-            panic!("should not invoke sudo when idempotent: {call:?}");
+            panic!("should not invoke sudo or plutil when idempotent: {call:?}");
         });
         let layout = Layout {
             home: tmp.path().into(),
@@ -2457,8 +2706,13 @@ mod tests {
             .find(|c| c.contains("apply-root"))
             .expect("expected apply-root call");
         assert!(apply.contains("/tmp/omnimic-driver.AbCdEf12"), "{apply}");
-        assert!(apply.contains("--expected-uid 502"), "{apply}");
-        assert!(apply.contains("--allow-adhoc"), "{apply}");
+        assert!(
+            apply.contains("mktemp -d /tmp/omnimic-root.XXXXXX"),
+            "{apply}"
+        );
+        assert!(apply.contains("shasum -a 256 -c -"), "{apply}");
+        assert!(apply.contains("'--expected-uid' '502'"), "{apply}");
+        assert!(apply.contains("'--allow-adhoc'"), "{apply}");
         assert!(
             !apply.contains(".local/bin/omnimic"),
             "must use verified temporary installer, not existing remote_bin: {apply}"
@@ -2958,8 +3212,20 @@ mod tests {
 
         // Also verify `uninstall` routes both local and remote through `uninstall-root`.
         let fake_installed = make_bundle(&tmp.path().join("hal2"), "0.1.0", 501, b"v1");
+        let fake_bin = tmp.path().join("omnimic");
+        fs::write(&fake_bin, b"fake-omnimic-bin").unwrap();
         let runner_cli = MockRunner::new(|call| {
-            if call.program == "/usr/bin/sudo" || call.program == "/usr/bin/ssh" {
+            if call.program == "/usr/bin/sudo" || call.program == "/usr/bin/tar" {
+                return Ok(ok_reply(""));
+            }
+            if call.args == ["--version"] {
+                return Ok(ok_reply("omnimic 0.1.0+test\n"));
+            }
+            if call.program == "/usr/bin/ssh" {
+                let cmd = call.args.last().map(String::as_str).unwrap_or("");
+                if cmd.contains("mktemp -d /tmp/omnimic-driver.XXXXXXXX") {
+                    return Ok(ok_reply("/tmp/omnimic-driver.UnInst01\n"));
+                }
                 return Ok(ok_reply(""));
             }
             panic!("unexpected call: {call:?}");
@@ -2975,28 +3241,23 @@ mod tests {
             timing: Timing::default(),
             say: &say,
         };
-        uninstall_local(&ops, Path::new("/bin/omnimic"), &fake_installed, false).unwrap();
+        uninstall_local(&ops, &fake_bin, &fake_installed, false).unwrap();
         let cfg: Config = serde_json::from_str(
             r#"{"slots":{"0":{"name":"ska","ssh":"ska"},"1":{"name":"mac","ssh":null}}}"#,
         )
         .unwrap();
-        uninstall(
-            &ops,
-            Some(&cfg),
-            Path::new("/bin/omnimic"),
-            Some("ska"),
-            false,
-        )
-        .unwrap();
+        uninstall(&ops, Some(&cfg), &fake_bin, Some("ska"), false).unwrap();
         let calls = runner_cli.calls.lock().unwrap();
         assert!(calls.iter().any(|c| {
             c.program == "/usr/bin/sudo" && c.args.iter().any(|a| a == "uninstall-root")
         }));
         assert!(calls.iter().any(|c| {
             c.program == "/usr/bin/ssh"
-                && c.args
-                    .last()
-                    .is_some_and(|a| a.contains("driver uninstall-root"))
+                && c.args.last().is_some_and(|a| {
+                    a.contains("'driver' 'uninstall-root'")
+                        && a.contains("mktemp -d /tmp/omnimic-root.XXXXXX")
+                        && a.contains("shasum -a 256 -c -")
+                })
         }));
     }
 
@@ -3012,15 +3273,13 @@ mod tests {
         let invoked_apply = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let invoked_bg = std::sync::Arc::clone(&invoked_apply);
         let runner = MockRunner::new(move |call| {
-            if call.program == "/usr/bin/plutil" {
-                return Ok(ok_reply(
-                    r#"{"CFBundleShortVersionString":"0.1.0","OmniMicProducerUID":501}"#,
-                ));
-            }
-            if call.program == "/usr/bin/codesign"
-                && call.args.first().map(String::as_str) == Some("-dvv")
-            {
-                return Ok(ok_reply(adhoc_dvv));
+            if call.program == "/usr/bin/codesign" {
+                if call.args.first().map(String::as_str) == Some("--verify") {
+                    return Ok(ok_reply(""));
+                }
+                if call.args.first().map(String::as_str) == Some("-dvv") {
+                    return Ok(ok_reply(adhoc_dvv));
+                }
             }
             if call.program == "/usr/bin/sudo" {
                 if call.args.iter().any(|a| a == "apply-root") {
@@ -3107,6 +3366,7 @@ mod tests {
             "hal_healthy": true,
             "poisoned": false,
             "sha256": sha,
+            "producer_uid": 502,
             "signing": "developer_id",
         })
         .to_string();
@@ -3218,5 +3478,513 @@ mod tests {
             !msg.contains("/tmp/omnimic-driver."),
             "retry command must never reference cleaned-up temp dir: {msg}"
         );
+    }
+
+    #[test]
+    fn verified_root_exec_rejects_replacement_after_upload_before_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged_bin = tmp.path().join("omnimic");
+        let marker = tmp.path().join("executed.marker");
+
+        let legit = format!(
+            "#!/bin/sh\nprintf 'LEGIT %s' \"$*\" > {}\n",
+            quote(utf8(&marker).unwrap())
+        );
+        fs::write(&staged_bin, legit.as_bytes()).unwrap();
+        fs::set_permissions(&staged_bin, Permissions::from_mode(0o755)).unwrap();
+        let expected_sha = sha256_hex(legit.as_bytes());
+
+        let cmd = build_verified_root_exec_cmd(
+            utf8(&staged_bin).unwrap(),
+            &expected_sha,
+            &["driver", "apply-root"],
+        );
+
+        // Simulate unprivileged replacement of the staged binary AFTER upload, BEFORE sudo runs.
+        let tampered = format!(
+            "#!/bin/sh\nprintf 'TAMPERED' > {}\n",
+            quote(utf8(&marker).unwrap())
+        );
+        fs::write(&staged_bin, tampered.as_bytes()).unwrap();
+        fs::set_permissions(&staged_bin, Permissions::from_mode(0o755)).unwrap();
+
+        let status = Command::new("/bin/sh").args(["-c", &cmd]).status().unwrap();
+        assert!(
+            !status.success(),
+            "root-side shasum check must reject tampered binary"
+        );
+        assert!(
+            !marker.exists(),
+            "tampered binary must NEVER execute when root-side digest check fails"
+        );
+
+        // Restoring the original verified bytes allows execution to succeed.
+        fs::write(&staged_bin, legit.as_bytes()).unwrap();
+        fs::set_permissions(&staged_bin, Permissions::from_mode(0o755)).unwrap();
+        let ok_status = Command::new("/bin/sh").args(["-c", &cmd]).status().unwrap();
+        assert!(ok_status.success());
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            "LEGIT driver apply-root"
+        );
+    }
+
+    #[test]
+    fn install_then_uninstall_remote_on_clean_host_without_remote_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = make_bundle(&tmp.path().join("cand"), "0.1.0", 502, b"driver");
+        let fake_bin = tmp.path().join("omnimic");
+        fs::write(&fake_bin, b"clean-host-installer").unwrap();
+
+        let runner = MockRunner::new(|call| {
+            if call.program == "/usr/bin/tar" {
+                return Ok(ok_reply(""));
+            }
+            if call.args == ["--version"] {
+                return Ok(ok_reply("omnimic 0.1.0+test\n"));
+            }
+            if call.program == "/usr/bin/ssh" {
+                let cmd = call.args.last().map(String::as_str).unwrap_or("");
+                if cmd == "id -u" {
+                    return Ok(ok_reply("502\n"));
+                }
+                if cmd.contains(".local/bin/omnimic") {
+                    // Clean host has no persistent remote_bin installed.
+                    return Ok(fail_reply(127, "omnimic: command not found"));
+                }
+                if cmd.contains("mktemp -d /tmp/omnimic-driver.XXXXXXXX") {
+                    return Ok(ok_reply("/tmp/omnimic-driver.Clean001\n"));
+                }
+                if cmd.contains("driver status --json") {
+                    return Ok(ok_reply(r#"{"installed":false,"hal_healthy":false}"#));
+                }
+                if cmd == "sudo -n true"
+                    || cmd.starts_with("sudo -n /bin/sh -c")
+                    || cmd.starts_with("rm -rf")
+                {
+                    return Ok(ok_reply(""));
+                }
+            }
+            panic!("unexpected call on clean host install/uninstall: {call:?}");
+        });
+        let layout = Layout {
+            home: tmp.path().into(),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        let cfg: Config = serde_json::from_str(
+            r#"{"slots":{"0":{"name":"ska","ssh":"ska"},"1":{"name":"mac","ssh":null}}}"#,
+        )
+        .unwrap();
+
+        install(
+            &ops,
+            Some(&cfg),
+            &fake_bin,
+            InstallOpts {
+                bundle: Some(bundle),
+                remote: Some("ska".into()),
+                force: false,
+                allow_adhoc: false,
+                is_tty: false,
+            },
+        )
+        .unwrap();
+        uninstall(&ops, Some(&cfg), &fake_bin, Some("ska"), false).unwrap();
+
+        let calls = runner.calls.lock().unwrap();
+        let ssh_cmds: Vec<String> = calls
+            .iter()
+            .filter(|c| c.program == "/usr/bin/ssh")
+            .filter_map(|c| c.args.last().cloned())
+            .collect();
+        assert!(ssh_cmds.iter().any(|c| {
+            c.starts_with("sudo -n /bin/sh -c")
+                && c.contains("mktemp -d /tmp/omnimic-root.XXXXXX")
+                && c.contains("shasum -a 256 -c -")
+                && c.contains("'driver' 'apply-root'")
+        }));
+        let uninstall_sudo = ssh_cmds
+            .iter()
+            .find(|c| c.contains("'driver' 'uninstall-root'"))
+            .expect("expected verified root-exec uninstall-root");
+        assert!(
+            uninstall_sudo.starts_with("sudo -n /bin/sh -c"),
+            "{uninstall_sudo}"
+        );
+        assert!(
+            uninstall_sudo.contains("mktemp -d /tmp/omnimic-root.XXXXXX"),
+            "{uninstall_sudo}"
+        );
+        assert!(
+            uninstall_sudo.contains("shasum -a 256 -c -"),
+            "{uninstall_sudo}"
+        );
+        assert!(
+            !uninstall_sudo.contains(".local/bin/omnimic"),
+            "clean-host uninstall must not rely on persistent remote_bin: {uninstall_sudo}"
+        );
+    }
+
+    #[test]
+    fn install_entry_points_reject_fifo_and_oversized_files_without_plutil() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("omnimic");
+        fs::write(&fake_bin, b"fake-omnimic-bin").unwrap();
+        let cfg: Config = serde_json::from_str(
+            r#"{"slots":{"0":{"name":"ska","ssh":"ska"},"1":{"name":"mac","ssh":null}}}"#,
+        )
+        .unwrap();
+
+        let runner = MockRunner::new(|call| {
+            if call.program == "/usr/bin/plutil" {
+                panic!("plutil must NEVER be invoked on raw untrusted candidate path: {call:?}");
+            }
+            if call.args == ["--version"] {
+                return Ok(ok_reply("omnimic 0.1.0+test\n"));
+            }
+            if call.program == "/usr/bin/ssh"
+                && call.args.last().map(String::as_str) == Some("id -u")
+            {
+                return Ok(ok_reply("502\n"));
+            }
+            panic!("unexpected call in FIFO/oversized install test: {call:?}");
+        });
+        let layout = Layout {
+            home: tmp.path().into(),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+
+        // 1. FIFO at Contents/Info.plist must fail fast without blocking in both local and remote install.
+        let fifo_plist_bundle = make_bundle(&tmp.path().join("fifo_plist"), "0.1.0", 501, b"ok");
+        let plist_path = fifo_plist_bundle.join("Contents/Info.plist");
+        fs::remove_file(&plist_path).unwrap();
+        let c_plist = CString::new(plist_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_plist` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_plist.as_ptr(), 0o600) }, 0);
+
+        let started = Instant::now();
+        let err = install_local(
+            &ops,
+            &fake_bin,
+            &InstallOpts {
+                bundle: Some(fifo_plist_bundle.clone()),
+                remote: None,
+                force: false,
+                allow_adhoc: false,
+                is_tty: false,
+            },
+            &tmp.path().join("hal/OmniMic.driver"),
+            Err("not live".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let started = Instant::now();
+        let rerr = install(
+            &ops,
+            Some(&cfg),
+            &fake_bin,
+            InstallOpts {
+                bundle: Some(fifo_plist_bundle),
+                remote: Some("ska".into()),
+                force: false,
+                allow_adhoc: false,
+                is_tty: false,
+            },
+        )
+        .unwrap_err();
+        assert!(rerr.to_string().contains("non-regular file"), "{rerr}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 2. Oversized sparse file (> MAX_BUNDLE_FILE_BYTES) rejected before reading into RAM.
+        let big_bundle = make_bundle(&tmp.path().join("big"), "0.1.0", 501, b"ok");
+        let big_bin = big_bundle.join("Contents/MacOS/OmniMic");
+        File::create(&big_bin)
+            .unwrap()
+            .set_len(MAX_BUNDLE_FILE_BYTES + 1)
+            .unwrap();
+
+        let err = install_local(
+            &ops,
+            &fake_bin,
+            &InstallOpts {
+                bundle: Some(big_bundle.clone()),
+                remote: None,
+                force: false,
+                allow_adhoc: false,
+                is_tty: false,
+            },
+            &tmp.path().join("hal/OmniMic.driver"),
+            Err("not live".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        let rerr = install(
+            &ops,
+            Some(&cfg),
+            &fake_bin,
+            InstallOpts {
+                bundle: Some(big_bundle),
+                remote: Some("ska".into()),
+                force: false,
+                allow_adhoc: false,
+                is_tty: false,
+            },
+        )
+        .unwrap_err();
+        assert!(rerr.to_string().contains("exceeds"), "{rerr}");
+    }
+
+    #[test]
+    fn idempotent_match_rejects_mismatched_producer_uid() {
+        let status = json!({
+            "installed": true,
+            "hal_healthy": true,
+            "poisoned": false,
+            "sha256": "deadbeef",
+            "producer_uid": 501,
+            "signing": "developer_id",
+        });
+        assert!(is_idempotent_match(&status, "deadbeef", 501, false));
+        assert!(!is_idempotent_match(&status, "deadbeef", 502, false));
+
+        // Missing producer_uid must also be rejected.
+        let missing_uid = json!({
+            "installed": true,
+            "hal_healthy": true,
+            "poisoned": false,
+            "sha256": "deadbeef",
+            "signing": "developer_id",
+        });
+        assert!(!is_idempotent_match(&missing_uid, "deadbeef", 501, false));
+    }
+
+    #[test]
+    fn inspect_bundle_signing_rejects_failing_strict_verify_despite_matching_dvv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let candidate = make_bundle(&tmp.path().join("cand"), "0.1.0", 501, b"identical-code");
+        let installed = make_bundle(&tmp.path().join("hal"), "0.1.0", 501, b"identical-code");
+
+        let invoked_apply = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let invoked_bg = std::sync::Arc::clone(&invoked_apply);
+        let runner = MockRunner::new(move |call| {
+            if call.program == "/usr/bin/codesign" {
+                if call.args.first().map(String::as_str) == Some("--verify") {
+                    return Ok(fail_reply(1, "a sealed resource is missing or invalid"));
+                }
+                if call.args.first().map(String::as_str) == Some("-dvv") {
+                    return Ok(ok_reply(VALID_CODESIGN_DVV));
+                }
+            }
+            if call.program == "/usr/bin/sudo" {
+                if call.args.iter().any(|a| a == "apply-root") {
+                    invoked_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Ok(ok_reply(""));
+            }
+            panic!("unexpected call: {call:?}");
+        });
+        let layout = Layout {
+            home: tmp.path().into(),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        let healthy = HalProbeResult {
+            live: true,
+            input_channels: 1,
+            output_channels: 0,
+            sample_rate: 48_000.0,
+            driver_clients: 0,
+            attached: false,
+            session_id: 0,
+            poisoned: false,
+        };
+
+        assert_eq!(inspect_bundle_signing(&ops, &installed), Some("invalid"));
+        install_local(
+            &ops,
+            Path::new("/bin/omnimic"),
+            &InstallOpts {
+                bundle: Some(candidate),
+                remote: None,
+                force: false,
+                allow_adhoc: false,
+                is_tty: false,
+            },
+            &installed,
+            Ok(healthy),
+        )
+        .unwrap();
+        assert!(
+            invoked_apply.load(std::sync::atomic::Ordering::SeqCst),
+            "failing codesign --verify must prevent idempotent skip"
+        );
+    }
+
+    #[test]
+    fn probe_hal_and_uninstall_root_distinguish_hal_errors_from_absence() {
+        use crate::audio::{
+            backend::{
+                BackendError, DeviceId, DeviceInfo, MicAuthorization, OpenError, RingDriverStatus,
+            },
+            capture::CaptureIo,
+            playback::PlaybackIo,
+        };
+
+        struct StubHal {
+            devices: Result<Vec<DeviceInfo>, BackendError>,
+        }
+        impl AudioBackend for StubHal {
+            type Capture = ();
+            type Playback = ();
+            fn list_devices(&self) -> Result<Vec<DeviceInfo>, BackendError> {
+                self.devices.clone()
+            }
+            fn default_input(&self) -> Result<Option<DeviceId>, BackendError> {
+                Ok(None)
+            }
+            fn device_by_uid(&self, _uid: &str) -> Result<Option<DeviceId>, BackendError> {
+                Ok(None)
+            }
+            fn mic_authorization(&self) -> MicAuthorization {
+                MicAuthorization::Authorized
+            }
+            fn check_format(&self, _id: DeviceId, _dir: Direction) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn set_nominal_rate(&self, _id: DeviceId, _hz: f64) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn open_capture(
+                &mut self,
+                _id: DeviceId,
+                io: Box<CaptureIo>,
+            ) -> Result<(), OpenError<CaptureIo>> {
+                Err((BackendError::Os(-1), io))
+            }
+            fn close_capture(&mut self, _stream: ()) -> Box<CaptureIo> {
+                unreachable!()
+            }
+            fn open_playback(
+                &mut self,
+                _id: DeviceId,
+                io: Box<PlaybackIo>,
+            ) -> Result<(), OpenError<PlaybackIo>> {
+                Err((BackendError::Os(-1), io))
+            }
+            fn close_playback(&mut self, _stream: ()) -> Box<PlaybackIo> {
+                unreachable!()
+            }
+            fn take_events(&self) -> u32 {
+                0
+            }
+            fn rebuild_listeners(&mut self) -> Result<(), BackendError> {
+                Ok(())
+            }
+        }
+        impl RingDriverBridge for StubHal {
+            fn attach_ring(&self, _id: DeviceId, _shm_name: &str) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn driver_status(&self, _id: DeviceId) -> Result<RingDriverStatus, BackendError> {
+                Ok(RingDriverStatus {
+                    session_id: 0,
+                    closes: 0,
+                    reopens: 0,
+                    version: 1,
+                    poisoned: false,
+                    client_count: 0,
+                    attached: false,
+                })
+            }
+        }
+
+        // 1. HAL enumeration error MUST return Err(...), never Ok(live: false).
+        let err_hal = StubHal {
+            devices: Err(BackendError::Os(-50)),
+        };
+        let err = probe_hal_with(&err_hal).unwrap_err();
+        assert!(err.contains("CoreAudio status -50"), "{err}");
+
+        // 2. Empty device list confirms absence (Ok(live: false)).
+        let empty_hal = StubHal {
+            devices: Ok(Vec::new()),
+        };
+        let absent = probe_hal_with(&empty_hal).unwrap();
+        assert!(!absent.live);
+
+        // 3. uninstall_root retries HAL errors until deadline and fails if errors persist.
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = MockRunner::new(|call| match call.program.as_str() {
+            "/bin/launchctl" => Ok(ok_reply("")),
+            "/usr/bin/pgrep" => Ok(ok_reply("1234\n")),
+            _ => panic!("unexpected call: {call:?}"),
+        });
+        let layout = Layout {
+            home: tmp.path().into(),
+            uid: 501,
+        };
+        let say = |_: &str| {};
+        let ops = Ops {
+            runner: &runner,
+            layout: &layout,
+            timing: Timing::default(),
+            say: &say,
+        };
+        let paths = ApplyPaths {
+            hal_bundle: tmp.path().join("hal/OmniMic.driver"),
+            backup_dir: tmp.path().join("backup"),
+            stage_dir: tmp.path().join("stage"),
+            lock_file: tmp.path().join("driver.lock"),
+            require_root: false,
+            verify_timeout: Duration::from_millis(80),
+            verify_poll: Duration::from_millis(10),
+        };
+        let err = uninstall_root(&ops, &paths, &|| Err("CoreAudio busy".into())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("HAL probe failed"), "{err}");
+
+        // 4. Transient HAL errors followed by confirmed absence succeed.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        uninstall_root(&ops, &paths, &|| {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                Err("CoreAudio restarting".into())
+            } else {
+                Ok(HalProbeResult {
+                    live: false,
+                    input_channels: 0,
+                    output_channels: 0,
+                    sample_rate: 0.0,
+                    driver_clients: 0,
+                    attached: false,
+                    session_id: 0,
+                    poisoned: false,
+                })
+            }
+        })
+        .unwrap();
     }
 }

@@ -792,25 +792,38 @@ impl LocalPumpCore {
                 // Commit before the final route check (matching transport.rs). Any remote
                 // taking over on a later route change is then certain to see this and wait.
                 local_handoff.note_audio(now_ms);
-                if routing.load().route_gen != route.route_gen {
-                    writer.write_samples(&[], now_continuous_ns);
-                } else {
-                    let error = self.fifo_len as f64 - LOCAL_TARGET_SAMPLES as f64;
-                    let ppm = (error * 0.5).clamp(-500.0, 500.0);
-                    self.resampler.drift().set_ppm(ppm);
-                    let progress = self
-                        .resampler
-                        .process(&self.fifo[..self.fifo_len], &mut out);
-                    if progress.read > 0 {
-                        self.fifo.copy_within(progress.read..self.fifo_len, 0);
-                        self.fifo_len -= progress.read;
+                let latest = routing.load();
+                if latest.route_gen != route.route_gen
+                    || !local_is_active(self.mode, self.local_slot, latest)
+                {
+                    self.fifo_len = 0;
+                    self.resampler.reset();
+                    self.primed = false;
+                    self.phase = LocalPhase::Silent;
+                    self.last_route_gen = latest.route_gen;
+                    self.last_want_active = false;
+                    writer.set_fence(latest.route_gen, false);
+                    local_handoff.mark_silenced(latest.route_gen);
+                    if let Some(energy) = energy {
+                        energy.record(&out);
                     }
-                    if progress.written < LOCAL_BLOCK {
-                        out[progress.written..].fill(0.0);
-                        self.primed = false;
-                    }
-                    writer.write_samples(&out, now_continuous_ns);
+                    return false;
                 }
+                let error = self.fifo_len as f64 - LOCAL_TARGET_SAMPLES as f64;
+                let ppm = (error * 0.5).clamp(-500.0, 500.0);
+                self.resampler.drift().set_ppm(ppm);
+                let progress = self
+                    .resampler
+                    .process(&self.fifo[..self.fifo_len], &mut out);
+                if progress.read > 0 {
+                    self.fifo.copy_within(progress.read..self.fifo_len, 0);
+                    self.fifo_len -= progress.read;
+                }
+                if progress.written < LOCAL_BLOCK {
+                    out[progress.written..].fill(0.0);
+                    self.primed = false;
+                }
+                writer.write_samples(&out, now_continuous_ns);
             } else {
                 writer.write_samples(&[], now_continuous_ns);
             }
@@ -1603,9 +1616,7 @@ mod tests {
 
     #[test]
     fn local_pump_aborts_ring_commit_on_concurrent_route_change_after_note_audio() {
-        use crate::transport::SILENCE_LEASE_MS;
-
-        let (mut writer, _reader) = omnimic_ring::heap_ring_for_test(13);
+        let (mut writer, reader) = omnimic_ring::heap_ring_for_test(13);
         let (mut prod, mut cons) = RingBuffer::new(RING);
         let routing = Routing::new(false);
         let handoff = LocalHandoff::new(true);
@@ -1629,7 +1640,7 @@ mod tests {
         let newer = routing.load();
         assert!(newer.route_gen > snap.route_gen);
 
-        core.step(
+        let active = core.step(
             &mut cons,
             &mut writer,
             snap,
@@ -1641,9 +1652,11 @@ mod tests {
             None,
         );
 
-        // `note_audio` was published, so the remote waits until the fence/lease completes...
-        assert!(!handoff.silenced(newer.route_gen, 5_000 + SILENCE_LEASE_MS - 1));
-        // ...and NO stale samples were committed into the ring.
+        // Must immediately fence inactive at `newer.route_gen`, acknowledge silence, return
+        // `false`, and commit NO stale samples into the ring.
+        assert!(!active);
+        assert_eq!(reader.fence(), (newer.route_gen, false));
+        assert!(handoff.silenced(newer.route_gen, 5_000));
         assert_eq!(writer.write_pos(), pos_before);
     }
 
