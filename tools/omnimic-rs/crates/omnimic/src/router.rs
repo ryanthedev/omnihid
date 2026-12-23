@@ -211,6 +211,8 @@ pub struct Options {
     pub launch: Launch,
     pub discover: Discover,
     pub rekey_after_ms: u64,
+    #[cfg(test)]
+    pub(crate) test_local_writer: Option<RingWriter>,
 }
 impl Options {
     /// Production wiring for everything except the audio backend.
@@ -222,6 +224,8 @@ impl Options {
             test_tone,
             discover: Arc::new(crate::net::discover),
             rekey_after_ms: REKEY_AFTER_MS,
+            #[cfg(test)]
+            test_local_writer: None,
         }
     }
 }
@@ -276,6 +280,8 @@ impl Router {
             launch,
             discover,
             rekey_after_ms,
+            #[cfg(test)]
+            test_local_writer,
         } = options;
         fs::create_dir_all(&dir)?;
         let lock_file = acquire(&dir.join("router.lock"))?;
@@ -366,6 +372,21 @@ impl Router {
             let remotes = all.clone();
             let local_handoff = Arc::clone(&local_handoff);
             router.spawn("local-shm".into(), move || {
+                #[cfg(test)]
+                if let Some(writer) = test_local_writer {
+                    run_local_shm_with_writer(
+                        local_mode,
+                        local_slot,
+                        local_consumer,
+                        writer,
+                        routing,
+                        remotes,
+                        local_handoff,
+                        live,
+                        stop,
+                    );
+                    return;
+                }
                 run_local_shm(
                     local_mode,
                     local_slot,
@@ -510,6 +531,11 @@ impl Router {
 }
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `SIGTERM` or `SIGINT` has been received since `install_signal_handlers()`.
+pub fn shutdown_signaled() -> bool {
+    SHUTDOWN_SIGNALED.load(Ordering::Relaxed)
+}
 
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN_SIGNALED.store(true, Ordering::Relaxed);
@@ -711,6 +737,7 @@ impl LocalPumpCore {
         consumer: &mut Consumer<LocalFrame>,
         writer: &mut RingWriter,
         route: Snapshot,
+        routing: &Routing,
         remotes: &[Arc<Remote>],
         local_handoff: &LocalHandoff,
         now_ms: u64,
@@ -762,24 +789,28 @@ impl LocalPumpCore {
                 self.primed = true;
             }
             if self.primed {
-                // Commit before writing samples so any remote taking over on a later route
-                // change sees that local audio was recently emitted and waits for the fence.
+                // Commit before the final route check (matching transport.rs). Any remote
+                // taking over on a later route change is then certain to see this and wait.
                 local_handoff.note_audio(now_ms);
-                let error = self.fifo_len as f64 - LOCAL_TARGET_SAMPLES as f64;
-                let ppm = (error * 0.5).clamp(-500.0, 500.0);
-                self.resampler.drift().set_ppm(ppm);
-                let progress = self
-                    .resampler
-                    .process(&self.fifo[..self.fifo_len], &mut out);
-                if progress.read > 0 {
-                    self.fifo.copy_within(progress.read..self.fifo_len, 0);
-                    self.fifo_len -= progress.read;
+                if routing.load().route_gen != route.route_gen {
+                    writer.write_samples(&[], now_continuous_ns);
+                } else {
+                    let error = self.fifo_len as f64 - LOCAL_TARGET_SAMPLES as f64;
+                    let ppm = (error * 0.5).clamp(-500.0, 500.0);
+                    self.resampler.drift().set_ppm(ppm);
+                    let progress = self
+                        .resampler
+                        .process(&self.fifo[..self.fifo_len], &mut out);
+                    if progress.read > 0 {
+                        self.fifo.copy_within(progress.read..self.fifo_len, 0);
+                        self.fifo_len -= progress.read;
+                    }
+                    if progress.written < LOCAL_BLOCK {
+                        out[progress.written..].fill(0.0);
+                        self.primed = false;
+                    }
+                    writer.write_samples(&out, now_continuous_ns);
                 }
-                if progress.written < LOCAL_BLOCK {
-                    out[progress.written..].fill(0.0);
-                    self.primed = false;
-                }
-                writer.write_samples(&out, now_continuous_ns);
             } else {
                 writer.write_samples(&[], now_continuous_ns);
             }
@@ -791,6 +822,24 @@ impl LocalPumpCore {
         }
         active
     }
+    /// Temporary driver detach (e.g. `coreaudiod` restart or driver reload): fence ONLY the
+    /// actual generation so subsequent reattach still participates in local-to-remote handoff.
+    fn detach(
+        &mut self,
+        writer: &mut RingWriter,
+        local_handoff: &LocalHandoff,
+        current_route_gen: u32,
+    ) {
+        self.fifo_len = 0;
+        self.resampler.reset();
+        self.primed = false;
+        self.phase = LocalPhase::Silent;
+        self.last_want_active = false;
+        let fenced = self.last_route_gen.max(current_route_gen);
+        writer.set_fence(fenced, false);
+        local_handoff.mark_silenced(fenced);
+    }
+    /// Final router shutdown: fence past the last generation and permanently release remotes.
     fn shutdown(&mut self, writer: &mut RingWriter, local_handoff: &LocalHandoff) {
         self.fifo_len = 0;
         self.resampler.reset();
@@ -808,6 +857,51 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
         let left = deadline.saturating_duration_since(Instant::now());
         thread::sleep(left.min(Duration::from_millis(20)));
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn run_local_shm_with_writer(
+    mode: LocalMode,
+    local_slot: Option<u8>,
+    mut consumer: Option<Consumer<LocalFrame>>,
+    mut writer: RingWriter,
+    routing: Arc<Routing>,
+    remotes: Vec<Arc<Remote>>,
+    local_handoff: Arc<LocalHandoff>,
+    live: Arc<Live>,
+    stop: Arc<AtomicBool>,
+) {
+    let clock = MachClock::new();
+    let initial_gen = routing.load().route_gen;
+    let mut core = LocalPumpCore::new(mode, local_slot, initial_gen);
+    let Some(c) = consumer.as_mut() else {
+        core.shutdown(&mut writer, &local_handoff);
+        return;
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let route = routing.load();
+        let active = core.step(
+            c,
+            &mut writer,
+            route,
+            &routing,
+            &remotes,
+            &local_handoff,
+            now_ms(),
+            clock.continuous_ns(),
+            Some(&live.local_energy),
+        );
+        *lock(&live.local) = LocalStatus {
+            driver_installed: true,
+            driver_clients: 1,
+            local_mode: mode,
+            local_active: active,
+            local_route_gen: route.route_gen,
+        };
+        thread::sleep(Duration::from_millis(5));
+    }
+    core.shutdown(&mut writer, &local_handoff);
 }
 
 /// Manages Studio's local `OmniMic.driver` attachment and pump loop, surviving dynamic
@@ -916,6 +1010,7 @@ fn run_local_shm(
                 c,
                 &mut writer,
                 route,
+                &routing,
                 &remotes,
                 &local_handoff,
                 now_ms(),
@@ -946,7 +1041,7 @@ fn run_local_shm(
                 }
                 if detached {
                     log("Studio local virtual mic detached (driver unloaded or restarted)");
-                    core.shutdown(&mut writer, &local_handoff);
+                    core.detach(&mut writer, &local_handoff, route.route_gen);
                     if ev & event::SERVICE_RESTARTED != 0 {
                         let _ = hal.rebuild_listeners();
                     }
@@ -1279,6 +1374,7 @@ mod tests {
             &mut cons,
             &mut writer,
             route,
+            &routing,
             &[],
             &handoff,
             1_000,
@@ -1297,6 +1393,7 @@ mod tests {
             &mut cons,
             &mut writer,
             muted,
+            &routing,
             &[],
             &handoff,
             1_010,
@@ -1337,6 +1434,7 @@ mod tests {
             &mut cons,
             &mut writer,
             to_local,
+            &routing,
             &remotes,
             &handoff,
             1_000 + SILENCE_LEASE_MS - 1,
@@ -1358,6 +1456,7 @@ mod tests {
             &mut cons,
             &mut writer,
             to_local,
+            &routing,
             &remotes,
             &handoff,
             1_050,
@@ -1379,6 +1478,7 @@ mod tests {
             &mut cons,
             &mut writer,
             to_remote,
+            &routing,
             &remotes,
             &handoff,
             1_060,
@@ -1396,6 +1496,7 @@ mod tests {
             &mut cons,
             &mut writer,
             to_local_2,
+            &routing,
             &remotes,
             &handoff,
             2_000 + SILENCE_LEASE_MS - 1,
@@ -1406,6 +1507,7 @@ mod tests {
             &mut cons,
             &mut writer,
             to_local_2,
+            &routing,
             &remotes,
             &handoff,
             2_000 + SILENCE_LEASE_MS,
@@ -1416,24 +1518,187 @@ mod tests {
     }
 
     #[test]
-    fn orderly_shutdown_signal_unblocks_wait_until() {
+    fn local_detach_reattach_preserves_handoff_wait() {
+        use crate::transport::SILENCE_LEASE_MS;
+
+        let (mut writer1, reader1) = omnimic_ring::heap_ring_for_test(11);
+        let (mut prod, mut cons) = RingBuffer::new(RING);
+        let routing = Routing::new(false);
+        let handoff = LocalHandoff::new(true);
+
+        // Activate local on slot 1 and play audio.
+        routing.publish(Some(1), None, false, false, true);
+        let gen1 = routing.load();
+        let mut core = LocalPumpCore::new(LocalMode::Follow, Some(1), 0);
+        for _ in 0..2 {
+            prod.push(LocalFrame {
+                route_gen: gen1.route_gen,
+                samples: [0.25_f32; BLOCK],
+            })
+            .unwrap();
+        }
+        assert!(core.step(
+            &mut cons,
+            &mut writer1,
+            gen1,
+            &routing,
+            &[],
+            &handoff,
+            1_000,
+            1_000_000,
+            None,
+        ));
+        assert_eq!(reader1.fence(), (gen1.route_gen, true));
+
+        // Temporary driver detach: must fence ONLY gen1 (never u32::MAX!).
+        core.detach(&mut writer1, &handoff, gen1.route_gen);
+        assert_eq!(reader1.fence(), (gen1.route_gen, false));
+
+        // Driver reattaches with a fresh RingWriter and LocalPumpCore, and plays audio.
+        let (mut writer2, reader2) = omnimic_ring::heap_ring_for_test(12);
+        let mut core2 = LocalPumpCore::new(LocalMode::Follow, Some(1), gen1.route_gen);
+        for _ in 0..2 {
+            prod.push(LocalFrame {
+                route_gen: gen1.route_gen,
+                samples: [0.3_f32; BLOCK],
+            })
+            .unwrap();
+        }
+        assert!(core2.step(
+            &mut cons,
+            &mut writer2,
+            gen1,
+            &routing,
+            &[],
+            &handoff,
+            2_000,
+            2_000_000,
+            None,
+        ));
+        assert_eq!(reader2.fence(), (gen1.route_gen, true));
+
+        // Route switches to remote slot 0: remote MUST wait until local fences the new gen.
+        routing.publish(Some(0), None, false, false, true);
+        let to_remote = routing.load();
+        assert!(
+            !handoff.silenced(to_remote.route_gen, 2_000 + SILENCE_LEASE_MS - 1),
+            "temporary detach must not permanently disable local-to-remote handoff"
+        );
+
+        // Stepping on the new route fences local and unblocks remote immediately.
+        assert!(!core2.step(
+            &mut cons,
+            &mut writer2,
+            to_remote,
+            &routing,
+            &[],
+            &handoff,
+            2_010,
+            3_000_000,
+            None,
+        ));
+        assert_eq!(reader2.fence(), (to_remote.route_gen, false));
+        assert!(handoff.silenced(to_remote.route_gen, 2_010));
+    }
+
+    #[test]
+    fn local_pump_aborts_ring_commit_on_concurrent_route_change_after_note_audio() {
+        use crate::transport::SILENCE_LEASE_MS;
+
+        let (mut writer, _reader) = omnimic_ring::heap_ring_for_test(13);
+        let (mut prod, mut cons) = RingBuffer::new(RING);
+        let routing = Routing::new(false);
+        let handoff = LocalHandoff::new(true);
+
+        // Prime local on slot 1.
+        routing.publish(Some(1), None, false, false, true);
+        let snap = routing.load();
+        let mut core = LocalPumpCore::new(LocalMode::Follow, Some(1), 0);
+        for _ in 0..2 {
+            prod.push(LocalFrame {
+                route_gen: snap.route_gen,
+                samples: [0.25_f32; BLOCK],
+            })
+            .unwrap();
+        }
+        let pos_before = writer.write_pos();
+
+        // Simulate a concurrent route change to remote slot 0 occurring between loading `snap`
+        // and committing samples into the ring after `note_audio`.
+        routing.publish(Some(0), None, false, false, true);
+        let newer = routing.load();
+        assert!(newer.route_gen > snap.route_gen);
+
+        core.step(
+            &mut cons,
+            &mut writer,
+            snap,
+            &routing,
+            &[],
+            &handoff,
+            5_000,
+            5_000_000,
+            None,
+        );
+
+        // `note_audio` was published, so the remote waits until the fence/lease completes...
+        assert!(!handoff.silenced(newer.route_gen, 5_000 + SILENCE_LEASE_MS - 1));
+        // ...and NO stale samples were committed into the ring.
+        assert_eq!(writer.write_pos(), pos_before);
+    }
+
+    #[test]
+    fn orderly_sigterm_fences_active_local_ring_writer() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.slots.retain(|_, s| s.ssh.is_none());
-        cfg.privacy.local_mode = LocalMode::Off;
+        cfg.privacy.local_mode = LocalMode::Always;
         let log: Log = Arc::new(|_| {});
-        let options = Options::new(dir.path().into(), cfg, Some(440), Arc::clone(&log));
+        let (writer, reader) = omnimic_ring::heap_ring_for_test(42);
+        let mut options = Options::new(dir.path().into(), cfg, Some(440), Arc::clone(&log));
+        options.test_local_writer = Some(writer);
         let no_mic = || Err::<HalBackend, _>(io::Error::other("unused"));
+
+        install_signal_handlers();
+        assert!(!shutdown_signaled());
         let router = Router::start(options, no_mic, log).unwrap();
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let trigger = Arc::clone(&stop_flag);
+
+        // Wait until the local-shm thread has activated the RingWriter and pumped audio.
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while !reader.fence().1 {
+            assert!(
+                Instant::now() < ready_deadline,
+                "local-shm never activated RingWriter"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (active_gen, active_before) = reader.fence();
+        assert!(active_before);
+
+        // Send a real SIGTERM to this process while `wait_for_shutdown()` is blocking.
+        let started = Instant::now();
         let waiter = thread::spawn(move || {
-            let res = router.wait_until(&stop_flag);
+            let res = router.wait_for_shutdown();
             drop(router);
             res
         });
-        thread::sleep(Duration::from_millis(60));
-        trigger.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(30));
+        // SAFETY: `install_signal_handlers()` installed an async-signal-safe SIGTERM handler.
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
         waiter.join().unwrap().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "SIGTERM shutdown took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(shutdown_signaled());
+
+        // Verify Drop fenced the active RingWriter cleanly.
+        let (fenced_gen, active_after) = reader.fence();
+        assert!(!active_after, "expected RingWriter to be fenced inactive");
+        assert!(
+            fenced_gen > active_gen,
+            "expected fence generation {fenced_gen} > {active_gen}"
+        );
     }
 }

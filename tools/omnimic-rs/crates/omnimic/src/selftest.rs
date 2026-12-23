@@ -518,13 +518,15 @@ fn plan_local_driver(
     bundle_installed: bool,
     hal_probe: Result<driver::HalProbeResult, String>,
 ) -> LocalDriverPlan {
-    let Some(name) = local_slot_name else {
-        return LocalDriverPlan::SkipNotInstalled;
-    };
     let live = matches!(&hal_probe, Ok(h) if h.live);
     if !bundle_installed && !live {
         return LocalDriverPlan::SkipNotInstalled;
     }
+    let Some(name) = local_slot_name else {
+        return LocalDriverPlan::Fail(
+            "OmniMic.driver is installed or live on Studio, but no local slot (ssh: null) is configured in config.json".into(),
+        );
+    };
     match hal_probe {
         Ok(h) if h.healthy() => LocalDriverPlan::Verify(name),
         Ok(h) => LocalDriverPlan::Fail(format!(
@@ -562,16 +564,24 @@ mod tests {
             ..healthy.clone()
         };
 
-        // Absent installation -> skip.
+        // Absent installation -> skip (with or without a local slot).
         assert_eq!(
             plan_local_driver(Some("mac".into()), false, Ok(not_live.clone())),
             LocalDriverPlan::SkipNotInstalled
         );
-        // No local slot configured -> skip.
         assert_eq!(
-            plan_local_driver(None, true, Ok(healthy.clone())),
+            plan_local_driver(None, false, Ok(not_live.clone())),
             LocalDriverPlan::SkipNotInstalled
         );
+        // Installed or live with no local slot configured -> fail (never silently skip).
+        assert!(matches!(
+            plan_local_driver(None, true, Ok(healthy.clone())),
+            LocalDriverPlan::Fail(msg) if msg.contains("no local slot")
+        ));
+        assert!(matches!(
+            plan_local_driver(None, false, Ok(healthy.clone())),
+            LocalDriverPlan::Fail(msg) if msg.contains("no local slot")
+        ));
         // Installed and healthy -> verify local slot.
         assert_eq!(
             plan_local_driver(Some("mac".into()), true, Ok(healthy)),

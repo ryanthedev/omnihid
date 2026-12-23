@@ -125,7 +125,7 @@ pub(crate) fn resolve_sink_target<B: AudioBackend>(
         }
         let selector = DeviceSelector::Uid(BLACKHOLE_2CH_UID.into());
         let device = resolve_output(backend, &selector)?;
-        if !device.transport.is_software() {
+        if device.transport != crate::audio::backend::Transport::Virtual {
             return Err(ResolveError::Missing(selector));
         }
         return Ok(ResolvedTarget::HalPlayback(device));
@@ -2142,18 +2142,25 @@ mod tests {
         let report = check_device_with(&backend, None, AUTO_DEVICE);
         assert_eq!(report["ok"], false, "{report}");
 
-        // Even with the BlackHole UID, a non-software transport must be rejected.
-        let non_virtual_uid = DeviceInfo {
-            id: 11,
-            uid: BLACKHOLE_2CH_UID.into(),
-            name: DEVICE.into(),
-            transport: Transport::BuiltIn,
-            input_channels: 2,
-            output_channels: 2,
-            sample_rate: 48_000.,
-        };
-        let backend = FakeBackend::new(vec![non_virtual_uid], None);
-        assert!(resolve_sink_target(&backend, AUTO_DEVICE).is_err());
+        // Even with the BlackHole UID, a non-virtual transport (including Aggregate) must be rejected.
+        for transport in [Transport::BuiltIn, Transport::Aggregate] {
+            let non_virtual_uid = DeviceInfo {
+                id: 11,
+                uid: BLACKHOLE_2CH_UID.into(),
+                name: DEVICE.into(),
+                transport,
+                input_channels: 2,
+                output_channels: 2,
+                sample_rate: 48_000.,
+            };
+            let backend = FakeBackend::new(vec![non_virtual_uid], None);
+            assert!(
+                resolve_sink_target(&backend, AUTO_DEVICE).is_err(),
+                "expected auto fallback to reject transport {transport:?}"
+            );
+            let report = check_device_with(&backend, None, AUTO_DEVICE);
+            assert_eq!(report["ok"], false, "{transport:?}: {report}");
+        }
     }
 
     #[test]

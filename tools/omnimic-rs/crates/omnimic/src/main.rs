@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand};
 use omnimic::{
     alloc_count::Counting,
     audio::{
-        backend::AudioBackend,
+        backend::{AudioBackend, MicAuthorization},
         hal::HalBackend,
         tcc::{REQUEST_TIMEOUT, authorization_status, request_access},
     },
@@ -162,10 +162,16 @@ enum DriverAction {
         /// Staged OmniMic.driver bundle to install.
         #[arg(long, value_name = "PATH")]
         bundle: PathBuf,
+        /// Expected OmniMicProducerUID in the staged bundle's Info.plist.
+        #[arg(long, value_name = "UID")]
+        expected_uid: u32,
         /// Permit ad-hoc signed driver bundles when explicitly authorized.
         #[arg(long)]
         allow_adhoc: bool,
     },
+    /// Transactional root-only bundle uninstallation (invoked via sudo).
+    #[command(hide = true)]
+    UninstallRoot,
     /// Uninstall OmniMic.driver locally or on remote Macs.
     Uninstall {
         /// Uninstall on a remote alias, or "all" configured remotes.
@@ -237,9 +243,28 @@ fn run(dir: PathBuf, test_tone: Option<u32>) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("cannot load {}: {e}", path.display())))?;
     let log = router::file_log(dir.join("omnimic.log"), std::mem::take(&mut config.logging));
     let options = router::Options::new(dir, config, test_tone, log.clone());
-    // Runs on the capture thread, so an unanswered prompt does not hold up the router.
+    // Runs on the capture thread, so an unanswered prompt does not hold up the router,
+    // and wakes promptly on SIGTERM so Router::drop fences the local shm writer without
+    // blocking up to 30s on an unanswered TCC prompt.
     let backend = || {
-        request_access(REQUEST_TIMEOUT);
+        if authorization_status() == MicAuthorization::NotDetermined {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(request_access(REQUEST_TIMEOUT));
+            });
+            let deadline = std::time::Instant::now() + REQUEST_TIMEOUT;
+            while !router::shutdown_signaled() && std::time::Instant::now() < deadline {
+                if rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+                    break;
+                }
+            }
+            if router::shutdown_signaled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "shutdown signaled while waiting for microphone access",
+                ));
+            }
+        }
         hal()
     };
     router::install_signal_handlers();
@@ -405,19 +430,28 @@ fn operate(command: Cmd, layout: &Layout) -> io::Result<ExitCode> {
                 }
                 DriverAction::ApplyRoot {
                     bundle,
+                    expected_uid,
                     allow_adhoc,
                 } => {
                     driver::apply_root(
                         &ops,
                         &bundle,
+                        expected_uid,
                         allow_adhoc,
+                        &driver::ApplyPaths::system(),
+                        &driver::probe_live_hal,
+                    )?;
+                }
+                DriverAction::UninstallRoot => {
+                    driver::uninstall_root(
+                        &ops,
                         &driver::ApplyPaths::system(),
                         &driver::probe_live_hal,
                     )?;
                 }
                 DriverAction::Uninstall { remote } => {
                     let cfg = Config::load_optional(&layout.config())?;
-                    driver::uninstall(&ops, cfg.as_ref(), remote.as_deref(), is_tty)?;
+                    driver::uninstall(&ops, cfg.as_ref(), &running()?, remote.as_deref(), is_tty)?;
                 }
             }
         }
@@ -519,7 +553,8 @@ mod tests {
             "omnimic driver build --out /tmp/out --producer-uid 501 --allow-adhoc",
             "omnimic driver status --json --remote all",
             "omnimic driver install --remote ska --force --allow-adhoc",
-            "omnimic driver apply-root --bundle /tmp/OmniMic.driver",
+            "omnimic driver apply-root --bundle /tmp/OmniMic.driver --expected-uid 501",
+            "omnimic driver uninstall-root",
             "omnimic driver uninstall --remote all",
             "omnimic deploy --allow-adhoc",
             "omnimic install --allow-adhoc",
