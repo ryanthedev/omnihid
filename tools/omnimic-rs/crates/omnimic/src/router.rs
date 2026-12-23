@@ -24,7 +24,8 @@ use crate::{
     sink::{RingDriverBridge, attach_ring_writer, find_omnimic_driver},
     state::{Routing, Snapshot},
     transport::{
-        Launch, LocalHandoff, Log, Pcm, REKEY_AFTER_MS, Remote, RoundTrips, Transport, lock,
+        Launch, LocalHandoff, Log, Pcm, REKEY_AFTER_MS, ReconnectSignal, Remote, RoundTrips,
+        Transport, lock,
     },
 };
 use omnimic_ring::{OMNIMIC_UID, RingWriter};
@@ -418,13 +419,19 @@ impl Router {
             }
         }
         let all: Vec<_> = remotes.iter().map(|(_, r)| Arc::clone(r)).collect();
+        let reconnect = Arc::new(ReconnectSignal::default());
         let (capture_io, reader, shared) = capture_channel();
         // Prepare the capture DSP pipeline before starting capture or other threads,
         // propagating PrepareError loudly rather than falling back to `off`.
         let processed = if test_tone.is_none() {
             Some(
-                Processed::new(reader, settings, denoiser_config)
-                    .map_err(|e| io::Error::other(e.to_string()))?,
+                Processed::with_reconnect(
+                    reader,
+                    settings,
+                    denoiser_config,
+                    Arc::clone(&reconnect),
+                )
+                .map_err(|e| io::Error::other(e.to_string()))?,
             )
         } else {
             None
@@ -530,6 +537,7 @@ impl Router {
                 remotes: all.clone(),
                 local_handoff: Arc::clone(&local_handoff),
                 routing: Arc::clone(&routing),
+                reconnect: Arc::clone(&reconnect),
                 launch: Arc::clone(&launch),
                 discover: Arc::clone(&discover),
                 overlay: overlay.clone(),
@@ -766,9 +774,11 @@ struct TimestampFifo {
     len: usize,
     window: usize,
     latency_frames: usize,
+    wet_active: bool,
+    epoch_oldest_ns: Option<u64>,
 }
 impl TimestampFifo {
-    fn new(latency_frames: usize) -> Self {
+    fn new(latency_frames: usize, wet_active: bool) -> Self {
         let window = (latency_frames.div_ceil(BLOCK) + 1).clamp(1, TIMESTAMP_FIFO_CAP);
         Self {
             buf: [0; TIMESTAMP_FIFO_CAP],
@@ -776,13 +786,22 @@ impl TimestampFifo {
             len: 0,
             window,
             latency_frames,
+            wet_active,
+            epoch_oldest_ns: None,
         }
     }
     fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
+        self.epoch_oldest_ns = None;
     }
     fn push(&mut self, host_ns: u64) {
+        if self.wet_active {
+            self.epoch_oldest_ns = Some(match self.epoch_oldest_ns {
+                Some(prev) => prev.min(host_ns),
+                None => host_ns,
+            });
+        }
         if self.len == self.window {
             self.buf[self.head] = host_ns;
             self.head = (self.head + 1) % self.window;
@@ -822,6 +841,15 @@ impl TimestampFifo {
             _ => self.pre_fill_bound(host_ns, delay_ns),
         }
     }
+    /// Lower bound on ALL audio present in the pipeline's wet denoiser state epoch.
+    /// When wet denoising is active, equals `epoch_oldest_ns.min(window_oldest)`;
+    /// when `Off` or `mix == 0.0`, equals `window_oldest`.
+    fn state_epoch_oldest(&self, window_oldest: u64) -> u64 {
+        match self.epoch_oldest_ns {
+            Some(epoch_oldest) => window_oldest.min(epoch_oldest),
+            None => window_oldest,
+        }
+    }
     fn pre_fill_bound(&self, host_ns: u64, delay_ns: u64) -> u64 {
         let current_bound = host_ns.saturating_sub(delay_ns);
         if self.len == 0 {
@@ -834,6 +862,12 @@ impl TimestampFifo {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FrameStamps {
+    captured_ns: u64,
+    state_epoch_ns: u64,
+}
+
 /// Microphone audio after processing, with the time at which it was captured.
 struct Processed {
     reader: CaptureReader,
@@ -842,48 +876,93 @@ struct Processed {
     ts_fifo: TimestampFifo,
     route_gen: Option<u32>,
     last_capture_ns: Option<u64>,
+    reconnect: Arc<ReconnectSignal>,
+    reconnect_gen: u64,
+    pending_ready_ns: Option<u64>,
 }
 impl Processed {
+    #[cfg(test)]
     fn new(
         reader: CaptureReader,
         settings: Settings,
         denoiser: DenoiserConfig,
     ) -> Result<Self, PrepareError> {
+        Self::with_reconnect(
+            reader,
+            settings,
+            denoiser,
+            Arc::new(ReconnectSignal::default()),
+        )
+    }
+    fn with_reconnect(
+        reader: CaptureReader,
+        settings: Settings,
+        denoiser: DenoiserConfig,
+        reconnect: Arc<ReconnectSignal>,
+    ) -> Result<Self, PrepareError> {
+        let wet_active = denoiser.kind != crate::denoise::DenoiserKind::Off && denoiser.mix > 0.0;
         let processor = Denoiser::new(denoiser)?;
         let pipeline = Pipeline::with_processor(settings, processor)?;
-        let ts_fifo = TimestampFifo::new(pipeline.latency_frames());
+        let ts_fifo = TimestampFifo::new(pipeline.latency_frames(), wet_active);
+        let (reconnect_gen, _) = reconnect.snapshot();
         Ok(Self {
             reader,
             pipeline,
             ts_fifo,
             route_gen: None,
             last_capture_ns: None,
+            reconnect,
+            reconnect_gen,
+            pending_ready_ns: None,
         })
     }
-    /// The next frame, and a time no later than when its oldest sample was captured.
-    fn read(&mut self, now_ns: u64) -> Option<(Frame, u64)> {
+    /// The next frame, and timestamps bounding its contributing window and wet state epoch.
+    fn read(&mut self, now_ns: u64) -> Option<(Frame, FrameStamps)> {
         let mut frame = self.reader.read(now_ns)?;
-        // Audio from before an interruption, route change, or backward clock jump must not
-        // come out after it. Update `self.route_gen` and `self.last_capture_ns` unconditionally
-        // so flagged frames cannot trigger a second reset.
+        // Audio from before an interruption, route change, reconnect, or backward clock jump
+        // must not come out after it. Update `self.route_gen` and `self.last_capture_ns`
+        // unconditionally so flagged frames cannot trigger a second reset.
         let route_changed = self.route_gen.replace(frame.route_gen) != Some(frame.route_gen);
         let clock_jumped_back = self
             .last_capture_ns
             .replace(frame.host_ns)
             .is_some_and(|prev| frame.host_ns < prev);
+        let (reconn_gen, reconn_ready_ns) = self.reconnect.snapshot();
+        let reconnect_changed = reconn_gen != self.reconnect_gen;
+        if reconnect_changed {
+            self.reconnect_gen = reconn_gen;
+            self.pending_ready_ns = Some(reconn_ready_ns);
+        }
+        let crossed_ready = match self.pending_ready_ns {
+            Some(ready_ns) if frame.host_ns >= ready_ns => {
+                self.pending_ready_ns = None;
+                true
+            }
+            Some(_) => true,
+            None => false,
+        };
         if route_changed
             || clock_jumped_back
+            || reconnect_changed
+            || crossed_ready
             || frame.flags.contains(FrameFlags::DISCONTINUITY)
             || frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE)
         {
             self.pipeline.reset();
             self.ts_fifo.clear();
         }
-        // Resets all history first when the route generation changed.
+        // Resets all history first when the route generation or reconnect generation changed.
         self.pipeline.process_frame(&mut frame);
         self.ts_fifo.push(frame.host_ns);
         let captured_ns = self.ts_fifo.oldest_contributing(frame.host_ns);
-        Some((frame, captured_ns))
+        let state_epoch_ns = self.ts_fifo.state_epoch_oldest(captured_ns);
+        Some((
+            frame,
+            FrameStamps {
+                captured_ns,
+                state_epoch_ns,
+            },
+        ))
     }
 }
 enum Source {
@@ -1363,7 +1442,16 @@ impl Dsp {
         self.shared.set_route_gen(route_gen, now_ns);
         let (next, limiting, health) = match &mut self.source {
             Source::Tone(tone) => (
-                tone.read(route_gen, now_ns).map(|f| (f, f.host_ns)),
+                tone.read(route_gen, now_ns).map(|f| {
+                    let ns = f.host_ns;
+                    (
+                        f,
+                        FrameStamps {
+                            captured_ns: ns,
+                            state_epoch_ns: ns,
+                        },
+                    )
+                }),
                 false,
                 None,
             ),
@@ -1374,7 +1462,7 @@ impl Dsp {
                 (next, limiting, Some(health))
             }
         };
-        let Some((frame, captured_ns)) = next else {
+        let Some((frame, stamps)) = next else {
             return false;
         };
         if matches!(self.source, Source::Capture(_)) {
@@ -1399,7 +1487,8 @@ impl Dsp {
                 // A full ring means that the remote is offline, where stale audio is useless.
                 let _ = output.ring.push(Pcm {
                     route_gen: frame.route_gen,
-                    captured_ns,
+                    captured_ns: stamps.captured_ns,
+                    state_epoch_ns: stamps.state_epoch_ns,
                     timestamp: frame.seq * BLOCK as u64,
                     samples,
                 });
@@ -1976,7 +2065,7 @@ mod tests {
     fn timestamp_fifo_propagates_oldest_sample_across_multihop_gaps() {
         // DFN3 = 4 * 480 + 240 = 2160 frames = 45 ms (5 hops).
         let delay_frames = 4 * BLOCK + 240;
-        let mut fifo = TimestampFifo::new(delay_frames);
+        let mut fifo = TimestampFifo::new(delay_frames, false);
         assert!(fifo.window == 6 && TIMESTAMP_FIFO_CAP >= 11);
 
         // Frame 0 at 1000 ms, then an unmarked 20 ms gap before frame 1 at 1020 ms.
@@ -1997,7 +2086,7 @@ mod tests {
 
         // Verify >= 10 hops (100 ms) capacity without truncation.
         let ten_hop_frames = 10 * BLOCK;
-        let mut big = TimestampFifo::new(ten_hop_frames);
+        let mut big = TimestampFifo::new(ten_hop_frames, false);
         assert_eq!(big.window, 11);
         big.push(1000 * MS);
         for n in 1..=10 {
@@ -2356,7 +2445,7 @@ mod tests {
         // Part 1: Contributing-hop timestamp calculation on TimestampFifo and Processed
         // with non-uniform monotonic spacing (non-contributing later hops are never extrapolated).
         // DFN3 delay = 45 ms (full_hops=4, rem=240).
-        let mut fifo = TimestampFifo::new(4 * BLOCK + 240);
+        let mut fifo = TimestampFifo::new(4 * BLOCK + 240, false);
         let timestamps = [1000, 1010, 900, 1030, 1040, 1050, 1060, 1070, 1080];
         let mut fifo_out = Vec::new();
         for &t_ms in &timestamps {
@@ -2380,8 +2469,8 @@ mod tests {
         let mut captured = Vec::new();
         for &t_ms in &timestamps {
             feed(&mut io, 0.1, t_ms * MS);
-            let (_, captured_ns) = processed.read(1090 * MS).unwrap();
-            captured.push(captured_ns);
+            let (_, stamps) = processed.read(1090 * MS).unwrap();
+            captured.push(stamps.captured_ns);
             if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
                 worker.wait_offline().unwrap();
             }
@@ -2423,11 +2512,16 @@ mod tests {
             let level = if t_ms < 1020 { 0.5 } else { -0.25 };
             feed(&mut io2, level, t_ms * MS);
             let now_ns = (t_ms + 10) * MS;
-            let (frame, captured_ns) = proc2.read(now_ns).unwrap();
-            let is_live = crate::transport::live(captured_ns, ready_ns, now_ns);
+            let (frame, stamps) = proc2.read(now_ns).unwrap();
+            let is_live = crate::transport::live_epoch(
+                stamps.captured_ns,
+                stamps.state_epoch_ns,
+                ready_ns,
+                now_ns,
+            );
             if idx == 6 {
                 // Hop 6 mixes hop 1 tail (1015 ms, +0.5) and hop 2 head (1020 ms, -0.25): must be rejected.
-                assert_eq!(captured_ns, 1015 * MS);
+                assert_eq!(stamps.captured_ns, 1015 * MS);
                 assert!(
                     !is_live,
                     "boundary frame containing pre-reconnect tail must be rejected"
@@ -2436,7 +2530,7 @@ mod tests {
             }
             if idx == 7 {
                 // Hop 7 carries hop 2 tail (1025 ms) and hop 3 head (1030 ms): must be accepted.
-                assert_eq!(captured_ns, 1025 * MS);
+                assert_eq!(stamps.captured_ns, 1025 * MS);
                 assert!(is_live, "post-reconnect frame must be accepted");
                 accepted_post = true;
             }
@@ -2515,17 +2609,23 @@ mod tests {
                     ts,
                 );
                 let now_ns = ts + 10 * MS;
-                let (frame, captured_ns) = processed.read(now_ns).unwrap();
+                let (frame, stamps) = processed.read(now_ns).unwrap();
                 let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
                 assert!(
                     peak < 1e-6,
                     "{kind:?} leaked pre-jump wet audio at post-jump step {step}: peak={peak}"
                 );
-                if crate::transport::live(captured_ns, ready_ns, now_ns) {
+                if crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    ready_ns,
+                    now_ns,
+                ) {
                     live_frames += 1;
                     assert!(
-                        captured_ns >= ready_ns,
-                        "{kind:?} live frame captured_ns {captured_ns} < ready_ns {ready_ns}"
+                        stamps.state_epoch_ns >= ready_ns,
+                        "{kind:?} live frame state_epoch_ns {} < ready_ns {ready_ns}",
+                        stamps.state_epoch_ns
                     );
                 }
                 if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
@@ -2534,7 +2634,240 @@ mod tests {
             }
             assert!(
                 live_frames > 0,
-                "{kind:?} must accept post-jump frames via transport::live once latency clears"
+                "{kind:?} must accept post-jump frames via transport::live_epoch once latency clears"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_epoch_rejects_pre_ready_tainted_frames_until_reset_and_allows_monotonic_reconnect() {
+        for kind in [
+            crate::denoise::DenoiserKind::Rnnoise,
+            crate::denoise::DenoiserKind::Dfn3,
+        ] {
+            // Distinguishable 1 kHz tone for pre-ready audio.
+            let mut tone = [0.0_f32; BLOCK];
+            for (i, sample) in tone.iter_mut().enumerate() {
+                *sample =
+                    0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / RATE as f32).sin();
+            }
+            // Distinguishable 250 Hz tone for post-reconnect audio.
+            let mut post_tone = [0.0_f32; BLOCK];
+            for (i, sample) in post_tone.iter_mut().enumerate() {
+                *sample = 0.4 * (2.0 * std::f32::consts::PI * 250.0 * i as f32 / RATE as f32).sin();
+            }
+            let silence = [0.0_f32; BLOCK];
+
+            // Scenario (1): Distinguishable audio inside the backward-jump 900 ms hop itself,
+            // followed by post-ready frames (ready_ns = 990 ms) WITHOUT a reconnect reset.
+            // Because wet RNN/DFN3 state was tainted at 900 ms (< 990 ms), transport::live_epoch
+            // must reject EVERY frame in that epoch even after the 45 ms latency window passes
+            // 990 ms, until a reset occurs.
+            let (mut io, reader, shared) = capture_channel();
+            let reconnect = Arc::new(ReconnectSignal::default());
+            let mut processed = Processed::with_reconnect(
+                reader,
+                Settings::default(),
+                DenoiserConfig {
+                    kind,
+                    mix: 1.0,
+                    ..Default::default()
+                },
+                Arc::clone(&reconnect),
+            )
+            .unwrap();
+            shared.set_route_gen(1, 500 * MS);
+
+            // Seed pre-jump frame at 1050 ms so 900 ms is a backward jump.
+            io.capture(
+                &[BufferRef {
+                    data: &tone,
+                    channels: 1,
+                }],
+                1050 * MS,
+            );
+            let _ = processed.read(1060 * MS).unwrap();
+            if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                worker.wait_offline().unwrap();
+            }
+
+            // Backward-jump hop at 900 ms carries distinguishable tone, followed by frames
+            // up to 1080 ms (well past ready_ns = 990 ms + 45 ms latency).
+            let ready_ns = 990 * MS;
+            for step in 0..19_u64 {
+                let ts = (900 + step * 10) * MS;
+                let data = if step == 0 { &tone } else { &silence };
+                io.capture(&[BufferRef { data, channels: 1 }], ts);
+                let now_ns = ts + 10 * MS;
+                let (_, stamps) = processed.read(now_ns).unwrap();
+                assert!(
+                    stamps.state_epoch_ns <= 900 * MS,
+                    "{kind:?} step {step}: wet state_epoch_ns {} must remain <= 900 ms",
+                    stamps.state_epoch_ns
+                );
+                assert!(
+                    !crate::transport::live_epoch(
+                        stamps.captured_ns,
+                        stamps.state_epoch_ns,
+                        ready_ns,
+                        now_ns
+                    ),
+                    "{kind:?} step {step}: frame tainted by 900 ms wet history must be rejected for ready_ns=990 ms"
+                );
+                if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+
+            // Once reconnect_gen bumps at 1090 ms, wet state resets cleanly and post-ready
+            // frames pass even beyond MAX_AGE_NS (30+ hops = 300+ ms).
+            let reset_ready_ns = 1090 * MS;
+            reconnect.notify(reset_ready_ns);
+            let mut accepted_after_reset = 0_usize;
+            for step in 0..35_u64 {
+                let ts = (1090 + step * 10) * MS;
+                io.capture(
+                    &[BufferRef {
+                        data: &silence,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let now_ns = ts + 10 * MS;
+                let (frame, stamps) = processed.read(now_ns).unwrap();
+                let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+                assert!(
+                    peak < 1e-6,
+                    "{kind:?} leaked pre-reset wet audio at step {step}: peak={peak}"
+                );
+                if crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    reset_ready_ns,
+                    now_ns,
+                ) {
+                    accepted_after_reset += 1;
+                }
+                if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+            assert!(
+                accepted_after_reset >= 25,
+                "{kind:?} must keep accepting live frames past MAX_AGE_NS after reset (got {accepted_after_reset})"
+            );
+
+            // Scenario (2): Monotonic reconnect mid-stream (ready_ns = 2080 ms) bumping
+            // reconnect_gen. Pre-reconnect tone must never leak and post-reconnect audio passes.
+            let (mut io2, reader2, shared2) = capture_channel();
+            let reconnect2 = Arc::new(ReconnectSignal::default());
+            let mut proc2 = Processed::with_reconnect(
+                reader2,
+                Settings::default(),
+                DenoiserConfig {
+                    kind,
+                    mix: 1.0,
+                    ..Default::default()
+                },
+                Arc::clone(&reconnect2),
+            )
+            .unwrap();
+            shared2.set_route_gen(1, 1500 * MS);
+
+            // Populate wet RNN/DFN3 state with distinguishable 1 kHz tone at 2000..2070 ms.
+            for step in 0..8_u64 {
+                let ts = (2000 + step * 10) * MS;
+                io2.capture(
+                    &[BufferRef {
+                        data: &tone,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let _ = proc2.read(ts + 10 * MS).unwrap();
+                if let Denoiser::Dfn3(worker) = proc2.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+
+            // Monotonic reconnect at ready_ns = 2080 ms; even if a 2075 ms pre-ready frame
+            // was still queued, it must be rejected and 2080+ ms starts a clean wet epoch.
+            let mid_ready_ns = 2080 * MS;
+            reconnect2.notify(mid_ready_ns);
+            io2.capture(
+                &[BufferRef {
+                    data: &tone,
+                    channels: 1,
+                }],
+                2075 * MS,
+            );
+            let (_, pre_stamps) = proc2.read(2085 * MS).unwrap();
+            assert!(
+                !crate::transport::live_epoch(
+                    pre_stamps.captured_ns,
+                    pre_stamps.state_epoch_ns,
+                    mid_ready_ns,
+                    2085 * MS
+                ),
+                "{kind:?}: queued pre-ready frame (2075 ms) must be rejected"
+            );
+            if let Denoiser::Dfn3(worker) = proc2.pipeline.processor() {
+                worker.wait_offline().unwrap();
+            }
+
+            // First 8 post-reconnect frames are silence -> zero leakage from pre-reconnect tone.
+            for step in 0..8_u64 {
+                let ts = (2080 + step * 10) * MS;
+                io2.capture(
+                    &[BufferRef {
+                        data: &silence,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let now_ns = ts + 10 * MS;
+                let (frame, _) = proc2.read(now_ns).unwrap();
+                let peak = frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+                assert!(
+                    peak < 1e-6,
+                    "{kind:?} leaked pre-reconnect tone at step {step}: peak={peak}"
+                );
+                if let Denoiser::Dfn3(worker) = proc2.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+
+            // Next 10 post-reconnect frames carry post_tone -> accepted and audible.
+            let mut post_peak = 0.0_f32;
+            let mut post_accepted = 0_usize;
+            for step in 8..18_u64 {
+                let ts = (2080 + step * 10) * MS;
+                io2.capture(
+                    &[BufferRef {
+                        data: &post_tone,
+                        channels: 1,
+                    }],
+                    ts,
+                );
+                let now_ns = ts + 10 * MS;
+                let (frame, stamps) = proc2.read(now_ns).unwrap();
+                if crate::transport::live_epoch(
+                    stamps.captured_ns,
+                    stamps.state_epoch_ns,
+                    mid_ready_ns,
+                    now_ns,
+                ) {
+                    post_accepted += 1;
+                    post_peak =
+                        post_peak.max(frame.pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max));
+                }
+                if let Denoiser::Dfn3(worker) = proc2.pipeline.processor() {
+                    worker.wait_offline().unwrap();
+                }
+            }
+            assert!(
+                post_accepted >= 8 && post_peak > 0.05,
+                "{kind:?}: post-reconnect audio must pass cleanly (accepted={post_accepted}, peak={post_peak})"
             );
         }
     }

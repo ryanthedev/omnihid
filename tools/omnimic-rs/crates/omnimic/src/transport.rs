@@ -49,12 +49,35 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Monotonic reconnect notification shared between remote transports and the RT DSP thread.
+/// Bumped whenever a remote connection transitions to `Ready` so the DSP thread resets
+/// wet denoiser state cleanly at or after `ready_ns`.
+#[derive(Default)]
+pub struct ReconnectSignal {
+    generation: AtomicU64,
+    ready_ns: AtomicU64,
+}
+impl ReconnectSignal {
+    pub fn notify(&self, ready_ns: u64) {
+        self.ready_ns.fetch_max(ready_ns, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+    pub fn snapshot(&self) -> (u64, u64) {
+        let generation = self.generation.load(Ordering::Acquire);
+        let ready_ns = self.ready_ns.load(Ordering::Acquire);
+        (generation, ready_ns)
+    }
+}
+
 /// One processed 10 ms frame bound to a route.
 #[derive(Clone, Copy)]
 pub struct Pcm {
     pub route_gen: u32,
-    /// When its oldest audio was captured, on the clock of [`now_ns`].
+    /// When its oldest contributing sample was captured, on the clock of [`now_ns`].
     pub captured_ns: u64,
+    /// Lower bound on all audio present in the pipeline's wet state epoch
+    /// (`epoch_oldest_ns.min(captured_ns)` when wet denoising is active, or `captured_ns` otherwise).
+    pub state_epoch_ns: u64,
     pub timestamp: u64,
     pub samples: [i16; 480],
 }
@@ -275,6 +298,7 @@ pub struct Transport {
     /// Studio's local virtual mic handoff state.
     pub local_handoff: Arc<LocalHandoff>,
     pub routing: Arc<Routing>,
+    pub reconnect: Arc<ReconnectSignal>,
     pub launch: Launch,
     pub discover: Discover,
     /// All configured overlay addresses, and the one that belongs to this remote.
@@ -433,6 +457,7 @@ impl Transport {
         };
         // Whatever the ring still holds was captured for a connection that is gone.
         let ready_ns = now_ns();
+        self.reconnect.notify(ready_ns);
         let sink_backend = if device == omnimic_ring::OMNIMIC_UID {
             "shm_driver"
         } else {
@@ -531,6 +556,17 @@ fn pair(
 /// Whether audio belongs to the connection that began at `ready_ns` and is recent.
 pub(crate) fn live(captured_ns: u64, ready_ns: u64, now_ns: u64) -> bool {
     captured_ns >= ready_ns && now_ns.saturating_sub(captured_ns) < MAX_AGE_NS
+}
+
+/// Whether audio (including any wet denoiser state epoch) belongs to the connection
+/// that began at `ready_ns` and the frame itself is recent.
+pub(crate) fn live_epoch(
+    captured_ns: u64,
+    state_epoch_ns: u64,
+    ready_ns: u64,
+    now_ns: u64,
+) -> bool {
+    state_epoch_ns >= ready_ns && live(captured_ns, ready_ns, now_ns)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -801,7 +837,7 @@ impl<'a> Media<'a> {
         if self.phase != Phase::Active || self.generation != Some(pcm.route_gen) {
             return Ok(());
         }
-        if !live(pcm.captured_ns, self.ready_ns, now_ns()) {
+        if !live_epoch(pcm.captured_ns, pcm.state_epoch_ns, self.ready_ns, now_ns()) {
             return Ok(());
         }
         // Commit before the final route check. Whoever takes over after a later route

@@ -11,13 +11,16 @@ use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
+    ffi::{CStr, CString, OsStr},
     fs,
     io::{self, BufWriter, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::{Component, Path, PathBuf},
     time::Instant,
 };
-use tempfile::TempDir;
 
 /// Maximum mono float32 WAV frame count that fits within the 32-bit RIFF container limit.
 /// RIFF chunk size = (header - 8) + frames * 4 <= u32::MAX (header <= 64 bytes for IEEE float WAV).
@@ -209,79 +212,251 @@ fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
-/// Create a private `0700` staging directory inside `parent` so sibling processes cannot
-/// tamper with staged files before atomic rename.
-fn create_staging_dir(parent: &Path) -> io::Result<TempDir> {
-    fs::create_dir_all(parent)?;
-    let dir = tempfile::Builder::new()
-        .prefix(".omnimic-stage-")
-        .tempdir_in(parent)?;
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+fn os_str_to_cstring(s: &OsStr) -> io::Result<CString> {
+    CString::new(s.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path component contains interior NUL byte",
+        )
+    })
 }
 
-/// Verify that `dest` does not currently share `(dev, ino)` with the input or any other
-/// planned destination.
-fn check_destination_safe(
-    dest: &Path,
-    input_id: Option<(u64, u64)>,
-    other_destinations: &[&Path],
-) -> io::Result<()> {
-    if let Some(dest_id) = file_id(dest) {
-        if input_id == Some(dest_id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "output destination {} now shares inode with input; refusing to overwrite",
-                    dest.display()
-                ),
-            ));
+fn path_to_cstring(path: &Path) -> io::Result<CString> {
+    os_str_to_cstring(path.as_os_str())
+}
+
+fn file_name_cstring(path: &Path) -> io::Result<CString> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("destination path {} has no file name", path.display()),
+        )
+    })?;
+    os_str_to_cstring(name)
+}
+
+fn fstatat_id(dir_fd: RawFd, name: &CStr) -> io::Result<Option<(u64, u64)>> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
         }
-        for other in other_destinations {
-            if file_id(other) == Some(dest_id) {
+        return Err(err);
+    }
+    Ok(Some((st.st_dev as u64, st.st_ino)))
+}
+
+/// Pinned directory file descriptors for a destination parent directory and its private
+/// `0700` staging subdirectory. All staged file creates (`openat`), destination checks
+/// (`fstatat`), stale removals (`unlinkat`), and atomic publishes (`renameat`) operate
+/// strictly through these descriptors so parent-directory renames or symlink plants
+/// cannot redirect writes or clobber targets.
+struct PinnedStage {
+    parent_fd: OwnedFd,
+    stage_fd: OwnedFd,
+    stage_name: CString,
+    stage_path: PathBuf,
+    staged_files: Vec<CString>,
+}
+
+impl PinnedStage {
+    fn new(parent: &Path) -> io::Result<Self> {
+        fs::create_dir_all(parent)?;
+        let parent_c = path_to_cstring(parent)?;
+        let raw_parent = unsafe {
+            libc::open(
+                parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if raw_parent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let parent_fd = unsafe { OwnedFd::from_raw_fd(raw_parent) };
+
+        for _ in 0..64 {
+            let mut rand = [0u8; 8];
+            getrandom::getrandom(&mut rand).map_err(|e| io::Error::other(e.to_string()))?;
+            let stage_str = format!(".omnimic-stage-{:016x}", u64::from_ne_bytes(rand));
+            let stage_name = CString::new(stage_str.as_str())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), stage_name.as_ptr(), 0o700) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(err);
+            }
+            let raw_stage = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    stage_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_stage < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::unlinkat(
+                        parent_fd.as_raw_fd(),
+                        stage_name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    );
+                }
+                return Err(err);
+            }
+            let stage_fd = unsafe { OwnedFd::from_raw_fd(raw_stage) };
+            if unsafe { libc::fchmod(stage_fd.as_raw_fd(), 0o700) } != 0 {
+                let err = io::Error::last_os_error();
+                drop(stage_fd);
+                unsafe {
+                    libc::unlinkat(
+                        parent_fd.as_raw_fd(),
+                        stage_name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    );
+                }
+                return Err(err);
+            }
+            return Ok(Self {
+                parent_fd,
+                stage_fd,
+                stage_name,
+                stage_path: parent.join(stage_str),
+                staged_files: Vec::new(),
+            });
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique private staging directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.stage_path
+    }
+
+    /// Create a fresh staged file via `openat(..., O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0o600)`
+    /// and enforce `0o600` via `fchmod` so umask cannot widen permissions.
+    fn create_file(&mut self, name: &str) -> io::Result<fs::File> {
+        let cname =
+            CString::new(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let fd = unsafe {
+            libc::openat(
+                self.stage_fd.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+                libc::unlinkat(self.stage_fd.as_raw_fd(), cname.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        self.staged_files.push(cname);
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    /// Verify via `fstatat(parent_fd, final_name, AT_SYMLINK_NOFOLLOW)` that the destination
+    /// does not share `(dev, ino)` with `input_id` or any other planned destination.
+    fn check_dest_safe(
+        &self,
+        final_name: &CStr,
+        dest_display: &Path,
+        input_id: Option<(u64, u64)>,
+        other_destinations: &[&Path],
+    ) -> io::Result<()> {
+        if let Some(dest_id) = fstatat_id(self.parent_fd.as_raw_fd(), final_name)? {
+            if input_id == Some(dest_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "output destination {} now shares inode with {}; refusing to overwrite",
-                        dest.display(),
-                        other.display()
+                        "output destination {} now shares inode with input; refusing to overwrite",
+                        dest_display.display()
                     ),
                 ));
             }
+            for other in other_destinations {
+                if file_id(other) == Some(dest_id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "output destination {} now shares inode with {}; refusing to overwrite",
+                            dest_display.display(),
+                            other.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unlink_dest(&self, final_name: &CStr) -> io::Result<()> {
+        let rc = unsafe { libc::unlinkat(self.parent_fd.as_raw_fd(), final_name.as_ptr(), 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        staged_name: &str,
+        final_name: &CStr,
+        dest_display: &Path,
+        input_id: Option<(u64, u64)>,
+        other_destinations: &[&Path],
+    ) -> io::Result<()> {
+        let staged_c = CString::new(staged_name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        self.check_dest_safe(final_name, dest_display, input_id, other_destinations)?;
+        let rc = unsafe {
+            libc::renameat(
+                self.stage_fd.as_raw_fd(),
+                staged_c.as_ptr(),
+                self.parent_fd.as_raw_fd(),
+                final_name.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PinnedStage {
+    fn drop(&mut self) {
+        for name in &self.staged_files {
+            unsafe {
+                libc::unlinkat(self.stage_fd.as_raw_fd(), name.as_ptr(), 0);
+            }
+        }
+        unsafe {
+            libc::unlinkat(
+                self.parent_fd.as_raw_fd(),
+                self.stage_name.as_ptr(),
+                libc::AT_REMOVEDIR,
+            );
         }
     }
-    Ok(())
 }
 
-/// Re-check all planned destination `(dev, ino)` identities against `input_id` and against
-/// each other before publishing any staged file.
-fn check_all_destinations_safe(input_id: Option<(u64, u64)>, planned: &[&Path]) -> io::Result<()> {
-    for (idx, dest) in planned.iter().enumerate() {
-        let others: Vec<&Path> = planned
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| (i != idx).then_some(*p))
-            .collect();
-        check_destination_safe(dest, input_id, &others)?;
-    }
-    Ok(())
-}
-
-/// Re-check that `dest` does not share `(dev, ino)` with `input_id` or `other_destinations`,
-/// then atomically rename the staged file into `dest`.
-fn publish_staged(
-    staged: &Path,
-    dest: &Path,
-    input_id: Option<(u64, u64)>,
-    other_destinations: &[&Path],
-) -> io::Result<()> {
-    check_destination_safe(dest, input_id, other_destinations)?;
-    fs::rename(staged, dest)?;
-    Ok(())
-}
-
-fn write_wav_file(path: &Path, audio: &[f32]) -> io::Result<()> {
-    let file = fs::File::create(path)?;
+fn write_wav_to_file(file: fs::File, audio: &[f32]) -> io::Result<()> {
     let mut writer = WavWriter::new(
         BufWriter::new(file),
         WavSpec {
@@ -299,8 +474,7 @@ fn write_wav_file(path: &Path, audio: &[f32]) -> io::Result<()> {
     Ok(())
 }
 
-fn write_bytes_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::File::create(path)?;
+fn write_bytes_to_file(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.flush()?;
     Ok(())
@@ -374,7 +548,23 @@ fn percentiles(values: &[u64]) -> (u64, u64, u64) {
     (at(50), at(95), at(100))
 }
 
-fn render_mode(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<(Vec<f32>, ModeReport)> {
+struct RenderedAudio {
+    buffer: Vec<f32>,
+    delay: usize,
+    frames: usize,
+}
+
+impl RenderedAudio {
+    fn samples(&self) -> &[f32] {
+        &self.buffer[self.delay..self.delay + self.frames]
+    }
+}
+
+fn render_mode(
+    source: &[f32],
+    output: &Path,
+    dsp: &Dsp,
+) -> io::Result<(RenderedAudio, ModeReport)> {
     dsp.validate().map_err(io::Error::other)?;
     let frames = source.len();
     validate_wav_frame_count(frames)?;
@@ -400,7 +590,12 @@ fn render_mode(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<(Vec<f32>
     if health.faulted || health.missed_deadlines != 0 {
         return Err(io::Error::other("denoiser failed during offline render"));
     }
-    let audio = rendered[latency..latency + frames].to_vec();
+    let rendered = RenderedAudio {
+        buffer: rendered,
+        delay: latency,
+        frames,
+    };
+    let audio = rendered.samples();
     let (frame_us_p50, frame_us_p95, frame_us_max) = percentiles(&times);
     let report = ModeReport {
         denoiser: dsp.denoiser,
@@ -421,23 +616,24 @@ fn render_mode(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<(Vec<f32>
         frame_us_p95,
         frame_us_max,
         input_rms_dbfs: rms_dbfs(source),
-        output_rms_dbfs: rms_dbfs(&audio),
-        peak_dbfs: peak_dbfs(&audio),
+        output_rms_dbfs: rms_dbfs(audio),
+        peak_dbfs: peak_dbfs(audio),
     };
-    Ok((audio, report))
+    Ok((rendered, report))
 }
 
 /// Process a single WAV file with the resolved DSP settings.
 pub fn process_single(input: &Path, output: &Path, dsp: &Dsp) -> io::Result<ModeReport> {
     validate_destinations(input, &[output])?;
+    let final_name = file_name_cstring(output)?;
     let input_id = file_id(input);
     let source = read_wav(input)?;
     validate_wav_frame_count(source.len())?;
-    let (audio, report) = render_mode(&source, output, dsp)?;
-    let stage = create_staging_dir(parent_dir(output))?;
-    let staged_wav = stage.path().join("output.wav");
-    write_wav_file(&staged_wav, &audio)?;
-    publish_staged(&staged_wav, output, input_id, &[])?;
+    let (rendered, report) = render_mode(&source, output, dsp)?;
+    let mut stage = PinnedStage::new(parent_dir(output))?;
+    let file = stage.create_file("output.wav")?;
+    write_wav_to_file(file, rendered.samples())?;
+    stage.publish("output.wav", &final_name, output, input_id, &[])?;
     Ok(report)
 }
 
@@ -472,37 +668,40 @@ fn process_ab_with_hooks(
         planned.push(extra);
     }
     validate_destinations(input, &planned)?;
+    let extra_final_name = extra_output.map(file_name_cstring).transpose()?;
     let input_id = file_id(input);
     let source = read_wav(input)?;
     validate_wav_frame_count(source.len())?;
 
-    // Stage all rendered outputs inside private 0700 directories before touching any destination.
-    let ab_stage = create_staging_dir(ab_dir)?;
-    let extra_stage = match extra_output {
-        Some(extra) => Some(create_staging_dir(parent_dir(extra))?),
+    // Stage all rendered outputs inside pinned private 0700 directories before touching any destination.
+    let mut ab_stage = PinnedStage::new(ab_dir)?;
+    let mut extra_stage = match extra_output {
+        Some(extra) => Some(PinnedStage::new(parent_dir(extra))?),
         None => None,
     };
-    let staged_off = ab_stage.path().join("off.wav");
-    let staged_rnnoise = ab_stage.path().join("rnnoise.wav");
-    let staged_dfn3 = ab_stage.path().join("dfn3.wav");
-    let staged_report = ab_stage.path().join("report.json");
-    let staged_extra = extra_stage.as_ref().map(|d| d.path().join("extra.wav"));
+
+    let off_c = CString::new("off.wav").unwrap();
+    let rnnoise_c = CString::new("rnnoise.wav").unwrap();
+    let dfn3_c = CString::new("dfn3.wav").unwrap();
+    let report_c = CString::new("report.json").unwrap();
 
     let mut modes = Vec::with_capacity(3);
-    for (staged_path, out_path, kind) in [
-        (&staged_off, &off_path, DenoiserKind::Off),
-        (&staged_rnnoise, &rnnoise_path, DenoiserKind::Rnnoise),
-        (&staged_dfn3, &dfn3_path, DenoiserKind::Dfn3),
+    for (name, out_path, kind) in [
+        ("off.wav", &off_path, DenoiserKind::Off),
+        ("rnnoise.wav", &rnnoise_path, DenoiserKind::Rnnoise),
+        ("dfn3.wav", &dfn3_path, DenoiserKind::Dfn3),
     ] {
         before_mode(kind);
         let mut mode_dsp = dsp.clone();
         mode_dsp.denoiser = kind;
-        let (audio, report) = render_mode(&source, out_path, &mode_dsp)?;
-        write_wav_file(staged_path, &audio)?;
-        if let Some(ref extra_staged_path) = staged_extra
+        let (rendered, report) = render_mode(&source, out_path, &mode_dsp)?;
+        let file = ab_stage.create_file(name)?;
+        write_wav_to_file(file, rendered.samples())?;
+        if let Some(ref mut extra_st) = extra_stage
             && kind == dsp.denoiser
         {
-            write_wav_file(extra_staged_path, &audio)?;
+            let extra_file = extra_st.create_file("extra.wav")?;
+            write_wav_to_file(extra_file, rendered.samples())?;
         }
         modes.push(report);
     }
@@ -512,27 +711,49 @@ fn process_ab_with_hooks(
         modes,
     };
     let json = serde_json::to_string_pretty(&ab).map_err(io::Error::other)?;
-    write_bytes_file(&staged_report, format!("{json}\n").as_bytes())?;
+    let report_file = ab_stage.create_file("report.json")?;
+    write_bytes_to_file(report_file, format!("{json}\n").as_bytes())?;
 
     // Hook for verifying complete staging before any destination is touched.
     before_publish(ab_stage.path());
 
-    // Validate all final destination (dev, ino) identities against input and each other
+    // Validate all final destination (dev, ino) identities via fstatat(parent_fd, ..., AT_SYMLINK_NOFOLLOW)
     // before modifying any published file.
-    check_all_destinations_safe(input_id, &planned)?;
-
-    // Remove any stale pre-existing report.json before overwriting mode WAVs so a failed
-    // rerender mid-publish can never leave a stale report describing old files.
-    match fs::remove_file(&report_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    for (final_c, out_path) in [
+        (&off_c, &off_path),
+        (&rnnoise_c, &rnnoise_path),
+        (&dfn3_c, &dfn3_path),
+        (&report_c, &report_path),
+    ] {
+        let others: Vec<&Path> = planned
+            .iter()
+            .copied()
+            .filter(|p| *p != out_path.as_path())
+            .collect();
+        ab_stage.check_dest_safe(final_c, out_path, input_id, &others)?;
+    }
+    if let (Some(extra), Some(extra_st), Some(extra_c)) = (
+        extra_output,
+        extra_stage.as_ref(),
+        extra_final_name.as_deref(),
+    ) {
+        let extra_others: Vec<&Path> = planned.iter().copied().filter(|p| *p != extra).collect();
+        extra_st.check_dest_safe(extra_c, extra, input_id, &extra_others)?;
     }
 
-    for (staged_path, out_path, kind) in [
-        (&staged_off, &off_path, DenoiserKind::Off),
-        (&staged_rnnoise, &rnnoise_path, DenoiserKind::Rnnoise),
-        (&staged_dfn3, &dfn3_path, DenoiserKind::Dfn3),
+    // Remove any stale pre-existing report.json via unlinkat(parent_fd, ...) before overwriting
+    // mode WAVs so a failed rerender mid-publish can never leave a stale report describing old files.
+    ab_stage.unlink_dest(&report_c)?;
+
+    for (name, final_c, out_path, kind) in [
+        ("off.wav", &off_c, &off_path, DenoiserKind::Off),
+        (
+            "rnnoise.wav",
+            &rnnoise_c,
+            &rnnoise_path,
+            DenoiserKind::Rnnoise,
+        ),
+        ("dfn3.wav", &dfn3_c, &dfn3_path, DenoiserKind::Dfn3),
     ] {
         before_publish_mode(kind);
         let others: Vec<&Path> = planned
@@ -540,11 +761,15 @@ fn process_ab_with_hooks(
             .copied()
             .filter(|p| *p != out_path.as_path())
             .collect();
-        publish_staged(staged_path, out_path, input_id, &others)?;
+        ab_stage.publish(name, final_c, out_path, input_id, &others)?;
     }
-    if let (Some(extra), Some(extra_staged_path)) = (extra_output, staged_extra.as_deref()) {
+    if let (Some(extra), Some(extra_st), Some(extra_c)) = (
+        extra_output,
+        extra_stage.as_ref(),
+        extra_final_name.as_deref(),
+    ) {
         let extra_others: Vec<&Path> = planned.iter().copied().filter(|p| *p != extra).collect();
-        publish_staged(extra_staged_path, extra, input_id, &extra_others)?;
+        extra_st.publish("extra.wav", extra_c, extra, input_id, &extra_others)?;
     }
 
     // Publish report.json last once all WAVs are in place.
@@ -553,7 +778,13 @@ fn process_ab_with_hooks(
         .copied()
         .filter(|p| *p != report_path.as_path())
         .collect();
-    publish_staged(&staged_report, &report_path, input_id, &report_others)?;
+    ab_stage.publish(
+        "report.json",
+        &report_c,
+        &report_path,
+        input_id,
+        &report_others,
+    )?;
     Ok(ab)
 }
 
@@ -616,6 +847,7 @@ pub fn run_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn write_impulse_wav(path: &Path, frames: usize, impulse_at: usize) {
         let mut w = WavWriter::create(
@@ -926,5 +1158,93 @@ mod tests {
             !ab_dir.join("report.json").exists(),
             "stale report.json must be removed before overwriting mode WAVs on rerender"
         );
+    }
+
+    #[test]
+    fn staging_dir_replacement_with_planted_symlink_cannot_redirect_writes_or_clobber_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.wav");
+        write_impulse_wav(&input, 480, 100);
+        let ab_dir = dir.path().join("ab_pinned");
+        let victim = dir.path().join("victim.txt");
+        let victim_sentinel = b"do not clobber victim";
+        fs::write(&victim, victim_sentinel).unwrap();
+        let moved_aside = dir.path().join("moved_stage");
+
+        let report = process_ab_with_hooks(
+            &input,
+            &ab_dir,
+            None,
+            &Dsp::default(),
+            |kind| {
+                if kind == DenoiserKind::Rnnoise {
+                    // Rename the live `.omnimic-stage-*` directory away and replace its path
+                    // with a decoy directory containing symlinks pointing at `victim`.
+                    let stage_entry = fs::read_dir(&ab_dir)
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .find(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with(".omnimic-stage-")
+                        })
+                        .expect("staging dir must exist");
+                    let stage_path = stage_entry.path();
+                    fs::rename(&stage_path, &moved_aside).unwrap();
+                    fs::create_dir(&stage_path).unwrap();
+                    for name in ["rnnoise.wav", "dfn3.wav", "report.json"] {
+                        symlink(&victim, stage_path.join(name)).unwrap();
+                    }
+                }
+            },
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(report.modes.len(), 3);
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            victim_sentinel,
+            "pinned stage_fd must never follow a planted symlink in a replaced staging path"
+        );
+        for name in ["off.wav", "rnnoise.wav", "dfn3.wav"] {
+            let samples: Vec<f32> = WavReader::open(ab_dir.join(name))
+                .unwrap()
+                .into_samples::<f32>()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(samples.len(), 480, "{name}");
+        }
+        assert!(ab_dir.join("report.json").is_file());
+    }
+
+    #[test]
+    fn rendered_outputs_have_0600_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.wav");
+        write_impulse_wav(&input, 480, 100);
+
+        let single_out = dir.path().join("single.wav");
+        process_single(&input, &single_out, &Dsp::default()).unwrap();
+        assert_eq!(
+            fs::metadata(&single_out).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "single output must have 0600 permissions"
+        );
+
+        let ab_dir = dir.path().join("ab_perms");
+        let extra_out = dir.path().join("extra.wav");
+        process_ab(&input, &ab_dir, Some(&extra_out), &Dsp::default()).unwrap();
+        for path in [
+            ab_dir.join("off.wav"),
+            ab_dir.join("rnnoise.wav"),
+            ab_dir.join("dfn3.wav"),
+            ab_dir.join("report.json"),
+            extra_out,
+        ] {
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must have 0600 permissions", path.display());
+        }
     }
 }
