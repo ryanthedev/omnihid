@@ -51,6 +51,21 @@ pub struct DeviceInfo {
     pub sample_rate: f64,
 }
 
+/// What `OmniMic.driver` reports about itself in its `'omst'` property: a dictionary whose
+/// keys are the names of these fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingDriverStatus {
+    /// Session of the ring that was attached last.
+    pub session_id: u64,
+    pub closes: u64,
+    pub reopens: u64,
+    pub version: u32,
+    /// The driver panicked and only plays silence until it is restarted.
+    pub poisoned: bool,
+    pub client_count: u32,
+    pub attached: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Input,
@@ -75,6 +90,8 @@ pub enum BackendError {
     Rate(f64),
     /// An operating-system status code.
     Os(i32),
+    /// The driver's status lacks this entry, or it has the wrong type.
+    Status(&'static str),
 }
 impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -83,6 +100,7 @@ impl fmt::Display for BackendError {
             Self::Format => f.write_str("device format is not native packed Float32"),
             Self::Rate(hz) => write!(f, "device runs at {hz} Hz, not 48000 Hz"),
             Self::Os(code) => write!(f, "CoreAudio status {code}"),
+            Self::Status(key) => write!(f, "driver status has no valid {key:?}"),
         }
     }
 }

@@ -2,14 +2,14 @@
 use super::{
     ioproc::HalStream,
     object::{
-        Listener, Notifier, SYSTEM, address, get, get_blob, get_ids, get_string, global, has, set,
-        translate_uid,
+        Listener, Notifier, SYSTEM, address, get, get_blob, get_ids, get_status, get_string,
+        global, has, set, set_string, translate_uid,
     },
 };
 use crate::{
     backend::{
         AudioBackend, BackendError, DeviceId, DeviceInfo, Direction, MicAuthorization, OpenError,
-        Transport,
+        RingDriverStatus, Transport,
     },
     capture::CaptureIo,
     playback::PlaybackIo,
@@ -144,6 +144,28 @@ impl HalBackend {
             notifier,
             system: system_listeners(notifier)?,
         })
+    }
+    /// Set a device-wide property that takes a string, such as `'omrg'` of the driver.
+    pub fn set_string_property(
+        &self,
+        id: DeviceId,
+        selector: u32,
+        value: &str,
+    ) -> Result<(), BackendError> {
+        set_string(id, global(selector), value)
+    }
+    /// Read the driver's status from a device-wide property, `'omst'`. Fails if any of it
+    /// is missing.
+    pub fn get_status_plist(
+        &self,
+        id: DeviceId,
+        selector: u32,
+    ) -> Result<RingDriverStatus, BackendError> {
+        get_status(id, global(selector))
+    }
+    /// Channels of all streams in one direction. OmniMic's own device has no outputs.
+    pub fn device_channels(&self, id: DeviceId, direction: Direction) -> Result<u32, BackendError> {
+        channels(id, direction)
     }
     fn device_listeners(
         &self,
@@ -326,6 +348,9 @@ mod tests {
                 backend.check_format(d.id, Direction::Output)
             );
             assert_eq!(backend.device_by_uid(&d.uid).unwrap(), Some(d.id));
+            let channels = |direction| backend.device_channels(d.id, direction);
+            assert_eq!(channels(Direction::Input), Ok(d.input_channels));
+            assert_eq!(channels(Direction::Output), Ok(d.output_channels));
         }
         assert_eq!(backend.device_by_uid("no-such-uid").unwrap(), None);
         println!(
@@ -333,6 +358,21 @@ mod tests {
             backend.default_input(),
             backend.mic_authorization()
         );
+    }
+
+    /// Only `OmniMic.driver` has these properties, so nothing is changed.
+    #[test]
+    #[ignore = "queries the machine's real audio hardware"]
+    fn real_devices_reject_the_driver_properties() {
+        let backend = HalBackend::new().unwrap();
+        let devices = backend.list_devices().unwrap();
+        let other = devices.iter().find(|d| d.uid != "OmniMic_UID").unwrap();
+        let selector = u32::from_be_bytes(*b"omrg");
+        let set = backend.set_string_property(other.id, selector, "/omnimic.x");
+        assert!(matches!(set, Err(BackendError::Os(_))), "{set:?}");
+        let selector = u32::from_be_bytes(*b"omst");
+        let status = backend.get_status_plist(other.id, selector);
+        assert!(matches!(status, Err(BackendError::Os(_))), "{status:?}");
     }
 
     /// Registers listeners only: no stream is started and nothing prompts.

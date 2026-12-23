@@ -1,8 +1,10 @@
 //! Typed access to `AudioObject` properties and listeners.
-use crate::backend::{BackendError, event};
+use crate::backend::{BackendError, RingDriverStatus, event};
 use objc2_core_audio::*;
 use objc2_core_audio_types::AudioStreamBasicDescription;
-use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, ConcreteType,
+};
 use std::{
     ffi::c_void,
     mem::{MaybeUninit, size_of},
@@ -105,6 +107,79 @@ pub(super) fn get_string(
         .ok_or(BackendError::Os(kAudioHardwareUnspecifiedError))?;
     // SAFETY: the HAL returns CFString properties with a +1 retain for the caller.
     Ok(unsafe { CFRetained::from_raw(raw) }.to_string())
+}
+
+pub(super) fn set_string(
+    id: AudioObjectID,
+    mut address: AudioObjectPropertyAddress,
+    value: &str,
+) -> Result<(), BackendError> {
+    let value = CFString::from_str(value);
+    let mut data: *const CFString = &raw const *value;
+    // SAFETY: every pointer outlives the call. The property's data is the string reference,
+    // which the HAL retains if it keeps it.
+    check(unsafe {
+        AudioObjectSetPropertyData(
+            id,
+            NonNull::from(&mut address),
+            0,
+            null(),
+            data_size::<*const CFString>(),
+            NonNull::from(&mut data).cast(),
+        )
+    })
+}
+
+/// Read a property list, of any type.
+fn get_plist(
+    id: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) -> Result<CFRetained<CFType>, BackendError> {
+    // SAFETY: a nullable pointer; the zeroed initial value is `None`.
+    let raw = read::<Option<NonNull<CFType>>>(id, address, None)
+        .map(|v| unsafe { v.assume_init() })?
+        .ok_or(BackendError::Os(kAudioHardwareUnspecifiedError))?;
+    // SAFETY: the HAL returns property lists with a +1 retain for the caller.
+    Ok(unsafe { CFRetained::from_raw(raw) })
+}
+pub(super) fn get_status(
+    id: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) -> Result<RingDriverStatus, BackendError> {
+    parse_status(&*get_plist(id, address)?)
+}
+/// Every entry is required, so that a driver that does not match is noticed.
+fn parse_status(plist: &CFType) -> Result<RingDriverStatus, BackendError> {
+    let status: &CFDictionary = plist
+        .downcast_ref()
+        .ok_or(BackendError::Status("dictionary"))?;
+    // SAFETY: the keys and values of a property list are CF objects.
+    let status = unsafe { status.cast_unchecked::<CFType, CFType>() };
+    fn entry<T: ConcreteType>(
+        status: &CFDictionary<CFType, CFType>,
+        key: &'static str,
+    ) -> Result<CFRetained<T>, BackendError> {
+        status
+            .get(&CFString::from_str(key))
+            .and_then(|value| value.downcast::<T>().ok())
+            .ok_or(BackendError::Status(key))
+    }
+    let count = |key| {
+        let number = entry::<CFNumber>(status, key)?.as_i64();
+        let number = number.and_then(|n| u64::try_from(n).ok());
+        number.ok_or(BackendError::Status(key))
+    };
+    let small = |key| u32::try_from(count(key)?).map_err(|_| BackendError::Status(key));
+    let flag = |key| Ok(entry::<CFBoolean>(status, key)?.as_bool());
+    Ok(RingDriverStatus {
+        session_id: count("session_id")?,
+        closes: count("closes")?,
+        reopens: count("reopens")?,
+        version: small("version")?,
+        poisoned: flag("poisoned")?,
+        client_count: small("client_count")?,
+        attached: flag("attached")?,
+    })
 }
 
 /// Translate a persistent UID. Returns `None` when no such device is present.
@@ -296,6 +371,70 @@ mod tests {
             notifier.events.load(Ordering::Acquire),
             event::DEVICES | event::OVERLOAD
         );
+    }
+    fn status_with(change: Option<(&'static str, Option<&CFType>)>) -> CFRetained<CFDictionary> {
+        let number = CFNumber::new_i64;
+        let (session, closes, reopens) = (number(i64::MAX), number(2), number(3));
+        let (version, clients) = (CFNumber::new_i32(1), CFNumber::new_i32(4));
+        let mut entries: Vec<(&str, &CFType)> = vec![
+            ("session_id", &session),
+            ("closes", &closes),
+            ("reopens", &reopens),
+            ("version", &version),
+            ("poisoned", CFBoolean::new(false)),
+            ("client_count", &clients),
+            ("attached", CFBoolean::new(true)),
+        ];
+        if let Some((key, value)) = change {
+            entries.retain(|(k, _)| *k != key);
+            entries.extend(value.map(|v| (key, v)));
+        }
+        let keys: Vec<_> = entries.iter().map(|(k, _)| CFString::from_str(k)).collect();
+        let keys: Vec<&CFString> = keys.iter().map(|k| &**k).collect();
+        let values: Vec<&CFType> = entries.iter().map(|(_, v)| *v).collect();
+        let status = CFDictionary::from_slices(&keys, &values);
+        // SAFETY: only forgets the types of the entries.
+        unsafe { CFRetained::cast_unchecked(status) }
+    }
+    #[test]
+    fn driver_status_is_parsed() {
+        let expected = RingDriverStatus {
+            session_id: i64::MAX.unsigned_abs(),
+            closes: 2,
+            reopens: 3,
+            version: 1,
+            poisoned: false,
+            client_count: 4,
+            attached: true,
+        };
+        assert_eq!(parse_status(&status_with(None)), Ok(expected));
+        let more = CFNumber::new_i32(0);
+        let status = status_with(Some(("added_later", Some(&more))));
+        assert_eq!(parse_status(&status), Ok(expected));
+    }
+    #[test]
+    fn incomplete_driver_status_is_an_error() {
+        let text = CFString::from_str("1");
+        let negative = CFNumber::new_i32(-1);
+        for key in [
+            "session_id",
+            "closes",
+            "reopens",
+            "version",
+            "poisoned",
+            "client_count",
+            "attached",
+        ] {
+            let bad: [Option<&CFType>; 3] = [None, Some(&text), Some(&negative)];
+            for value in bad {
+                let status = status_with(Some((key, value)));
+                assert_eq!(parse_status(&status), Err(BackendError::Status(key)));
+            }
+        }
+        let large = CFNumber::new_i64(1 << 32);
+        let status = status_with(Some(("version", Some(&large))));
+        assert_eq!(parse_status(&status), Err(BackendError::Status("version")));
+        assert_eq!(parse_status(&text), Err(BackendError::Status("dictionary")));
     }
     #[test]
     fn missing_objects_report_lost() {

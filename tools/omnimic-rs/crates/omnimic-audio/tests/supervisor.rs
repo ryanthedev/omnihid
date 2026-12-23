@@ -77,6 +77,10 @@ impl Rig {
         self.supervisor.tick();
         std::iter::from_fn(|| self.reader.read(self.clock.now_ns())).collect()
     }
+    fn cycle_state(&mut self) -> State {
+        self.cycle(0);
+        self.supervisor.state()
+    }
     fn run_to(&mut self, wanted: State) {
         for _ in 0..2000 {
             if self.supervisor.state() == wanted {
@@ -308,6 +312,121 @@ fn denied_or_refused_inputs_are_never_opened() {
     rig.backend.with(|s| s.float_format = false);
     rig.supervisor.tick();
     assert_eq!(rig.supervisor.tick(), State::Fault(Fault::Refused));
+}
+
+/// OmniMic's own device, or one that is named like it.
+fn own_devices() -> Vec<DeviceInfo> {
+    // The guard must not depend on the driver reporting itself as virtual.
+    let transports = [
+        Transport::Virtual,
+        Transport::Usb,
+        Transport::BuiltIn,
+        Transport::Unknown,
+    ];
+    let names = [
+        (OMNIMIC_UID, "OmniMic"),
+        (OMNIMIC_UID, "renamed"),
+        ("other", "OmniMic"),
+        ("other", "My OMNIMIC 2"),
+        ("other", "omnimic"),
+    ];
+    let devices = transports.into_iter().flat_map(|transport| {
+        names.map(|(uid, name)| DeviceInfo {
+            name: name.into(),
+            output_channels: 0,
+            ..FakeBackend::device(9, uid, transport)
+        })
+    });
+    devices.collect()
+}
+
+#[test]
+fn omnimic_never_captures_itself() {
+    for device in own_devices() {
+        assert!(is_omnimic_device(&device));
+        for input in [None, Some(uid(&device.uid)), Some(name(&device.name))] {
+            let mut config = CaptureConfig {
+                input,
+                allow_virtual_input: false,
+            };
+            let mut rig = Rig::new(vec![device.clone()], config.clone());
+            assert_eq!(
+                resolve_input(&rig.backend, &config),
+                Err(ResolveError::SelfCapture(device.name.clone()))
+            );
+            assert_eq!(rig.supervisor.tick(), State::Fault(Fault::Refused));
+            for _ in 0..500 {
+                rig.cycle(0);
+            }
+            assert!(rig.opened().is_empty());
+            // The self-test records it on purpose.
+            config.allow_virtual_input = true;
+            let mut rig = Rig::new(vec![device.clone()], config);
+            rig.run_to(State::Running);
+            assert_eq!(rig.opened(), [9]);
+        }
+    }
+    let mic = FakeBackend::device(1, "PodMic USB", Transport::Usb);
+    assert!(!is_omnimic_device(&mic));
+}
+
+#[test]
+fn omnimic_as_the_promoted_default_is_refused_until_the_microphone_returns() {
+    for own in own_devices() {
+        let mic = FakeBackend::device(1, "PodMic USB", Transport::Usb);
+        let mut rig = Rig::new(vec![mic.clone(), own], CaptureConfig::default());
+        rig.run_to(State::Running);
+        // The microphone is unplugged, and macOS picks the only input left.
+        rig.backend.with(|s| {
+            s.devices.remove(0);
+            s.default_input = Some(9);
+        });
+        rig.events(event::DEVICES | event::DEVICE_ALIVE | event::DEFAULT_INPUT);
+        for _ in 0..500 {
+            assert_ne!(rig.cycle_state(), State::Running);
+        }
+        assert_eq!(rig.supervisor.stats().last_fault, Some(Fault::Refused));
+        assert_eq!(rig.opened(), [1]);
+        rig.backend.with(|s| {
+            s.devices.push(mic);
+            s.default_input = Some(1);
+        });
+        rig.events(event::DEVICES | event::DEFAULT_INPUT);
+        rig.run_to(State::Running);
+        assert_eq!(rig.opened(), [1, 1]);
+    }
+}
+
+#[test]
+fn omnimic_as_the_new_default_beside_the_microphone_is_refused() {
+    let mic = FakeBackend::device(1, "PodMic USB", Transport::Usb);
+    for own in own_devices() {
+        let mut rig = Rig::new(vec![mic.clone(), own], CaptureConfig::default());
+        rig.run_to(State::Running);
+        rig.backend.with(|s| s.default_input = Some(9));
+        rig.events(event::DEFAULT_INPUT);
+        for _ in 0..300 {
+            assert_ne!(rig.cycle_state(), State::Running);
+        }
+        assert_eq!(rig.opened(), [1]);
+    }
+}
+
+#[test]
+fn an_input_can_be_discovered_by_uid() {
+    let mut own = FakeBackend::device(9, OMNIMIC_UID, Transport::Virtual);
+    own.output_channels = 0;
+    let backend = FakeBackend::new(vec![own.clone()], None);
+    assert_eq!(resolve_input_by_uid(&backend, OMNIMIC_UID), Ok(own));
+    assert_eq!(
+        resolve_input_by_uid(&backend, "BlackHole2ch_UID"),
+        Err(ResolveError::Missing(uid("BlackHole2ch_UID")))
+    );
+    backend.with(|s| s.devices[0].input_channels = 0);
+    assert_eq!(
+        resolve_input_by_uid(&backend, OMNIMIC_UID),
+        Err(ResolveError::NoChannels(OMNIMIC_UID.into()))
+    );
 }
 
 #[test]

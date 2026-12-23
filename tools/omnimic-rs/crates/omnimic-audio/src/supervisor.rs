@@ -19,6 +19,8 @@ const RATE_TOLERANCE: f64 = 0.02;
 /// Healthy running time that clears the retry ladders. Longer than any detectable loop.
 const HEALTHY_NS: u64 = 30 * SEC;
 const HOTPLUG_NS: u64 = 100 * MS;
+/// The UID of the virtual microphone that `OmniMic.driver` provides.
+pub const OMNIMIC_UID: &str = "OmniMic_UID";
 
 /// How a configured device is identified. The kinds never stand in for each other:
 /// device names are not unique, and anyone can name a device like another's UID.
@@ -45,6 +47,8 @@ pub enum ResolveError {
     NoDefaultInput,
     /// A virtual or aggregate input without `allow_virtual_input`.
     SoftwareInput(String),
+    /// OmniMic's own output without `allow_virtual_input`.
+    SelfCapture(String),
     NoChannels(String),
     Backend(String),
 }
@@ -57,6 +61,7 @@ impl fmt::Display for ResolveError {
             Self::SoftwareInput(d) => {
                 write!(f, "refusing virtual or aggregate input {d:?}")
             }
+            Self::SelfCapture(d) => write!(f, "refusing to capture OmniMic itself: {d:?}"),
             Self::NoChannels(d) => write!(f, "device {d:?} has no channels in this direction"),
             Self::Backend(e) => write!(f, "device lookup failed: {e}"),
         }
@@ -98,6 +103,26 @@ pub fn resolve_output<B: AudioBackend>(
     }
     Ok(device)
 }
+/// Whether this is the virtual microphone that OmniMic plays into, or is named like it.
+/// This holds whatever transport the device reports. macOS can make it the default input
+/// when the real microphone is unplugged, and capturing it would feed OmniMic to itself.
+pub fn is_omnimic_device(device: &DeviceInfo) -> bool {
+    device.uid == OMNIMIC_UID || device.name.to_lowercase().contains("omnimic")
+}
+/// Look up an input by UID to find out whether it is there, such as OmniMic's own device.
+/// Unlike [`resolve_input`] this does not say that the device may be captured.
+pub fn resolve_input_by_uid<B: AudioBackend>(
+    backend: &B,
+    uid: &str,
+) -> Result<DeviceInfo, ResolveError> {
+    let device = find(backend, &DeviceSelector::Uid(uid.into()))?;
+    if device.input_channels == 0 {
+        return Err(ResolveError::NoChannels(device.name));
+    }
+    Ok(device)
+}
+/// The input to capture. Without `allow_virtual_input` this is never OmniMic's own device,
+/// however it was selected.
 pub fn resolve_input<B: AudioBackend>(
     backend: &B,
     config: &CaptureConfig,
@@ -114,6 +139,8 @@ pub fn resolve_input<B: AudioBackend>(
     };
     if device.input_channels == 0 {
         Err(ResolveError::NoChannels(device.name))
+    } else if is_omnimic_device(&device) && !config.allow_virtual_input {
+        Err(ResolveError::SelfCapture(device.name))
     } else if device.transport.is_software() && !config.allow_virtual_input {
         Err(ResolveError::SoftwareInput(device.name))
     } else {
@@ -125,6 +152,8 @@ pub fn resolve_input<B: AudioBackend>(
 pub struct CaptureConfig {
     /// `None` follows the system default.
     pub input: Option<DeviceSelector>,
+    /// Permit virtual and aggregate inputs, and OmniMic's own device. Only for tests of
+    /// the sink, never for the microphone.
     pub allow_virtual_input: bool,
 }
 
@@ -299,7 +328,7 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
         let fault = match error {
             BackendError::Lost => Fault::Lost,
             BackendError::Rate(_) => Fault::RateMismatch,
-            BackendError::Format | BackendError::Os(_) => Fault::Refused,
+            BackendError::Format | BackendError::Os(_) | BackendError::Status(_) => Fault::Refused,
         };
         self.fault(fault, error);
     }
@@ -354,6 +383,7 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
                     | ResolveError::Backend(_) => Fault::Lost,
                     ResolveError::Ambiguous(_)
                     | ResolveError::SoftwareInput(_)
+                    | ResolveError::SelfCapture(_)
                     | ResolveError::NoChannels(_) => Fault::Refused,
                 };
                 self.fault(fault, error);
