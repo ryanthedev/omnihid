@@ -30,6 +30,8 @@ struct Shared {
     ack: AtomicU64,
     stop: AtomicBool,
     failed: AtomicBool,
+    #[cfg(test)]
+    hold_rebuild: AtomicBool,
     dropped: AtomicU64,
     timings: metrics::Timings,
 }
@@ -65,10 +67,19 @@ fn serve(
     model: &mut DfTract,
     ports: &mut Ports,
     shared: &Shared,
-    epoch: u64,
+    mut epoch: u64,
 ) -> Result<(), PrepareError> {
+    let mut dirty = false;
     shared.ack.store(epoch, Release);
-    while !shared.stop.load(Acquire) && shared.epoch.load(Acquire) == epoch {
+    while !shared.stop.load(Acquire) {
+        let requested = shared.epoch.load(Acquire);
+        if requested != epoch {
+            if dirty {
+                break;
+            }
+            epoch = requested;
+            shared.ack.store(epoch, Release);
+        }
         let Some(mut packet) = ports.pending.take().or_else(|| ports.input.pop().ok()) else {
             thread::sleep(Duration::from_micros(100));
             continue;
@@ -77,23 +88,29 @@ fn serve(
         if packet.epoch != epoch {
             if packet.epoch == shared.epoch.load(Acquire) {
                 ports.pending = Some(packet);
-                break;
             }
             continue;
         }
-        let mut output = [0.; BLOCK];
-        let start = Instant::now();
-        model
-            .process(
-                ArrayView2::from_shape((1, BLOCK), &packet.pcm).map_err(error)?,
-                ArrayViewMut2::from_shape((1, BLOCK), &mut output).map_err(error)?,
-            )
-            .map_err(error)?;
-        shared.timings.record(start.elapsed().as_micros() as u64);
-        if !output.iter().all(|x| x.is_finite()) {
-            return Err(error("non-finite DFN3 output"));
+        // Even silence can advance recurrent state. Keep a fresh model untouched
+        // until the first signal, then process every hop to preserve its tail.
+        if dirty || packet.pcm.iter().any(|&x| x != 0.) {
+            dirty = true;
+            let mut output = [0.; BLOCK];
+            let start = Instant::now();
+            model
+                .process(
+                    ArrayView2::from_shape((1, BLOCK), &packet.pcm).map_err(error)?,
+                    ArrayViewMut2::from_shape((1, BLOCK), &mut output).map_err(error)?,
+                )
+                .map_err(error)?;
+            shared.timings.record(start.elapsed().as_micros() as u64);
+            if !output.iter().all(|x| x.is_finite()) {
+                return Err(error("non-finite DFN3 output"));
+            }
+            packet.pcm = output;
+        } else {
+            packet.pcm.fill(0.);
         }
-        packet.pcm = output;
         if shared.epoch.load(Acquire) == epoch && ports.output.push(packet).is_err() {
             // The RT side detects missing sequence numbers at the next deadline.
             shared.dropped.fetch_add(1, Relaxed);
@@ -125,6 +142,13 @@ fn worker(
             }
             tx.send(ports).map_err(error)?;
             drop(model);
+            #[cfg(test)]
+            while shared.hold_rebuild.load(Acquire) {
+                if shared.stop.load(Acquire) {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
             model = build(limit)?;
         }
         Ok(())
@@ -358,6 +382,42 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn reset_during_standby_rebuild() {
+        let mut p = AsyncDfn3Processor::new(DenoiserConfig {
+            kind: DenoiserKind::Dfn3,
+            ..Default::default()
+        })
+        .unwrap();
+        p.shared.hold_rebuild.store(true, Release);
+        p.process(&mut [0.9; BLOCK]);
+        p.wait_offline().unwrap();
+        // The first fence hands off to the only available pristine model.
+        // Subsequent fences must acknowledge even without a replacement.
+        for epoch in 1..=3 {
+            p.reset();
+            let start = Instant::now();
+            while p.shared.ack.load(Acquire) != epoch {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "epoch {epoch} stalled"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            if epoch == 1 {
+                continue;
+            }
+            for _ in 0..5 {
+                let mut hop = [0.; BLOCK];
+                p.process(&mut hop);
+                p.wait_offline().unwrap();
+                assert!(hop.iter().all(|x| x.to_bits() == 0));
+            }
+        }
+        assert_eq!(p.metrics().missed_deadlines, 0);
+        p.shared.hold_rebuild.store(false, Release);
+    }
+
     #[test]
     fn stale_or_unacknowledged_audio_never_passes() {
         let (mut p, mut ports) = controlled(OverloadPolicy::Silence);
