@@ -88,9 +88,9 @@ pub fn parse_attenuation_limit(raw: &str) -> Result<AttenuationLimit, String> {
     if raw.eq_ignore_ascii_case("unlimited") || raw.eq_ignore_ascii_case("none") {
         return Ok(AttenuationLimit(None));
     }
-    let val: f64 = raw
-        .parse()
-        .map_err(|_| format!("invalid attenuation limit '{raw}': expected 0..=60 or 'unlimited'"))?;
+    let val: f64 = raw.parse().map_err(|_| {
+        format!("invalid attenuation limit '{raw}': expected 0..=60 or 'unlimited'")
+    })?;
     if !val.is_finite() || !(0.0..=60.0).contains(&val) {
         return Err("attenuation_limit_db outside [0,60]".into());
     }

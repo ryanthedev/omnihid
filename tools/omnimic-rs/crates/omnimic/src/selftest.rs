@@ -244,7 +244,9 @@ pub fn denoiser_contract(settings: Settings, denoiser: DenoiserConfig) -> Result
     }
     let health = latency_pipe.processor().health();
     if health.faulted || health.missed_deadlines != 0 {
-        return Err(format!("{kind:?}: unhealthy during latency check: {health:?}"));
+        return Err(format!(
+            "{kind:?}: unhealthy during latency check: {health:?}"
+        ));
     }
 
     // 2. Verify route-generation privacy wipe under the caller's `settings`: loud audio on
@@ -290,7 +292,9 @@ pub fn denoiser_contract(settings: Settings, denoiser: DenoiserConfig) -> Result
     }
     let health = pipeline.processor().health();
     if health.faulted || health.missed_deadlines != 0 {
-        return Err(format!("{kind:?}: unhealthy after route_gen wipe: {health:?}"));
+        return Err(format!(
+            "{kind:?}: unhealthy after route_gen wipe: {health:?}"
+        ));
     }
     Ok(())
 }

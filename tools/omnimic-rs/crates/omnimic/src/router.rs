@@ -1949,10 +1949,12 @@ mod tests {
 
     #[test]
     fn dsp_telemetry_computes_percentiles_and_tracks_overloads_and_faults() {
-        let mut dsp_cfg = DspConfig::default();
-        dsp_cfg.denoiser = DenoiserKind::Dfn3;
-        dsp_cfg.attenuation_limit_db = Some(12.0);
-        dsp_cfg.mix = 0.8;
+        let dsp_cfg = DspConfig {
+            denoiser: DenoiserKind::Dfn3,
+            attenuation_limit_db: Some(12.0),
+            mix: 0.8,
+            ..Default::default()
+        };
         let telemetry = DspTelemetry::new(&dsp_cfg);
         let mut prev_overloads = 0;
 
@@ -1963,7 +1965,10 @@ mod tests {
         assert_eq!(s.denoiser, DenoiserKind::Dfn3);
         assert_eq!(s.attenuation_limit_db, Some(12.0));
         assert_eq!(s.mix, 0.8);
-        assert_eq!((s.dsp_us_p50, s.dsp_us_p95, s.dsp_us_max), (1000, 1900, 2000));
+        assert_eq!(
+            (s.dsp_us_p50, s.dsp_us_p95, s.dsp_us_max),
+            (1000, 1900, 2000)
+        );
         assert_eq!(s.dsp_overloads, 0);
         assert!(!s.denoiser_fault);
 

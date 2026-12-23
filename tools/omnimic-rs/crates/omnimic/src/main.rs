@@ -662,13 +662,7 @@ fn execute(command: Cmd) -> io::Result<ExitCode> {
                 limiter_ceiling_dbfs: ceiling_dbfs,
             };
             let dsp = overrides.apply(base)?;
-            let rendered = process::run_cli(
-                &input,
-                output.as_ref(),
-                ab_dir.as_ref(),
-                &dsp,
-                json,
-            )?;
+            let rendered = process::run_cli(&input, output.as_ref(), ab_dir.as_ref(), &dsp, json)?;
             println!("{rendered}");
             return Ok(ExitCode::SUCCESS);
         }
