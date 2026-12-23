@@ -10,7 +10,7 @@ use crate::{
     config::Config,
     control::{Control, answer, bind},
     dsp::{
-        BLOCK, Frame, RATE,
+        BLOCK, Frame, FrameFlags, RATE,
         dither::Dither,
         meter::Meter,
         pipeline::{Pipeline, Settings},
@@ -40,6 +40,8 @@ const LOG_POLL: Duration = Duration::from_millis(20);
 const SUPERVISE: Duration = Duration::from_millis(20);
 /// How often the DSP thread looks for a finished capture frame.
 const DSP_POLL: Duration = Duration::from_millis(2);
+/// Duration of one frame.
+const FRAME_NS: u64 = 10_000_000;
 /// Frames queued to a transport. It drains them every few milliseconds.
 const RING: usize = 16;
 /// RMS 0.177, as v1's selftest expects.
@@ -332,7 +334,7 @@ impl Router {
                         Supervisor::new(backend, clock, capture_config, capture_io, shared);
                     supervise(supervisor, &live, &stop, &log);
                 })?;
-                Source::Capture(Box::new((reader, Pipeline::new(settings))))
+                Source::Capture(Box::new(Processed::new(reader, settings)))
             }
         };
         let dsp = Dsp {
@@ -429,7 +431,6 @@ impl Tone {
         }
     }
     fn read(&mut self, route_gen: u32, now_ns: u64) -> Option<Frame> {
-        const FRAME_NS: u64 = 10_000_000;
         let due = *self.next_ns.get_or_insert(now_ns);
         if now_ns < due {
             return None;
@@ -450,8 +451,45 @@ impl Tone {
         Some(frame)
     }
 }
+/// Microphone audio after processing, with the time at which it was captured.
+struct Processed {
+    reader: CaptureReader,
+    pipeline: Pipeline,
+    /// When the oldest audio that `pipeline` still holds back was captured.
+    held_ns: Option<u64>,
+}
+impl Processed {
+    fn new(reader: CaptureReader, settings: Settings) -> Self {
+        Self {
+            reader,
+            pipeline: Pipeline::new(settings),
+            held_ns: None,
+        }
+    }
+    /// The next frame, and a time no later than when its oldest sample was captured.
+    fn read(&mut self, now_ns: u64) -> Option<(Frame, u64)> {
+        let mut frame = self.reader.read(now_ns)?;
+        // Audio from before an interruption must not come out after it. The sink may have
+        // been replaced in between, and the new one must not hear anything that old.
+        if frame.flags.contains(FrameFlags::DISCONTINUITY)
+            || frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE)
+        {
+            self.pipeline.reset();
+            self.held_ns = None;
+        }
+        // Resets all history first when the route generation changed.
+        self.pipeline.process_frame(&mut frame);
+        let delay_ns = self.pipeline.latency_frames() as u64 * 1_000_000_000 / u64::from(RATE);
+        // The frame starts with audio that processing held back. Capture times can jump
+        // without a flag, so remember when that audio was really captured.
+        let expected = frame.host_ns.saturating_sub(delay_ns);
+        let captured_ns = self.held_ns.map_or(expected, |held| held.min(expected));
+        self.held_ns = Some(expected + FRAME_NS);
+        Some((frame, captured_ns))
+    }
+}
 enum Source {
-    Capture(Box<(CaptureReader, Pipeline)>),
+    Capture(Box<Processed>),
     Tone(Tone),
 }
 struct Output {
@@ -488,20 +526,14 @@ impl Dsp {
         // Read after the route, so that audio from before a change is always older.
         let now_ns = clock.now_ns();
         self.shared.set_route_gen(route_gen, now_ns);
-        let (frame, limiting, delay) = match &mut self.source {
-            Source::Tone(tone) => (tone.read(route_gen, now_ns), false, 0),
+        let (next, limiting) = match &mut self.source {
+            Source::Tone(tone) => (tone.read(route_gen, now_ns).map(|f| (f, f.host_ns)), false),
             Source::Capture(capture) => {
-                let (reader, pipeline) = &mut **capture;
-                let mut frame = reader.read(now_ns);
-                if let Some(frame) = &mut frame {
-                    // Resets all history first when the route generation changed.
-                    pipeline.process_frame(frame);
-                }
-                let limiting = pipeline.limiter().is_active();
-                (frame, limiting, pipeline.latency_frames() as u64)
+                let next = capture.read(now_ns);
+                (next, capture.pipeline.limiter().is_active())
             }
         };
-        let Some(frame) = frame else {
+        let Some((frame, captured_ns)) = next else {
             return false;
         };
         self.live.output.update(&frame.pcm, limiting);
@@ -515,10 +547,7 @@ impl Dsp {
             // A full ring means that the remote is offline, where stale audio is useless.
             let _ = output.ring.push(Pcm {
                 route_gen: frame.route_gen,
-                // The frame starts with audio that processing held back.
-                captured_ns: frame
-                    .host_ns
-                    .saturating_sub(delay * 1_000_000_000 / u64::from(RATE)),
+                captured_ns,
                 timestamp: frame.seq * BLOCK as u64,
                 samples,
             });
@@ -531,6 +560,10 @@ impl Dsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::{
+        backend::FakeClock,
+        capture::{BufferRef, CaptureIo},
+    };
 
     #[test]
     fn tone_is_calibrated_and_paced() {
@@ -554,12 +587,11 @@ mod tests {
         }
         assert!(burst <= 6);
     }
-    /// Drives the DSP thread's body against a microphone callback that runs late.
-    #[test]
-    fn a_delayed_callback_cannot_reach_the_next_route() {
-        use crate::audio::{backend::FakeClock, capture::BufferRef};
-        const MS: u64 = 1_000_000;
-        let (mut io, reader, shared) = capture_channel();
+    const MS: u64 = 1_000_000;
+    type Remotes = Vec<(rtrb::Consumer<Pcm>, crate::net::Wakeup)>;
+    /// The DSP thread's body, with remotes on slots 0 and 2.
+    fn dsp() -> (Box<CaptureIo>, Dsp, Arc<Routing>, Remotes) {
+        let (io, reader, shared) = capture_channel();
         let routing = Arc::new(Routing::new(false));
         let mut consumers = Vec::new();
         let outputs = [0, 2].map(|slot| {
@@ -568,8 +600,8 @@ mod tests {
             consumers.push((consumer, wakeup));
             Output { slot, ring, waker }
         });
-        let mut dsp = Dsp {
-            source: Source::Capture(Box::new((reader, Pipeline::new(Settings::default())))),
+        let dsp = Dsp {
+            source: Source::Capture(Box::new(Processed::new(reader, Settings::default()))),
             shared: Arc::clone(&shared),
             routing: Arc::clone(&routing),
             live: Arc::new(Live {
@@ -582,15 +614,23 @@ mod tests {
             outputs: outputs.into(),
             dither: Dither::new(1),
         };
+        (io, dsp, routing, consumers)
+    }
+    /// Run a microphone callback with 10 ms of `level`.
+    fn feed(io: &mut CaptureIo, level: f32, host_ns: u64) {
+        let buffer = BufferRef {
+            data: &[level; BLOCK],
+            channels: 1,
+        };
+        io.capture(&[buffer], host_ns);
+    }
+    /// Drives the DSP thread's body against a microphone callback that runs late.
+    #[test]
+    fn a_delayed_callback_cannot_reach_the_next_route() {
+        let (mut io, mut dsp, routing, mut consumers) = dsp();
+        let mut feed = |level, host_ns| feed(&mut io, level, host_ns);
         let clock = FakeClock::default();
         clock.advance_ns(1000 * MS);
-        let mut feed = |level: f32, host_ns| {
-            let buffer = BufferRef {
-                data: &[level; BLOCK],
-                channels: 1,
-            };
-            io.capture(&[buffer], host_ns);
-        };
         routing.publish(Some(0), None, false, false, true);
         dsp.step(&clock);
         clock.advance_ns(10 * MS);
@@ -616,6 +656,60 @@ mod tests {
         assert!(samples.iter().all(|x| *x < 100), "the old route leaked");
         assert!(samples.iter().any(|x| *x < -8000));
         assert!(consumers[0].0.pop().is_err());
+    }
+    /// A sink reconnects while the microphone is interrupted. The limiter still held the
+    /// last 5 ms from before that when the sink became ready.
+    #[test]
+    fn a_reconnected_sink_never_hears_audio_from_before_it_was_ready() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Gap {
+            /// Silence stands in for the missing audio.
+            Silence,
+            /// The stream restarts before the DSP thread notices that it had stopped.
+            Restart,
+            /// Nothing but the capture times shows that audio is missing.
+            Unmarked,
+        }
+        for gap in [Gap::Silence, Gap::Restart, Gap::Unmarked] {
+            let (mut io, mut dsp, routing, mut consumers) = dsp();
+            let clock = FakeClock::default();
+            clock.advance_ns(1000 * MS);
+            routing.publish(Some(0), None, false, false, true);
+            dsp.step(&clock);
+            clock.advance_ns(10 * MS);
+            feed(&mut io, 0.5, 1000 * MS);
+            while dsp.step(&clock) {}
+            assert!(consumers[0].0.pop().unwrap().samples[BLOCK - 1] > 16_000);
+
+            let ready_ns = 1012 * MS;
+            if gap == Gap::Silence {
+                clock.advance_ns(10 * MS);
+                while dsp.step(&clock) {}
+                assert_eq!(consumers[0].0.slots(), 1, "no silence was substituted");
+            } else {
+                clock.advance_ns(20 * MS);
+            }
+            if gap == Gap::Restart {
+                io.begin_epoch();
+            }
+            for n in 0..3 {
+                feed(&mut io, -0.25, (1020 + n * 10) * MS);
+                clock.advance_ns(10 * MS);
+                while dsp.step(&clock) {}
+            }
+            // What the transport of the new connection lets through.
+            let mut heard = Vec::new();
+            while let Ok(pcm) = consumers[0].0.pop() {
+                // A marked gap clears what was held back, whoever is listening.
+                let clean = pcm.samples.iter().all(|x| *x < 100);
+                assert!(clean || gap == Gap::Unmarked, "{gap:?}: old audio kept");
+                if crate::transport::live(pcm.captured_ns, ready_ns, clock.now_ns()) {
+                    heard.extend(pcm.samples);
+                }
+            }
+            assert!(heard.iter().all(|x| *x < 100), "{gap:?}: old audio leaked");
+            assert!(heard.iter().any(|x| *x < -8000), "{gap:?}: no new audio");
+        }
     }
     #[test]
     fn second_router_is_refused() {

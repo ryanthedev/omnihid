@@ -16,7 +16,8 @@ pub struct LogTail {
 pub struct Followed {
     pub lines: Vec<String>,
     /// Why the current file could not be read. Any lines are then from a file that has been
-    /// removed, and what they say about the slot may be out of date.
+    /// removed, and what they say about the slot may be out of date. Without trouble after
+    /// trouble, all lines are from the file that is now at the path.
     pub trouble: Option<String>,
 }
 impl LogTail {
@@ -43,7 +44,7 @@ impl LogTail {
         }
     }
     pub fn poll(&mut self) -> io::Result<Vec<String>> {
-        self.following = false;
+        let was_following = std::mem::replace(&mut self.following, false);
         let identity = |m: fs::Metadata| (m.dev(), m.ino());
         let latest = match fs::metadata(&self.path) {
             Ok(m) => Some(identity(m)),
@@ -53,8 +54,13 @@ impl LogTail {
         let mut lines = vec![];
         if let Some(file) = &self.current {
             let same = Some(identity(file.metadata()?)) == latest;
-            self.drain(&mut lines)?;
-            if same || latest.is_none() {
+            let replaced = !same && latest.is_some();
+            // Finish a file that was just rotated out. If it was already lost, what it still
+            // says is out of date, and must not pass for something the new file says.
+            if !replaced || was_following {
+                self.drain(&mut lines)?;
+            }
+            if !replaced {
                 self.following = same;
                 return Ok(lines);
             }

@@ -411,7 +411,7 @@ fn pair(
 }
 
 /// Whether audio belongs to the connection that began at `ready_ns` and is recent.
-fn live(captured_ns: u64, ready_ns: u64, now_ns: u64) -> bool {
+pub(crate) fn live(captured_ns: u64, ready_ns: u64, now_ns: u64) -> bool {
     captured_ns >= ready_ns && now_ns.saturating_sub(captured_ns) < MAX_AGE_NS
 }
 

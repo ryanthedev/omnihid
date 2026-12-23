@@ -221,6 +221,44 @@ fn losing_the_slot_log_closes_the_route_until_the_slot_is_seen() {
     control.command("unlock").unwrap();
     assert_eq!(control.routing.load().effective_target, None);
 }
+/// The lost log goes on to name a slot, and a new log appears, between the same two polls.
+#[test]
+fn a_replacement_log_is_not_mixed_with_the_one_that_was_lost() {
+    let d = tempdir().unwrap();
+    let (path, aside) = (d.path().join("latest"), d.path().join("aside"));
+    for replacement in ["", "free heap=42\n"] {
+        fs::write(&path, "booting into slot 0\n").unwrap();
+        let mut tail = LogTail::new(path.clone());
+        let mut control = Control::new(Config::default(), d.path().join("state.json")).unwrap();
+        let mut follow = || {
+            control.follow(tail.follow(), Instant::now());
+            (
+                control.routing.load(),
+                control.status()["slot_log_error"].is_null(),
+            )
+        };
+        let (open, tracked) = follow();
+        assert_eq!((open.effective_target, tracked), (Some(0), true));
+        fs::rename(&path, &aside).unwrap();
+        let (lost, tracked) = follow();
+        assert_eq!((lost.effective_target, tracked), (None, false));
+
+        let append = |path, line: &str| {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file, "{line}").unwrap();
+        };
+        append(&aside, "slot 2 switch complete");
+        fs::write(&path, replacement).unwrap();
+        for _ in 0..2 {
+            let (route, tracked) = follow();
+            assert_eq!((route.observed_slot, route.effective_target), (None, None));
+            assert_eq!((route.route_gen, tracked), (lost.route_gen, true));
+            append(&aside, "slot 2 switch complete");
+        }
+        append(&path, "slot 0 switch complete");
+        assert_eq!(follow().0.effective_target, Some(0));
+    }
+}
 #[test]
 fn a_replayed_log_opens_only_its_final_route() {
     let d = tempdir().unwrap();
