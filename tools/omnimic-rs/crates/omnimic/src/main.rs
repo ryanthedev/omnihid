@@ -19,24 +19,36 @@ fn embedded_plist() {
 }
 use clap::{Parser, Subcommand};
 use omnimic::{
+    alloc_count::Counting,
     audio::{
         backend::AudioBackend,
         hal::HalBackend,
-        tcc::{REQUEST_TIMEOUT, request_access},
+        tcc::{REQUEST_TIMEOUT, authorization_status, request_access},
     },
+    bench,
     config::{self, Config},
-    control, devices, net,
+    control, deploy, devices, diag, install, net,
+    ops::{self, Layout, Ops, System, Timing},
     router::{self, Router},
+    selftest::{self, Wiring},
     sink,
 };
 use std::{
     fs::File,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 
+/// The DSP path must not use the heap, and `omnimic bench --offline` proves it.
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Routes the microphone to whichever Mac OmniHID is controlling.
 #[derive(Parser)]
+#[command(name = "omnimic", version = ops::VERSION)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -73,16 +85,40 @@ enum Cmd {
     Sink(SinkArgs),
     /// List audio devices.
     Devices,
-    Deploy,
-    Install,
+    /// Build a release and copy it to every remote. Never touches v1's omnimic-sink.
+    Deploy(Signing),
+    /// Install and start the router on this Mac Studio, after backing up v1.
+    Install(Signing),
+    /// Stop and remove the router. Keeps the config and the v1 backup.
     Uninstall,
     Start,
     Stop,
+    /// Play a tone on each remote in turn and measure all of them. Stop the router first.
+    ///
+    /// Exits with 0 if everything passed, with 2 if playback is right but macOS withheld the
+    /// loopback recording, and with 1 for any other failure.
     Selftest,
+    /// Check the config, signature, consent, logs, and every remote.
+    #[command(alias = "doctor")]
     Diag,
-    Doctor,
-    Bench,
+    /// Measure each remote's UDP connection, or the DSP cost with --offline.
+    Bench {
+        /// Measure only processing time and heap use, without any remote.
+        #[arg(long, conflicts_with = "duration")]
+        offline: bool,
+        /// Seconds to watch the running router.
+        #[arg(long, value_name = "SECS", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        duration: u64,
+    },
+    /// Stop v2 and return to the backed-up v1. Needs no network.
     RollbackV1,
+}
+#[derive(clap::Args)]
+struct Signing {
+    /// Without a Developer ID, sign ad hoc. macOS then forgets microphone access at every
+    /// build.
+    #[arg(long)]
+    allow_adhoc: bool,
 }
 #[derive(clap::Args)]
 #[group(required = true, multiple = false)]
@@ -171,20 +207,116 @@ fn serve(dir: &Path, args: SinkArgs) -> io::Result<()> {
     }
     Ok(())
 }
-fn main() -> io::Result<()> {
-    let cli = Cli::parse();
-    let dir =
-        PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?)
-            .join(".config/omnimic");
-    let command = match cli.command {
-        Cmd::Status { pretty, watch } => {
-            return status(&dir.join("control.sock"), pretty, watch);
+/// Measure, print, and tell whether the result is acceptable.
+fn bench(layout: &Layout, offline: bool, duration: u64) -> io::Result<bool> {
+    let mut out = io::stdout();
+    if offline {
+        let config = Config::load_optional(&layout.config())?.unwrap_or_default();
+        let result = bench::offline((&config.dsp).into(), 20_000);
+        if cfg!(debug_assertions) {
+            writeln!(out, "debug build: times are not representative")?;
         }
-        Cmd::Run { test_tone } => return run(dir, test_tone),
-        Cmd::Sink(args) => return serve(&dir, args),
+        writeln!(out, "ns/frame {}  (a frame is 10 ms)", result.ns_per_frame)?;
+        match result.heap_calls {
+            Some(calls) => writeln!(out, "heap calls {calls}")?,
+            None => writeln!(out, "heap calls were not counted")?,
+        }
+        return Ok(result.heap_calls == Some(0));
+    }
+    let remotes = bench::live(&layout.socket(), Duration::from_secs(duration))?;
+    for (name, quality) in &remotes {
+        writeln!(out, "{name}\n{}", quality.report())?;
+    }
+    Ok(!remotes.is_empty() && remotes.values().all(bench::Quality::answered))
+}
+/// The commands that change or examine the installation.
+fn operate(command: Cmd, layout: &Layout) -> io::Result<ExitCode> {
+    let say = |line: &str| println!("{line}");
+    let ops = Ops {
+        runner: &System,
+        layout,
+        timing: Timing::default(),
+        say: &say,
+    };
+    let running = || std::env::current_exe()?.canonicalize();
+    let config = || {
+        let path = layout.config();
+        Config::load(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot load {}: {e}", path.display())))
+    };
+    let done = |ok| {
+        if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    };
+    match command {
+        Cmd::Deploy(Signing { allow_adhoc }) => {
+            let config = config()?;
+            let binary = ops::release_binary(&ops, &running()?)?;
+            deploy::deploy(&ops, &config, &binary, allow_adhoc)?;
+        }
+        Cmd::Install(Signing { allow_adhoc }) => {
+            let binary = ops::release_binary(&ops, &running()?)?;
+            install::install(&ops, &binary, allow_adhoc)?;
+        }
+        Cmd::Uninstall => install::uninstall(&ops)?,
+        Cmd::Start => install::start(&ops)?,
+        Cmd::Stop => install::stop(&ops)?,
+        Cmd::RollbackV1 => install::rollback_v1(&ops)?,
+        Cmd::Selftest => {
+            let config = config()?;
+            let log: omnimic::transport::Log = Arc::new(|line| eprintln!("{line}"));
+            let wiring = Wiring::real(&config, Arc::clone(&log));
+            let outcome = selftest::selftest(&ops, config, wiring, log)?;
+            return Ok(ExitCode::from(outcome as u8));
+        }
+        Cmd::Diag => {
+            let checks = diag::diagnose(&ops, &running()?, authorization_status());
+            return Ok(done(diag::report(&ops, &checks)));
+        }
+        Cmd::Bench { offline, duration } => {
+            return bench(layout, offline, duration).map(done);
+        }
+        _ => unreachable!("handled by the caller"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+fn main() -> ExitCode {
+    match execute(Cli::parse().command) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("omnimic: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+fn execute(command: Cmd) -> io::Result<ExitCode> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
+    let layout = Layout {
+        home: home.into(),
+        // SAFETY: always succeeds and takes no arguments.
+        uid: unsafe { libc::getuid() },
+    };
+    let dir = layout.dir();
+    let request = match command {
+        Cmd::Status { pretty, watch } => {
+            status(&layout.socket(), pretty, watch)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Cmd::Run { test_tone } => {
+            run(dir, test_tone)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Cmd::Sink(args) => {
+            serve(&dir, args)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Cmd::Devices => {
             let devices = devices::list(&hal()?).map_err(io::Error::other)?;
-            return writeln!(io::stdout(), "{devices:#}");
+            writeln!(io::stdout(), "{devices:#}")?;
+            return Ok(ExitCode::SUCCESS);
         }
         Cmd::Mute => "mute".into(),
         Cmd::Unmute => "unmute".into(),
@@ -193,24 +325,31 @@ fn main() -> io::Result<()> {
         Cmd::Lock { target } => format!("lock {target}"),
         Cmd::Logs => {
             io::copy(&mut File::open(dir.join("omnimic.log"))?, &mut io::stdout())?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Cmd::Config {
             action: ConfigAction::Migrate,
-        } => return config::migrate(&dir.join("config.json")),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "command not implemented yet",
-            ));
+        } => {
+            config::migrate(&layout.config())?;
+            return Ok(ExitCode::SUCCESS);
         }
+        operation @ (Cmd::Deploy(_)
+        | Cmd::Install(_)
+        | Cmd::Uninstall
+        | Cmd::Start
+        | Cmd::Stop
+        | Cmd::Selftest
+        | Cmd::Diag
+        | Cmd::Bench { .. }
+        | Cmd::RollbackV1) => return operate(operation, &layout),
     };
-    let reply = control::request(&dir.join("control.sock"), &command)?;
+    let reply = control::request(&layout.socket(), &request)?;
     println!("{reply}");
-    if reply.get("error").is_some() {
-        std::process::exit(1)
-    }
-    Ok(())
+    Ok(if reply.get("error").is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 #[cfg(test)]
@@ -231,6 +370,15 @@ mod tests {
             "omnimic sink --udp",
             "omnimic sink --check-device BlackHole",
             "omnimic sink --probe-input 3",
+            "omnimic deploy --allow-adhoc",
+            "omnimic install --allow-adhoc",
+            "omnimic rollback-v1",
+            "omnimic selftest",
+            "omnimic diag",
+            "omnimic doctor",
+            "omnimic bench",
+            "omnimic bench --offline",
+            "omnimic bench --duration 5",
         ] {
             assert!(accepts(args), "{args}");
         }
@@ -239,6 +387,8 @@ mod tests {
             "omnimic sink",
             "omnimic sink --udp --probe-input 3",
             "omnimic sink --probe-input 0",
+            "omnimic bench --offline --duration 5",
+            "omnimic bench --duration 0",
         ] {
             assert!(!accepts(args), "{args}");
         }

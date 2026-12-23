@@ -1,7 +1,7 @@
 //! `omnimic run`: follow the active slot and send the microphone only there.
 use crate::{
     audio::{
-        backend::{AudioBackend, Clock},
+        backend::{AudioBackend, Clock, MicAuthorization},
         capture::{CaptureReader, CaptureShared, capture_channel},
         hal::MachClock,
         rt::{Qos, set_qos, set_time_constraint},
@@ -19,7 +19,7 @@ use crate::{
     logger::Logger,
     net::{Discover, Waker, overlay_v4, waker},
     state::Routing,
-    transport::{Launch, Log, Pcm, REKEY_AFTER_MS, Remote, Transport, lock},
+    transport::{Launch, Log, Pcm, REKEY_AFTER_MS, Remote, RoundTrips, Transport, lock},
 };
 use rtrb::{Producer, RingBuffer};
 use serde_json::{Value, json};
@@ -50,6 +50,7 @@ const TONE_PEAK: f64 = 0.25;
 #[derive(Default)]
 struct CaptureStatus {
     state: Option<State>,
+    authorization: Option<MicAuthorization>,
     device: Option<String>,
     stats: Stats,
 }
@@ -80,6 +81,8 @@ impl Live {
             "state": state,
             "test_tone_hz": self.test_tone,
             "input_device": capture.device,
+            // Consent belongs to the responsible process, so only the router can tell its own.
+            "microphone_access": capture.authorization.map(crate::sink::authorization_name),
             "rms_dbfs": dbfs(output.rms),
             "peak_dbfs": dbfs(output.peak),
             "noise_floor_dbfs": dbfs(output.noise_floor),
@@ -106,6 +109,8 @@ impl Live {
                 "route_ip": s.route_ip,
                 "path_kind": s.path_kind,
                 "rtt_ms": s.rtt_ms,
+                "lan_rtt_ms": s.lan_rtt_ms,
+                "overlay_rtt_ms": s.overlay_rtt_ms,
                 "jitter_ms": s.jitter_ms,
                 "loss_pct": s.loss_pct,
                 "underruns": s.underruns,
@@ -123,6 +128,16 @@ impl Live {
                 "last_error": s.last_error,
             });
             (r.name.clone(), value)
+        };
+        Value::Object(self.remotes.iter().map(one).collect())
+    }
+    /// Every recent round trip by remote and path, for `omnimic bench`.
+    pub fn round_trips_json(&self) -> Value {
+        let path = |p: &RoundTrips| json!({"count": p.count, "recent_us": p.recent_us});
+        let one = |r: &Arc<Remote>| {
+            let [lan, overlay] = r.round_trips();
+            let paths = json!({"lan": path(&lan), "overlay": path(&overlay)});
+            (r.name.clone(), paths)
         };
         Value::Object(self.remotes.iter().map(one).collect())
     }
@@ -163,7 +178,7 @@ pub fn file_log(path: PathBuf, settings: crate::config::Logging) -> Log {
 }
 
 /// Take the single-router lock without waiting.
-fn acquire(path: &Path) -> io::Result<File> {
+pub(crate) fn acquire(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -184,6 +199,7 @@ pub struct Router {
     stop: Arc<AtomicBool>,
     socket: PathBuf,
     threads: Vec<(String, JoinHandle<()>)>,
+    remotes: Vec<Arc<Remote>>,
     _lock: File,
 }
 impl Router {
@@ -209,11 +225,7 @@ impl Router {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let settings = Settings {
-            gain_db: config.dsp.gain_db,
-            hpf_hz: config.dsp.hpf_hz,
-            limiter_ceiling_dbfs: config.dsp.limiter_ceiling_dbfs,
-        };
+        let settings = Settings::from(&config.dsp);
         let capture_config = CaptureConfig {
             input: config.input_device.clone().map(DeviceSelector::Name),
             allow_virtual_input: false,
@@ -257,6 +269,7 @@ impl Router {
             stop: Arc::clone(&stop),
             socket,
             threads: Vec::new(),
+            remotes: all.clone(),
             _lock: lock_file,
         };
         let mut outputs = Vec::new();
@@ -353,6 +366,9 @@ impl Router {
         self.threads.push((name, handle));
         Ok(())
     }
+    pub fn remotes(&self) -> &[Arc<Remote>] {
+        &self.remotes
+    }
     /// Block until a thread ends, which none should. The caller exits so that launchd
     /// starts a clean router, instead of running on without one of its parts.
     pub fn wait(&self) -> io::Error {
@@ -401,6 +417,7 @@ fn supervise<B: AudioBackend, C: Clock>(
         known.0 = stats.faults;
         *lock(&live.capture) = CaptureStatus {
             state: Some(state),
+            authorization: supervisor.authorization(),
             device,
             stats: stats.clone(),
         };

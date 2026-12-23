@@ -55,7 +55,7 @@ mod secret {
         Ok(s)
     }
 }
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum Message {
     Hello {
@@ -91,6 +91,17 @@ pub enum Message {
         session_id: u64,
         #[serde(with = "secret")]
         secret_b64: Secret,
+    },
+    /// Asks the sink for one `Meter` with the same `id`.
+    MeterRequest {
+        id: u32,
+    },
+    /// Everything that the sink has written to its output device so far.
+    Meter {
+        id: u32,
+        /// Sum of squares of all samples.
+        power: f64,
+        samples: u64,
     },
 }
 const MAX: usize = 16384;

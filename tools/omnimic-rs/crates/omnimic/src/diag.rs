@@ -1,0 +1,396 @@
+//! `omnimic diag`: check every link of the chain, and say what to do about a broken one.
+use crate::{
+    audio::{backend::MicAuthorization, tcc::Requirement},
+    config::Config,
+    control,
+    ops::{Call, Ops, remote_path, utf8},
+    sink::{DEVICE, authorization_name},
+};
+use serde_json::Value;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, SystemTime},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Ok,
+    Warn,
+    Fail,
+}
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub name: String,
+    pub verdict: Verdict,
+    pub detail: String,
+    /// What to do about it.
+    pub next: Option<String>,
+}
+impl Check {
+    fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            verdict: Verdict::Ok,
+            detail: detail.into(),
+            next: None,
+        }
+    }
+    fn bad(
+        verdict: Verdict,
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        next: impl Into<String>,
+    ) -> Self {
+        Self {
+            verdict,
+            next: Some(next.into()),
+            ..Self::ok(name, detail)
+        }
+    }
+    fn fail(name: impl Into<String>, detail: impl Into<String>, next: impl Into<String>) -> Self {
+        Self::bad(Verdict::Fail, name, detail, next)
+    }
+    fn warn(name: impl Into<String>, detail: impl Into<String>, next: impl Into<String>) -> Self {
+        Self::bad(Verdict::Warn, name, detail, next)
+    }
+}
+impl std::fmt::Display for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mark = match self.verdict {
+            Verdict::Ok => "ok  ",
+            Verdict::Warn => "WARN",
+            Verdict::Fail => "FAIL",
+        };
+        write!(f, "{mark} {}: {}", self.name, self.detail)?;
+        if let Some(next) = &self.next {
+            write!(f, "\n     next: {next}")?;
+        }
+        Ok(())
+    }
+}
+
+fn plist_check(ops: &Ops<'_>, binary: &Path) -> io::Result<Check> {
+    let name = "embedded Info.plist";
+    // Read-only: prints the __TEXT,__info_plist section.
+    let reply = ops
+        .runner
+        .run(&Call::new("/bin/launchctl", ["plist", utf8(binary)?]))?;
+    let has = |key: &str| reply.stdout.contains(&format!("\"{key}\" = "));
+    Ok(
+        if reply.ok() && has("NSMicrophoneUsageDescription") && has("CFBundleIdentifier") {
+            Check::ok(name, "present with a microphone usage description")
+        } else {
+            Check::fail(
+                name,
+                "missing, so macOS kills the router when it asks for the microphone",
+                "rebuild with cargo build --release and run omnimic install",
+            )
+        },
+    )
+}
+fn signature_check(ops: &Ops<'_>, binary: &Path) -> io::Result<Check> {
+    let name = "code signature";
+    let next = "add a Developer ID Application certificate and run omnimic install again";
+    Ok(match ops.requirement(binary)? {
+        Requirement::Stable(requirement) => Check::ok(name, requirement),
+        Requirement::CdhashOnly => Check::fail(
+            name,
+            "ad hoc: the requirement is only a cdhash, so every build loses microphone access",
+            next,
+        ),
+        Requirement::Unsigned => Check::fail(name, "the binary is not signed", next),
+    })
+}
+/// The router's own consent if it runs. Asking from here only tells about this terminal.
+fn microphone_check(status: Option<&Value>, own: MicAuthorization) -> Check {
+    let name = "microphone access";
+    let settings = "turn on omnimic in System Settings > Privacy & Security > Microphone, \
+                    then run omnimic stop && omnimic start";
+    let own = authorization_name(own);
+    let Some(capture) = status.map(|s| &s["capture"]) else {
+        return Check::warn(
+            name,
+            format!("unknown: the router is not running. For this terminal it is {own}"),
+            "run omnimic start, then omnimic diag",
+        );
+    };
+    match capture["microphone_access"].as_str() {
+        Some("authorized") if capture["running"] == true => Check::ok(
+            name,
+            format!("authorized, capturing {}", capture["input_device"]),
+        ),
+        Some("authorized") => Check::fail(
+            name,
+            format!("authorized, but not capturing: {}", capture["last_error"]),
+            "connect the microphone, or fix input_device using the names in omnimic devices",
+        ),
+        Some(access) => Check::fail(name, format!("{access} for the router"), settings),
+        None => Check::warn(
+            name,
+            format!(
+                "the router has not opened it yet (state {})",
+                capture["state"]
+            ),
+            "answer the microphone prompt if there is one, then run omnimic diag again",
+        ),
+    }
+}
+/// The serial logger points `latest.log` at the file that it is writing.
+fn serial_log_check(path: &Path) -> Check {
+    let name = "serial log";
+    let logger = "check the logger: launchctl print gui/$(id -u)/com.omnihid.serial-log";
+    let describe = |e: io::Error| Check::fail(name, format!("{}: {e}", path.display()), logger);
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
+    let inspect = || -> io::Result<Check> {
+        if !fs::symlink_metadata(path)?.is_symlink() {
+            return Ok(Check::fail(
+                name,
+                format!(
+                    "{} is a plain file, not the logger's symlink",
+                    path.display()
+                ),
+                "set log_path to the latest.log that tools/serial_log.py maintains",
+            ));
+        }
+        let target = fs::canonicalize(path)?;
+        let written = modified(&target)?;
+        let mut newer: Option<(PathBuf, SystemTime)> = None;
+        for entry in fs::read_dir(target.parent().unwrap_or(Path::new("/")))? {
+            let other = entry?.path();
+            if other.extension() != target.extension()
+                || other == target
+                || fs::symlink_metadata(&other)?.is_symlink()
+            {
+                continue;
+            }
+            let at = modified(&other)?;
+            if at > newer.as_ref().map_or(written, |(_, best)| *best) {
+                newer = Some((other, at));
+            }
+        }
+        if let Some((other, _)) = newer {
+            let detail = format!(
+                "stale: it names {}, but {} is newer",
+                target.display(),
+                other.display()
+            );
+            return Ok(Check::fail(name, detail, logger));
+        }
+        let age = written.elapsed().unwrap_or_default();
+        let detail = format!("{}, last written {} s ago", target.display(), age.as_secs());
+        Ok(if age > Duration::from_secs(3600) {
+            Check::warn(
+                name,
+                detail,
+                format!("press a key on OmniHID. If nothing arrives, {logger}"),
+            )
+        } else {
+            Check::ok(name, detail)
+        })
+    };
+    inspect().unwrap_or_else(describe)
+}
+fn remote_checks(ops: &Ops<'_>, config: &Config, alias: &str, version: &str) -> Vec<Check> {
+    let bin = remote_path(&config.remote_bin);
+    let limit = Duration::from_secs(20);
+    let ask = |args: &str| {
+        let call = Call::ssh(alias, format!("exec {bin} {args}"), limit);
+        ops.runner.run(&call)
+    };
+    let deploy = "run omnimic deploy";
+    let name = format!("{alias} binary");
+    let parity = match ask("--version") {
+        Ok(r) if r.ok() && r.stdout.trim() == version => Check::ok(name, version),
+        Ok(r) if r.ok() => {
+            let detail = format!("{} there, but {version} here", r.stdout.trim());
+            Check::fail(name, detail, deploy)
+        }
+        // 255 is ssh's own failure, and 126 and 127 are the shell's.
+        Ok(r) if r.code == Some(255) => {
+            let next = format!("make `ssh -oBatchMode=yes {alias} true` work");
+            return vec![Check::fail(name, r.explain(), next)];
+        }
+        Ok(r) => return vec![Check::fail(name, r.explain(), deploy)],
+        Err(e) => {
+            let next = format!("check that {alias} is awake and reachable");
+            return vec![Check::fail(name, e.to_string(), next)];
+        }
+    };
+    let name = format!("{alias} {DEVICE}");
+    let install = format!("install {DEVICE} on {alias}, or restart its coreaudiod");
+    let device = match ask(&format!(
+        "sink --check-device {}",
+        crate::ops::quote(DEVICE)
+    )) {
+        Err(e) => Check::fail(name, e.to_string(), install),
+        Ok(r) if !r.ok() => Check::fail(name, r.explain(), install),
+        Ok(r) => match serde_json::from_str::<Value>(r.stdout.trim()) {
+            Err(e) => Check::fail(name, format!("unclear report: {e}"), deploy),
+            Ok(report) if report["format_error"].is_null() => Check::ok(name, "usable"),
+            Ok(report) => Check::warn(
+                name,
+                report["format_error"].to_string(),
+                "the sink corrects the rate when it opens the device. Set 48000 Hz in Audio \
+                 MIDI Setup if this stays",
+            ),
+        },
+    };
+    vec![parity, device]
+}
+fn path_check(config: &Config, name: &str, status: Option<&Value>) -> Check {
+    let title = format!("{name} UDP");
+    let Some(status) = status else {
+        return Check::warn(
+            title,
+            "not measured: only the running router can probe",
+            "run omnimic start, then omnimic diag",
+        );
+    };
+    let remote = &status["remotes"][name];
+    if remote["connected"] != true {
+        let detail = format!("not connected: {}", remote["last_error"]);
+        return Check::fail(title, detail, "see omnimic logs");
+    }
+    let rtt = |key: &str| remote[key].as_f64();
+    let text = |rtt: Option<f64>| rtt.map_or("no reply".into(), |ms| format!("{ms:.1} ms"));
+    let (lan, overlay) = (rtt("lan_rtt_ms"), rtt("overlay_rtt_ms"));
+    let configured = config.network.overlay_ips.contains_key(name);
+    let detail = format!(
+        "LAN {}, overlay {}, using {}",
+        text(lan),
+        if configured {
+            text(overlay)
+        } else {
+            "not configured".into()
+        },
+        remote["path_kind"].as_str().unwrap_or("nothing"),
+    );
+    if lan.is_none() && overlay.is_none() {
+        let next =
+            format!("allow omnimic in the firewall of {name}, and local network access here");
+        Check::fail(title, detail, next)
+    } else if lan.is_none() {
+        Check::warn(
+            title,
+            detail,
+            format!("expected away from home. Else check the LAN of {name}"),
+        )
+    } else if configured && overlay.is_none() {
+        Check::warn(
+            title,
+            detail,
+            "there is no fallback path. Check the overlay on both Macs",
+        )
+    } else {
+        Check::ok(title, detail)
+    }
+}
+/// Run every check. `running` is this executable and `own` is its microphone access.
+pub fn diagnose(ops: &Ops<'_>, running: &Path, own: MicAuthorization) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let path = ops.layout.config();
+    let config = match Config::load(&path) {
+        Ok(config) => {
+            checks.push(Check::ok("config", path.display().to_string()));
+            Some(config)
+        }
+        Err(e) => {
+            let detail = format!("{}: {e}", path.display());
+            checks.push(Check::fail(
+                "config",
+                detail,
+                "fix the file, or omnimic install writes one",
+            ));
+            None
+        }
+    };
+    let installed = ops.layout.binary();
+    let binary = if installed.exists() {
+        checks.push(Check::ok(
+            "installed binary",
+            installed.display().to_string(),
+        ));
+        installed
+    } else {
+        let detail = format!("none, so the checks below are about {}", running.display());
+        checks.push(Check::warn(
+            "installed binary",
+            detail,
+            "run omnimic install",
+        ));
+        running.into()
+    };
+    let failed = |name: &str, e: io::Error| Check::fail(name, e.to_string(), "run omnimic install");
+    checks.push(plist_check(ops, &binary).unwrap_or_else(|e| failed("embedded Info.plist", e)));
+    checks.push(signature_check(ops, &binary).unwrap_or_else(|e| failed("code signature", e)));
+
+    let status =
+        control::request(&ops.layout.socket(), "status").and_then(|s| match s.get("error") {
+            Some(e) => Err(io::Error::other(e.to_string())),
+            None => Ok(s),
+        });
+    checks.push(match &status {
+        // Only v2 reports a generation.
+        Ok(s) if s.get("route_gen").is_some() => Check::ok("control socket", "the router answers"),
+        Ok(_) => Check::fail("control socket", "v1 is running", "run omnimic install"),
+        Err(e) => Check::fail(
+            "control socket",
+            format!("{}: {e}", ops.layout.socket().display()),
+            "run omnimic start. If it is started, see omnimic logs and launchd-panic.log",
+        ),
+    });
+    let status = status.ok().filter(|s| s.get("route_gen").is_some());
+    checks.push(microphone_check(status.as_ref(), own));
+    let Some(config) = config else {
+        return checks;
+    };
+    checks.push(serial_log_check(Path::new(&config.log_path)));
+    if let Some(error) = status.as_ref().and_then(|s| s["slot_log_error"].as_str()) {
+        checks.push(Check::fail(
+            "slot tracking",
+            error,
+            "fix the serial log above",
+        ));
+    }
+    let version = match ops.version(&binary) {
+        Ok(version) => version,
+        Err(e) => {
+            checks.push(failed("version", e));
+            return checks;
+        }
+    };
+    let remotes = config
+        .slots
+        .values()
+        .filter_map(|s| Some((&s.name, s.ssh.as_ref()?)));
+    let remotes: Vec<_> = remotes.collect();
+    thread::scope(|scope| {
+        let (config, version, status) = (&config, &version, status.as_ref());
+        let started: Vec<_> = remotes
+            .iter()
+            .map(|(name, alias)| {
+                scope.spawn(move || {
+                    let mut checks = remote_checks(ops, config, alias, version);
+                    checks.push(path_check(config, name, status));
+                    checks
+                })
+            })
+            .collect();
+        for thread in started {
+            checks.extend(thread.join().expect("diag thread panicked"));
+        }
+    });
+    checks
+}
+/// Print the checks. Returns whether none failed.
+pub fn report(ops: &Ops<'_>, checks: &[Check]) -> bool {
+    for check in checks {
+        ops.say(check.to_string());
+    }
+    let count = |v| checks.iter().filter(|c| c.verdict == v).count();
+    let (failed, warned) = (count(Verdict::Fail), count(Verdict::Warn));
+    ops.say(format!("{failed} failed, {warned} warnings"));
+    failed == 0
+}

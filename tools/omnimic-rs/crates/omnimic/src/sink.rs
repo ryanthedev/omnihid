@@ -399,6 +399,7 @@ struct Receiving<W, C> {
     sessions: Sessions,
     packets: Producer<Packet>,
     shared: Arc<Shared>,
+    playback: Arc<PlaybackShared>,
     arrivals: Arrivals,
     peers: [Option<Peer>; 2],
     dropped: u64,
@@ -473,6 +474,10 @@ impl<W: Write, C: Clock> Receiving<W, C> {
             // Replies go to the authenticated source address. Where the Studio can be
             // reached says nothing about which of our own tunnels may be used.
             Message::CandidatesUpdate { .. } => {}
+            Message::MeterRequest { id } => {
+                let (power, samples) = self.playback.energy();
+                write_frame(&mut self.control, &Message::Meter { id, power, samples })?;
+            }
             _ => return Err(invalid("unexpected control message")),
         }
         Ok(())
@@ -788,6 +793,7 @@ pub fn serve<B: AudioBackend>(
             sessions: Sessions::new(session),
             packets,
             shared,
+            playback: Arc::clone(&playback),
             arrivals: Arrivals::default(),
             peers: [None; 2],
             dropped: 0,
@@ -1178,6 +1184,7 @@ mod tests {
             sessions: Sessions::new(Session::new(&secret, 9, false, now_ms())),
             packets,
             shared: Arc::new(Shared::default()),
+            playback: Arc::default(),
             arrivals: Arrivals::default(),
             peers: [None; 2],
             dropped: 0,

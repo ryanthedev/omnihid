@@ -1,10 +1,17 @@
+pub mod alloc_count;
+pub mod bench;
 pub mod config;
 pub mod control;
+pub mod deploy;
 pub mod devices;
+pub mod diag;
+pub mod install;
 pub mod log_tail;
 pub mod logger;
 pub mod net;
+pub mod ops;
 pub mod router;
+pub mod selftest;
 pub mod sink;
 pub mod slot_fsm;
 pub mod state;

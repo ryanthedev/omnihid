@@ -223,7 +223,13 @@ impl Control {
                     self.publish(s.locked_slot, false, false);
                 }
             }
-            ("status" | "diag", None) => {}
+            ("status", None) => {}
+            ("diag", None) => {
+                let mut status = self.status();
+                let live = self.live.as_ref();
+                status["round_trips"] = live.map_or(json!({}), |l| l.round_trips_json());
+                return Ok(status);
+            }
             _ => return Err("unknown command or invalid arguments".into()),
         }
         Ok(self.status())

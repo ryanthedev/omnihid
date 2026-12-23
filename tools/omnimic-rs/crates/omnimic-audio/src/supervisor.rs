@@ -178,6 +178,7 @@ pub struct Supervisor<B: AudioBackend, C: Clock> {
     device: Option<DeviceInfo>,
     state: State,
     stats: Stats,
+    authorization: Option<MicAuthorization>,
     watch: Watch,
     running_since: u64,
     sleep_offset: u64,
@@ -207,6 +208,7 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
             device: None,
             state: State::Resolving,
             stats: Stats::default(),
+            authorization: None,
             watch: Watch::default(),
             running_since: 0,
             sleep_offset,
@@ -221,6 +223,10 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
     }
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+    /// Microphone access when it was last needed. `None` before that.
+    pub fn authorization(&self) -> Option<MicAuthorization> {
+        self.authorization
     }
     /// The device most recently resolved.
     pub fn device(&self) -> Option<&DeviceInfo> {
@@ -332,6 +338,7 @@ impl<B: AudioBackend, C: Clock> Supervisor<B, C> {
     /// Faults when there is none.
     fn permitted_input(&mut self) -> Option<DeviceInfo> {
         let authorization = self.backend.mic_authorization();
+        self.authorization = Some(authorization);
         if authorization != MicAuthorization::Authorized {
             let reason = format!("microphone authorization is {authorization:?}");
             self.fault(Fault::TccDenied, reason);

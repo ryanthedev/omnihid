@@ -23,6 +23,8 @@ pub struct BufferMut<'a> {
 pub struct PlaybackShared {
     callbacks: AtomicU64,
     samples: AtomicU64,
+    /// Sum of squares of `samples`, as `f64` bits. Only the callback writes it.
+    power: AtomicU64,
     meter: Meter,
 }
 impl PlaybackShared {
@@ -33,7 +35,14 @@ impl PlaybackShared {
     pub fn samples(&self) -> u64 {
         self.samples.load(Ordering::Relaxed)
     }
-    /// Tier 1 selftest tap: the level actually written to the device.
+    /// Tier 1 selftest tap: sum of squares and count of all samples written to the device.
+    /// The difference of two readings gives the exact level in between, however the device
+    /// sizes its callbacks. A callback in progress may be missing from the count.
+    pub fn energy(&self) -> (f64, u64) {
+        let samples = self.samples.load(Ordering::Acquire);
+        (f64::from_bits(self.power.load(Ordering::Relaxed)), samples)
+    }
+    /// The level of the last block written to the device.
     pub fn meter(&self) -> &Meter {
         &self.meter
     }
@@ -72,6 +81,9 @@ impl PlaybackIo {
                 }
             }
             self.shared.meter.update(mono, false);
+            let power: f64 = mono.iter().map(|x| f64::from(*x).powi(2)).sum();
+            let total = f64::from_bits(self.shared.power.load(Ordering::Relaxed)) + power;
+            self.shared.power.store(total.to_bits(), Ordering::Relaxed);
             for buffer in buffers.iter_mut().filter(|b| b.channels > 0) {
                 let output = buffer.data.chunks_exact_mut(buffer.channels).skip(done);
                 for (output, &sample) in output.zip(&*mono) {
@@ -81,7 +93,7 @@ impl PlaybackIo {
             done += mono.len();
             self.shared
                 .samples
-                .fetch_add(mono.len() as u64, Ordering::Relaxed);
+                .fetch_add(mono.len() as u64, Ordering::Release);
         }
         self.shared.callbacks.fetch_add(1, Ordering::Release);
     }

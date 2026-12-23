@@ -144,6 +144,15 @@ pub struct Dsp {
     #[serde(deserialize_with = "ceiling")]
     pub limiter_ceiling_dbfs: f64,
 }
+impl From<&Dsp> for crate::dsp::pipeline::Settings {
+    fn from(dsp: &Dsp) -> Self {
+        Self {
+            gain_db: dsp.gain_db,
+            hpf_hz: dsp.hpf_hz,
+            limiter_ceiling_dbfs: dsp.limiter_ceiling_dbfs,
+        }
+    }
+}
 impl Default for Dsp {
     fn default() -> Self {
         Self {

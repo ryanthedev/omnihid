@@ -12,6 +12,7 @@ use crate::{
 };
 use rtrb::Consumer;
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     process::{Command, Stdio},
@@ -65,6 +66,9 @@ pub struct RemoteStatus {
     pub route_ip: Option<Ipv4Addr>,
     pub path_kind: Option<&'static str>,
     pub rtt_ms: Option<f64>,
+    /// Per path, whichever is in use. `None` unless the sink answered on it recently.
+    pub lan_rtt_ms: Option<f64>,
+    pub overlay_rtt_ms: Option<f64>,
     pub jitter_ms: f64,
     pub loss_pct: f64,
     pub underruns: u32,
@@ -81,6 +85,31 @@ pub struct RemoteStatus {
     pub rekeys: u64,
     pub last_error: Option<String>,
 }
+/// Recent round trips on one path, each measured by an authenticated reply.
+#[derive(Debug, Clone, Default)]
+pub struct RoundTrips {
+    /// All of them so far, so that a reader can tell which of `recent` are new.
+    pub count: u64,
+    pub recent_us: VecDeque<u64>,
+}
+impl RoundTrips {
+    /// About ten seconds of heartbeats.
+    const KEEP: usize = 512;
+    fn push(&mut self, us: u64) {
+        if self.recent_us.len() == Self::KEEP {
+            self.recent_us.pop_front();
+        }
+        self.recent_us.push_back(us);
+        self.count += 1;
+    }
+}
+/// What a sink had written to its device when it was asked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Energy {
+    id: u32,
+    pub power: f64,
+    pub samples: u64,
+}
 pub struct Remote {
     pub name: String,
     pub slot: u8,
@@ -89,6 +118,10 @@ pub struct Remote {
     /// Time audio was last committed to this remote. Zero means never.
     last_audio_ms: AtomicU64,
     status: Mutex<RemoteStatus>,
+    /// By path: LAN, then overlay.
+    round_trips: Mutex<[RoundTrips; 2]>,
+    meter_wanted: AtomicU32,
+    energy: Mutex<Option<Energy>>,
 }
 impl Remote {
     pub fn new(name: String, slot: u8) -> Self {
@@ -98,7 +131,29 @@ impl Remote {
             silent_gen: AtomicU32::new(0),
             last_audio_ms: AtomicU64::new(0),
             status: Mutex::default(),
+            round_trips: Mutex::default(),
+            meter_wanted: AtomicU32::new(0),
+            energy: Mutex::default(),
         }
+    }
+    /// LAN, then overlay.
+    pub fn round_trips(&self) -> [RoundTrips; 2] {
+        lock(&self.round_trips).clone()
+    }
+    /// Ask the sink what its render callback has written to the device so far.
+    pub fn energy(&self, timeout: Duration) -> io::Result<Energy> {
+        let id = self.meter_wanted.fetch_add(1, Ordering::SeqCst) + 1;
+        let until = Instant::now() + timeout;
+        while Instant::now() < until {
+            if let Some(energy) = lock(&self.energy).filter(|e| e.id == id) {
+                return Ok(energy);
+            }
+            thread::sleep(TICK);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{} did not report its output level", self.name),
+        ))
     }
     pub fn status(&self) -> RemoteStatus {
         lock(&self.status).clone()
@@ -339,6 +394,7 @@ impl Transport {
 
         let (forward, updates) = mpsc::channel();
         let ended = AtomicBool::new(false);
+        let (asking, mut asked) = (outbox.clone(), 0);
         let mut media = Media::new(
             self,
             endpoints,
@@ -358,10 +414,20 @@ impl Transport {
                 if self.stopped() || ended.load(Ordering::Relaxed) {
                     break Ok(());
                 }
+                let id = self.remote.meter_wanted.load(Ordering::SeqCst);
+                if id != asked {
+                    asked = id;
+                    if asking.send(Message::MeterRequest { id }).is_err() {
+                        break Err(protocol("SSH stopped accepting control messages"));
+                    }
+                }
                 match inbox.recv_timeout(Duration::from_millis(50)) {
                     Ok(Message::CandidatesUpdate { candidates }) => {
                         // The media thread only disappears after setting `ended`.
                         let _ = forward.send(candidates);
+                    }
+                    Ok(Message::Meter { id, power, samples }) => {
+                        *lock(&self.remote.energy) = Some(Energy { id, power, samples });
                     }
                     Ok(_) => break Err(protocol("unexpected control message")),
                     Err(RecvTimeoutError::Timeout) => {}
@@ -461,6 +527,8 @@ struct Media<'a> {
     refreshed: u64,
     ack: Option<(u64, u32, AckPayload)>,
     srtt_us: [Option<f64>; 2],
+    /// When each path last answered.
+    answered: [u64; 2],
     loss_base: (u64, u32, u32),
     loss_pct: f64,
 }
@@ -502,6 +570,7 @@ impl<'a> Media<'a> {
             refreshed: now,
             ack: None,
             srtt_us: [None; 2],
+            answered: [0; 2],
             loss_base: (now, 0, 0),
             loss_pct: 0.,
         };
@@ -794,6 +863,8 @@ impl<'a> Media<'a> {
             let sample = rtt_us as f64;
             let average = self.srtt_us[slot(path)].get_or_insert(sample);
             *average += (sample - *average) / 8.;
+            self.answered[slot(path)] = now;
+            lock(&self.shared.remote.round_trips)[slot(path)].push(rtt_us);
         }
         // Both paths carry acknowledgements, and older ones may arrive last.
         if self.ack.is_some_and(|(_, last, _)| seq <= last) {
@@ -838,12 +909,20 @@ impl<'a> Media<'a> {
         let ack = self.ack.filter(|(at, ..)| now - at < 250);
         let (_, _, last) = self.ack.unwrap_or_default();
         let ms = |samples: u32| f64::from(samples) / 48.;
+        // The standby path answers four times a second.
+        let rtt = |path| {
+            self.srtt_us[slot(path)]
+                .filter(|_| now - self.answered[slot(path)] < 1000)
+                .map(|us| us / 1000.)
+        };
         let mut status = lock(&self.shared.remote.status);
         *status = RemoteStatus {
             connected: true,
             route_ip: route.map(|r| *r.peer.ip()),
             path_kind: route.map(|_| path_kind),
             rtt_ms: route.and(self.srtt_us[slot(path)]).map(|us| us / 1000.),
+            lan_rtt_ms: rtt(LAN),
+            overlay_rtt_ms: rtt(OVERLAY),
             jitter_ms: f64::from(last.jitter_us) / 1000.,
             loss_pct: self.loss_pct,
             underruns: last.underruns,

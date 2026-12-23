@@ -129,6 +129,12 @@ pub fn save(path: &Path, boot: &str, muted: bool) -> io::Result<()> {
     )
 }
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes, 0o600)
+}
+/// Replace a file so that a crash leaves either the old or the new one.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -139,11 +145,10 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()>
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
-        .mode(0o600)
+        .mode(mode)
         .open(&tmp)?;
     let result = (|| {
-        serde_json::to_writer_pretty(&mut file, value)?;
-        file.write_all(b"\n")?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, path)
     })();
