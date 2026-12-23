@@ -40,7 +40,10 @@ pub const DRIVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFY_POLL: Duration = Duration::from_millis(150);
 const MAX_BUNDLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INFO_PLIST_BYTES: u64 = 1024 * 1024;
 const MAX_BUNDLE_FILES: usize = 32;
+const PLUTIL_OUTPUT_CAP: usize = 4096;
+const PLUTIL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Render `Info.plist` from `Info.plist.template`, substituting version and producer UID.
 pub fn render_info_plist(template: &str, version: &str, producer_uid: u32) -> io::Result<String> {
@@ -261,8 +264,13 @@ fn openat_dir(parent: &OwnedFd, name: &CStr, label: &str) -> io::Result<OwnedFd>
 }
 
 /// Open a direct child regular file of `parent` without following symlinks or blocking on FIFOs,
-/// verifying `S_ISREG` and `MAX_BUNDLE_FILE_BYTES` via `fstat` on the opened descriptor.
-fn openat_regular_file(parent: &OwnedFd, name: &CStr, label: &str) -> io::Result<File> {
+/// verifying `S_ISREG` and `max_bytes` via `fstat` on the opened descriptor.
+fn openat_regular_file(
+    parent: &OwnedFd,
+    name: &CStr,
+    label: &str,
+    max_bytes: u64,
+) -> io::Result<File> {
     // SAFETY: `parent` is a valid directory fd and `name` is NUL-terminated.
     let fd = unsafe {
         libc::openat(
@@ -290,25 +298,28 @@ fn openat_regular_file(parent: &OwnedFd, name: &CStr, label: &str) -> io::Result
             format!("refusing non-regular file in driver bundle: {label}"),
         ));
     }
-    if meta.len() > MAX_BUNDLE_FILE_BYTES {
+    if meta.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("bundle file {label} exceeds {MAX_BUNDLE_FILE_BYTES} bytes"),
+            format!("bundle file {label} exceeds {max_bytes} bytes"),
         ));
     }
     Ok(file)
 }
 
-fn read_regular_file_at(parent: &OwnedFd, name: &CStr, label: &str) -> io::Result<Vec<u8>> {
-    let mut file = openat_regular_file(parent, name, label)?;
+fn read_regular_file_at(
+    parent: &OwnedFd,
+    name: &CStr,
+    label: &str,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    let mut file = openat_regular_file(parent, name, label, max_bytes)?;
     let mut buf = Vec::new();
-    (&mut file)
-        .take(MAX_BUNDLE_FILE_BYTES + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_BUNDLE_FILE_BYTES {
+    (&mut file).take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("bundle file {label} exceeded {MAX_BUNDLE_FILE_BYTES} bytes during read"),
+            format!("bundle file {label} exceeded {max_bytes} bytes during read"),
         ));
     }
     Ok(buf)
@@ -323,49 +334,318 @@ pub struct BundleSnapshot {
     pub producer_uid: Option<u64>,
 }
 
-/// Parse top-level `CFBundleShortVersionString` and `OmniMicProducerUID` from already-read
-/// bounded `Info.plist` bytes via `plutil -convert json -o - -- -` over stdin.
-/// Supports both XML and binary plists and enforces exact `CFBundle` key semantics without
-/// touching any untrusted pathname on disk.
-fn parse_info_plist_fields(plist_bytes: &[u8]) -> (Option<String>, Option<u64>) {
-    let mut child = match Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-", "--", "-"])
+struct PlutilBoundedOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Run `/usr/bin/plutil` on already-read bounded `Info.plist` bytes over stdin, enforcing
+/// a strict per-stream output cap (`PLUTIL_OUTPUT_CAP`) and execution deadline
+/// (`PLUTIL_TIMEOUT`). Kills the child immediately if either limit is exceeded.
+fn run_plutil_bounded(args: &[&str], stdin_bytes: &[u8]) -> io::Result<PlutilBoundedOutput> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut child = Command::new("/usr/bin/plutil")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return (None, None),
-    };
+        .stderr(Stdio::piped())
+        .spawn()?;
+
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return (None, None);
+        return Err(io::Error::other("failed to capture plutil stdin"));
     };
-    let input = plist_bytes.to_vec();
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("failed to capture plutil stdout"));
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("failed to capture plutil stderr"));
+    };
+
+    let input = stdin_bytes.to_vec();
     let writer = thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
-    let output = child.wait_with_output();
-    let _ = writer.join();
-    let Ok(output) = output else {
-        return (None, None);
-    };
-    if !output.status.success() {
-        return (None, None);
+
+    let cap_exceeded = Arc::new(AtomicBool::new(false));
+    let cap_out = Arc::clone(&cap_exceeded);
+    let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        (&mut stdout)
+            .take((PLUTIL_OUTPUT_CAP + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > PLUTIL_OUTPUT_CAP {
+            cap_out.store(true, Ordering::Release);
+        }
+        drop(stdout);
+        Ok(buf)
+    });
+
+    let cap_err = Arc::clone(&cap_exceeded);
+    let stderr_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        (&mut stderr)
+            .take((PLUTIL_OUTPUT_CAP + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > PLUTIL_OUTPUT_CAP {
+            cap_err.store(true, Ordering::Release);
+        }
+        drop(stderr);
+        Ok(buf)
+    });
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let mut status = None;
+    loop {
+        if cap_exceeded.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        if let Some(st) = child.try_wait()? {
+            status = Some(st);
+            break;
+        }
+        if started.elapsed() >= PLUTIL_TIMEOUT {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
-    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&output.stdout) else {
-        return (None, None);
+
+    let _ = writer.join();
+    let stdout_buf = stdout_reader
+        .join()
+        .map_err(|_| io::Error::other("plutil stdout reader thread panicked"))??;
+    let stderr_buf = stderr_reader
+        .join()
+        .map_err(|_| io::Error::other("plutil stderr reader thread panicked"))??;
+
+    if cap_exceeded.load(Ordering::Acquire)
+        || stdout_buf.len() > PLUTIL_OUTPUT_CAP
+        || stderr_buf.len() > PLUTIL_OUTPUT_CAP
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("plutil output exceeded {PLUTIL_OUTPUT_CAP}-byte cap"),
+        ));
+    }
+    if timed_out {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("plutil timed out after {}s", PLUTIL_TIMEOUT.as_secs()),
+        ));
+    }
+    let status = status.ok_or_else(|| io::Error::other("plutil exited without status"))?;
+    Ok(PlutilBoundedOutput {
+        status,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+    })
+}
+
+fn extract_plist_body(xml: &str) -> io::Result<&str> {
+    let start_tag = xml.find("<plist").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "plutil output missing <plist> tag",
+        )
+    })?;
+    let after_open = xml[start_tag..].find('>').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "plutil output has unclosed <plist> tag",
+        )
+    })?;
+    let body_start = start_tag + after_open + 1;
+    let body_end = xml[body_start..].rfind("</plist>").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "plutil output missing </plist> tag",
+        )
+    })?;
+    Ok(xml[body_start..body_start + body_end].trim())
+}
+
+fn unescape_xml_entities(input: &str) -> io::Result<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        let semi = after_amp.find(';').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unterminated XML entity in plist string",
+            )
+        })?;
+        let entity = &after_amp[..semi];
+        match entity {
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "amp" => out.push('&'),
+            "apos" => out.push('\''),
+            "quot" => out.push('"'),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                let code = u32::from_str_radix(&entity[2..], 16).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid hex XML entity &{entity};"),
+                    )
+                })?;
+                let ch = char::from_u32(code).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Unicode scalar &{entity};"),
+                    )
+                })?;
+                out.push(ch);
+            }
+            _ if entity.starts_with('#') => {
+                let code = entity[1..].parse::<u32>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid decimal XML entity &{entity};"),
+                    )
+                })?;
+                let ch = char::from_u32(code).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Unicode scalar &{entity};"),
+                    )
+                })?;
+                out.push(ch);
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown XML entity &{entity};"),
+                ));
+            }
+        }
+        rest = &after_amp[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn parse_extracted_plist_string(xml_bytes: &[u8]) -> io::Result<Option<String>> {
+    let xml = std::str::from_utf8(xml_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("non-UTF-8 plutil XML output: {e}"),
+        )
+    })?;
+    let body = extract_plist_body(xml)?;
+    if body == "<string/>" || body == "<string />" {
+        return Ok(Some(String::new()));
+    }
+    let Some(inner) = body
+        .strip_prefix("<string>")
+        .and_then(|s| s.strip_suffix("</string>"))
+    else {
+        return Ok(None);
     };
-    let version = map
-        .get("CFBundleShortVersionString")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let producer_uid = map
-        .get("OmniMicProducerUID")
-        .and_then(|v| v.as_u64().filter(|&u| u <= u64::from(u32::MAX)));
-    (version, producer_uid)
+    if inner.contains('<') {
+        return Ok(None);
+    }
+    unescape_xml_entities(inner).map(Some)
+}
+
+fn parse_extracted_plist_integer(xml_bytes: &[u8]) -> io::Result<Option<u64>> {
+    let xml = std::str::from_utf8(xml_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("non-UTF-8 plutil XML output: {e}"),
+        )
+    })?;
+    let body = extract_plist_body(xml)?;
+    let Some(inner) = body
+        .strip_prefix("<integer>")
+        .and_then(|s| s.strip_suffix("</integer>"))
+    else {
+        return Ok(None);
+    };
+    if inner.contains('<') {
+        return Ok(None);
+    }
+    let Ok(val) = inner.trim().parse::<u64>() else {
+        return Ok(None);
+    };
+    if val <= u64::from(u32::MAX) {
+        Ok(Some(val))
+    } else {
+        Ok(None)
+    }
+}
+
+fn extract_plist_key_xml(plist_bytes: &[u8], key: &str) -> io::Result<Option<Vec<u8>>> {
+    let out = run_plutil_bounded(
+        &["-extract", key, "xml1", "-o", "-", "--", "-"],
+        plist_bytes,
+    )?;
+    if out.status.success() {
+        return Ok(Some(out.stdout));
+    }
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if combined.contains("No value at that key path") {
+        return Ok(None);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "plutil -extract {key} failed ({}): {}",
+            out.status,
+            combined.trim()
+        ),
+    ))
+}
+
+/// Parse top-level `CFBundleShortVersionString` and `OmniMicProducerUID` from already-read
+/// bounded `Info.plist` bytes by validating with `plutil -lint -s -- -` and extracting each
+/// required scalar key independently via `plutil -extract <KEY> xml1 -o - -- -` under strict
+/// output-size and timeout caps. Supports both XML and binary plists, allows unrelated `<date>` /
+/// `<data>` keys, and enforces exact `CFBundle` key semantics without touching any path on disk.
+fn parse_info_plist_fields(plist_bytes: &[u8]) -> io::Result<(Option<String>, Option<u64>)> {
+    let lint = run_plutil_bounded(&["-lint", "-s", "--", "-"], plist_bytes)?;
+    if !lint.status.success() {
+        let combined = format!(
+            "{} {}",
+            String::from_utf8_lossy(&lint.stdout),
+            String::from_utf8_lossy(&lint.stderr)
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid Info.plist: {}", combined.trim()),
+        ));
+    }
+
+    let version = match extract_plist_key_xml(plist_bytes, "CFBundleShortVersionString")? {
+        Some(xml) => parse_extracted_plist_string(&xml)?,
+        None => None,
+    };
+    let producer_uid = match extract_plist_key_xml(plist_bytes, "OmniMicProducerUID")? {
+        Some(xml) => parse_extracted_plist_integer(&xml)?,
+        None => None,
+    };
+    Ok((version, producer_uid))
 }
 
 /// Read `Contents/MacOS/OmniMic` and `Contents/Info.plist` ONCE through pinned `openat`
@@ -375,8 +655,18 @@ pub fn read_bounded_bundle_snapshot(bundle: &Path) -> io::Result<BundleSnapshot>
     let root_fd = open_dir_pinned(bundle)?;
     let contents_fd = openat_dir(&root_fd, c"Contents", "Contents")?;
     let macos_fd = openat_dir(&contents_fd, c"MacOS", "Contents/MacOS")?;
-    let raw_bin = read_regular_file_at(&macos_fd, c"OmniMic", "Contents/MacOS/OmniMic")?;
-    let plist_bytes = read_regular_file_at(&contents_fd, c"Info.plist", "Contents/Info.plist")?;
+    let raw_bin = read_regular_file_at(
+        &macos_fd,
+        c"OmniMic",
+        "Contents/MacOS/OmniMic",
+        MAX_BUNDLE_FILE_BYTES,
+    )?;
+    let plist_bytes = read_regular_file_at(
+        &contents_fd,
+        c"Info.plist",
+        "Contents/Info.plist",
+        MAX_INFO_PLIST_BYTES,
+    )?;
 
     let bin = normalize_macho_for_hash(&raw_bin);
     let mut combined = Vec::with_capacity(bin.len() + plist_bytes.len() + 16);
@@ -385,7 +675,7 @@ pub fn read_bounded_bundle_snapshot(bundle: &Path) -> io::Result<BundleSnapshot>
     combined.extend_from_slice(&(plist_bytes.len() as u64).to_le_bytes());
     combined.extend_from_slice(&plist_bytes);
     let sha256 = sha256_hex(&combined);
-    let (version, producer_uid) = parse_info_plist_fields(&plist_bytes);
+    let (version, producer_uid) = parse_info_plist_fields(&plist_bytes)?;
 
     Ok(BundleSnapshot {
         sha256,
@@ -1509,19 +1799,20 @@ fn copy_regular_file_at(
     dst: &Path,
     mode: u32,
     label: &str,
+    max_bytes: u64,
 ) -> io::Result<()> {
-    let mut reader = openat_regular_file(parent, name, label)?;
+    let mut reader = openat_regular_file(parent, name, label, max_bytes)?;
     let mut writer = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(mode)
         .open(dst)?;
-    let mut limited = (&mut reader).take(MAX_BUNDLE_FILE_BYTES + 1);
+    let mut limited = (&mut reader).take(max_bytes + 1);
     let copied = io::copy(&mut limited, &mut writer)?;
-    if copied > MAX_BUNDLE_FILE_BYTES {
+    if copied > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("bundle file {label} exceeded {MAX_BUNDLE_FILE_BYTES} bytes during copy"),
+            format!("bundle file {label} exceeded {max_bytes} bytes during copy"),
         ));
     }
     writer.flush()?;
@@ -1665,7 +1956,12 @@ fn stage_walk_fd(
                         format!("refusing unexpected file in driver bundle: {label}"),
                     )
                 })?;
-                copy_regular_file_at(dir_fd, name_cstr, &to, mode, &label)?;
+                let max_bytes = if entry_rel == Path::new("Contents/Info.plist") {
+                    MAX_INFO_PLIST_BYTES
+                } else {
+                    MAX_BUNDLE_FILE_BYTES
+                };
+                copy_regular_file_at(dir_fd, name_cstr, &to, mode, &label, max_bytes)?;
             }
             _ => {
                 return Err(io::Error::new(
@@ -3992,7 +4288,7 @@ mod tests {
     <integer>507</integer>
 </dict>
 </plist>"#;
-        let (ver, uid) = parse_info_plist_fields(padded_xml.as_bytes());
+        let (ver, uid) = parse_info_plist_fields(padded_xml.as_bytes()).unwrap();
         assert_eq!(ver.as_deref(), Some("0.2.3"));
         assert_eq!(
             uid, None,
@@ -4008,8 +4304,158 @@ mod tests {
     <integer>4294967296</integer>
 </dict>
 </plist>"#;
-        let (_, uid_overflow) = parse_info_plist_fields(overflow_xml.as_bytes());
+        let (_, uid_overflow) = parse_info_plist_fields(overflow_xml.as_bytes()).unwrap();
         assert_eq!(uid_overflow, None);
+
+        // (d) Corrupt plist must return an error rather than silently yielding (None, None).
+        let err = parse_info_plist_fields(b"not a valid plist at all").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// Build a compact `bplist00` containing a DAG of shared nested arrays of depth `depth`
+    /// (2^depth expanded leaves from ~250 bytes on disk), placed either under an unrelated
+    /// key (`under_uid = false`) or directly under `OmniMicProducerUID` (`under_uid = true`).
+    fn build_shared_object_bplist(depth: usize, under_uid: bool) -> Vec<u8> {
+        fn encode_str(s: &str) -> Vec<u8> {
+            let b = s.as_bytes();
+            let mut out = Vec::new();
+            if b.len() < 15 {
+                out.push(0x50 | (b.len() as u8));
+            } else {
+                out.push(0x5F);
+                out.push(0x10);
+                out.push(b.len() as u8);
+            }
+            out.extend_from_slice(b);
+            out
+        }
+        fn encode_u16_int(v: u16) -> Vec<u8> {
+            let mut out = vec![0x11];
+            out.extend_from_slice(&v.to_be_bytes());
+            out
+        }
+        fn encode_array(refs: &[u8]) -> Vec<u8> {
+            assert!(refs.len() < 15);
+            let mut out = vec![0xA0 | (refs.len() as u8)];
+            out.extend_from_slice(refs);
+            out
+        }
+        fn encode_dict(pairs: &[(u8, u8)]) -> Vec<u8> {
+            assert!(pairs.len() < 15);
+            let mut out = vec![0xD0 | (pairs.len() as u8)];
+            for &(k, _) in pairs {
+                out.push(k);
+            }
+            for &(_, v) in pairs {
+                out.push(v);
+            }
+            out
+        }
+
+        let mut objs: Vec<Vec<u8>> = Vec::new();
+        let root = if under_uid {
+            encode_dict(&[(1, 6), (2, 3)])
+        } else {
+            encode_dict(&[(1, 4), (2, 3), (5, 6)])
+        };
+        objs.push(root); // 0
+        objs.push(encode_str("OmniMicProducerUID")); // 1
+        objs.push(encode_str("CFBundleShortVersionString")); // 2
+        objs.push(encode_str("0.2.3")); // 3
+        objs.push(encode_u16_int(507)); // 4
+        objs.push(encode_str("SharedBlob")); // 5
+        for i in 0..depth {
+            let nxt = (6 + i + 1) as u8;
+            objs.push(encode_array(&[nxt, nxt])); // 6 + i
+        }
+        objs.push(encode_str(&"A".repeat(64))); // 6 + depth
+
+        let mut out = b"bplist00".to_vec();
+        let mut offsets: Vec<u16> = Vec::with_capacity(objs.len());
+        for obj in &objs {
+            offsets.push(u16::try_from(out.len()).expect("offset fits in u16"));
+            out.extend_from_slice(obj);
+        }
+        let offset_table_offset = out.len() as u64;
+        for off in offsets {
+            out.extend_from_slice(&off.to_be_bytes());
+        }
+        // 32-byte trailer: 6 unused, offset_int_size=2, object_ref_size=1, num_objects, top=0, table_off.
+        out.extend_from_slice(&[0u8; 6]);
+        out.push(2);
+        out.push(1);
+        out.extend_from_slice(&(objs.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&offset_table_offset.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn parse_info_plist_allows_unrelated_data_and_date_keys() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleShortVersionString</key>
+    <string>0.4.1 &amp; rc1</string>
+    <key>OmniMicProducerUID</key>
+    <integer>503</integer>
+    <key>BuildTimestamp</key>
+    <date>2026-01-15T12:34:56Z</date>
+    <key>OpaqueBlob</key>
+    <data>AQIDBAUGBwg=</data>
+</dict>
+</plist>"#;
+        let (ver, uid) = parse_info_plist_fields(xml.as_bytes()).unwrap();
+        assert_eq!(ver.as_deref(), Some("0.4.1 & rc1"));
+        assert_eq!(uid, Some(503));
+    }
+
+    #[test]
+    fn parse_info_plist_handles_shared_object_bplist_with_bounded_output() {
+        // (a) Shared nested objects in an unrelated key must succeed with bounded output.
+        let benign = build_shared_object_bplist(10, false);
+        assert!(benign.len() < 512, "bplist should be compact on disk");
+        let (ver, uid) = parse_info_plist_fields(&benign).unwrap();
+        assert_eq!(ver.as_deref(), Some("0.2.3"));
+        assert_eq!(uid, Some(507));
+
+        // (b) Shared nested objects directly under OmniMicProducerUID expand well past
+        //     PLUTIL_OUTPUT_CAP (4 KiB) and must fail cleanly due to the output cap.
+        let bomb = build_shared_object_bplist(10, true);
+        assert!(bomb.len() < 512, "bplist should be compact on disk");
+        let err = parse_info_plist_fields(&bomb).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("cap"),
+            "expected output-cap error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn snapshot_caps_info_plist_at_1_mib_separately_from_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // (a) Info.plist > 1 MiB must be rejected before reading into RAM.
+        let big_plist_bundle = make_bundle(&tmp.path().join("big_plist"), "0.1.0", 501, b"ok");
+        File::create(big_plist_bundle.join("Contents/Info.plist"))
+            .unwrap()
+            .set_len(MAX_INFO_PLIST_BYTES + 1)
+            .unwrap();
+        let err = read_bounded_bundle_snapshot(&big_plist_bundle).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        // (b) Executable > 1 MiB (but <= 64 MiB) must still succeed.
+        let big_exec_bundle = make_bundle(
+            &tmp.path().join("big_exec"),
+            "0.1.0",
+            501,
+            &vec![0u8; (MAX_INFO_PLIST_BYTES as usize) + 1024],
+        );
+        let snap = read_bounded_bundle_snapshot(&big_exec_bundle).unwrap();
+        assert_eq!(snap.version.as_deref(), Some("0.1.0"));
+        assert_eq!(snap.producer_uid, Some(501));
     }
 
     #[test]
