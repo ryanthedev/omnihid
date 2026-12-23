@@ -8,7 +8,7 @@ use std::{
     collections::BTreeSet,
     ffi::CStr,
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket},
     num::NonZeroU32,
     os::{
         fd::{AsRawFd, RawFd},
@@ -22,9 +22,13 @@ use std::{
 const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
 const NET_SERVICE_TYPE_VO: libc::c_int = 4;
 
-/// Monotonic microseconds, never zero in practice because the epoch is boot.
+/// Monotonic nanoseconds, never zero in practice because the epoch is boot. Capture
+/// timestamps use the same clock.
+pub fn now_ns() -> u64 {
+    MachClock::new().now_ns()
+}
 pub fn now_us() -> u64 {
-    MachClock::new().now_ns() / 1000
+    now_ns() / 1000
 }
 pub fn now_ms() -> u64 {
     now_us() / 1000
@@ -140,16 +144,6 @@ impl Interface {
             if_index: self.index,
             class: self.class,
         }
-    }
-}
-
-/// The local address the kernel would use to reach `peer`. Sends nothing.
-pub fn source_for(peer: Ipv4Addr) -> io::Result<Ipv4Addr> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.connect((peer, 9))?;
-    match socket.local_addr()? {
-        SocketAddr::V4(a) => Ok(*a.ip()),
-        SocketAddr::V6(_) => Err(io::Error::other("unexpected IPv6 source")),
     }
 }
 

@@ -32,6 +32,14 @@ fn after<'a>(line: &'a str, prefix: &str) -> Option<(u8, &'a str)> {
     number(line.split_once(prefix)?.1)
 }
 impl SlotFsm {
+    /// The active slot may have changed unseen. A switch or reboot in progress stays in
+    /// progress, which also keeps a locked route silent.
+    pub fn lose_track(&mut self) {
+        if let SlotState::Active(_) = self.state {
+            self.state = SlotState::Unknown;
+        }
+        self.ble_connected = false;
+    }
     pub fn feed(&mut self, line: &str, now: Instant) {
         use SlotState::*;
         if line.contains("forgetting all pairings")

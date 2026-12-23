@@ -243,12 +243,8 @@ impl Router {
         control.attach(Arc::clone(&live));
         let routing = Arc::clone(&control.routing);
         // Learn the current slot before anything can send.
-        match tail.poll() {
-            Ok(lines) => {
-                let now = Instant::now();
-                lines.iter().for_each(|line| control.feed(line, now));
-            }
-            Err(e) => log(&format!("cannot read the slot log: {e}")),
+        if let Some(message) = control.follow(tail.follow(), Instant::now()) {
+            log(&message);
         }
         let control = Arc::new(Mutex::new(control));
         let listener = bind(&socket)?;
@@ -291,13 +287,10 @@ impl Router {
             let (control, stop, log) = (Arc::clone(&control), Arc::clone(&stop), Arc::clone(&log));
             router.spawn("slot-log".into(), move || {
                 while !stop.load(Ordering::Relaxed) {
-                    match tail.poll() {
-                        Ok(lines) if !lines.is_empty() => {
-                            let (mut control, now) = (lock(&control), Instant::now());
-                            lines.iter().for_each(|line| control.feed(line, now));
-                        }
-                        Ok(_) => {}
-                        Err(e) => log(&format!("cannot read the slot log: {e}")),
+                    let followed = tail.follow();
+                    let message = lock(&control).follow(followed, Instant::now());
+                    if let Some(message) = message {
+                        log(&message);
                     }
                     thread::sleep(LOG_POLL);
                 }
@@ -485,17 +478,18 @@ impl Dsp {
         }
         let clock = MachClock::new();
         while !stop.load(Ordering::Relaxed) {
-            while self.step(clock.now_ns()) {}
+            while self.step(&clock) {}
             thread::sleep(DSP_POLL);
         }
     }
     /// Process one frame. Returns false when none is due.
-    fn step(&mut self, now_ns: u64) -> bool {
+    fn step(&mut self, clock: &impl Clock) -> bool {
         let route_gen = self.routing.load().route_gen;
-        // Audio captured before this point belongs to an earlier route and is dropped.
-        self.shared.set_route_gen(route_gen);
-        let (frame, limiting) = match &mut self.source {
-            Source::Tone(tone) => (tone.read(route_gen, now_ns), false),
+        // Read after the route, so that audio from before a change is always older.
+        let now_ns = clock.now_ns();
+        self.shared.set_route_gen(route_gen, now_ns);
+        let (frame, limiting, delay) = match &mut self.source {
+            Source::Tone(tone) => (tone.read(route_gen, now_ns), false, 0),
             Source::Capture(capture) => {
                 let (reader, pipeline) = &mut **capture;
                 let mut frame = reader.read(now_ns);
@@ -503,7 +497,8 @@ impl Dsp {
                     // Resets all history first when the route generation changed.
                     pipeline.process_frame(frame);
                 }
-                (frame, pipeline.limiter().is_active())
+                let limiting = pipeline.limiter().is_active();
+                (frame, limiting, pipeline.latency_frames() as u64)
             }
         };
         let Some(frame) = frame else {
@@ -520,6 +515,10 @@ impl Dsp {
             // A full ring means that the remote is offline, where stale audio is useless.
             let _ = output.ring.push(Pcm {
                 route_gen: frame.route_gen,
+                // The frame starts with audio that processing held back.
+                captured_ns: frame
+                    .host_ns
+                    .saturating_sub(delay * 1_000_000_000 / u64::from(RATE)),
                 timestamp: frame.seq * BLOCK as u64,
                 samples,
             });
@@ -555,6 +554,69 @@ mod tests {
         }
         assert!(burst <= 6);
     }
+    /// Drives the DSP thread's body against a microphone callback that runs late.
+    #[test]
+    fn a_delayed_callback_cannot_reach_the_next_route() {
+        use crate::audio::{backend::FakeClock, capture::BufferRef};
+        const MS: u64 = 1_000_000;
+        let (mut io, reader, shared) = capture_channel();
+        let routing = Arc::new(Routing::new(false));
+        let mut consumers = Vec::new();
+        let outputs = [0, 2].map(|slot| {
+            let (ring, consumer) = RingBuffer::new(RING);
+            let (waker, wakeup) = waker().unwrap();
+            consumers.push((consumer, wakeup));
+            Output { slot, ring, waker }
+        });
+        let mut dsp = Dsp {
+            source: Source::Capture(Box::new((reader, Pipeline::new(Settings::default())))),
+            shared: Arc::clone(&shared),
+            routing: Arc::clone(&routing),
+            live: Arc::new(Live {
+                test_tone: None,
+                capture: Mutex::default(),
+                shared,
+                output: Meter::new(),
+                remotes: vec![],
+            }),
+            outputs: outputs.into(),
+            dither: Dither::new(1),
+        };
+        let clock = FakeClock::default();
+        clock.advance_ns(1000 * MS);
+        let mut feed = |level: f32, host_ns| {
+            let buffer = BufferRef {
+                data: &[level; BLOCK],
+                channels: 1,
+            };
+            io.capture(&[buffer], host_ns);
+        };
+        routing.publish(Some(0), None, false, false, true);
+        dsp.step(&clock);
+        clock.advance_ns(10 * MS);
+        feed(0.5, 1000 * MS);
+        while dsp.step(&clock) {}
+        let old = consumers[0].0.pop().unwrap();
+        // The first samples out were captured before the frame's own time.
+        let held = 1000 * MS - old.captured_ns;
+        assert!(held > 0 && held < 10 * MS, "{held}");
+
+        // The route moves at 1010 ms, and the DSP thread notices at once. The callback for
+        // the 10 ms before that runs only now.
+        routing.publish(Some(2), None, false, false, true);
+        dsp.step(&clock);
+        feed(0.5, 1000 * MS);
+        clock.advance_ns(10 * MS);
+        feed(-0.25, 1010 * MS);
+        while dsp.step(&clock) {}
+        let mut samples = Vec::new();
+        while let Ok(pcm) = consumers[1].0.pop() {
+            samples.extend(pcm.samples);
+        }
+        assert!(samples.iter().all(|x| *x < 100), "the old route leaked");
+        assert!(samples.iter().any(|x| *x < -8000));
+        assert!(consumers[0].0.pop().is_err());
+    }
     #[test]
     fn second_router_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -565,6 +627,13 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         drop(held);
-        acquire(&path).unwrap();
+        // A process that another test is spawning right now may hold a copy of the
+        // descriptor until it executes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = acquire(&path) {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            assert!(Instant::now() < deadline, "the lock was never released");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }

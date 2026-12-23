@@ -54,6 +54,8 @@ pub struct JitterBuffer {
     pub late: u64,
     pub reordered: u64,
     pub received: u64,
+    /// Times that everything buffered was thrown away, by a fence or by expiry.
+    pub discards: u64,
 }
 impl JitterBuffer {
     pub fn new(path: u8) -> Self {
@@ -99,6 +101,7 @@ impl JitterBuffer {
             late: 0,
             reordered: 0,
             received: 0,
+            discards: 0,
         }
     }
     /// Leave applying `ppm` to a resampler after this buffer.
@@ -152,11 +155,19 @@ impl JitterBuffer {
     /// Discard everything buffered after media stopped arriving. The generation stays
     /// valid, so newly arriving audio prefills and plays again.
     pub fn expire(&mut self) {
-        if self.active && self.state != State::Silent {
+        // While silent, a frame may still be waiting for others to join it.
+        if self.active && (self.state != State::Silent || self.last_arrival.is_some()) {
             self.discard(State::Silent);
         }
     }
+    /// Continue from silence. For a caller that dropped the last rendered block unheard,
+    /// where fading from its end would play audio that was meant to be gone.
+    pub fn forget_output(&mut self) {
+        self.last = 0;
+        self.blend = FADE;
+    }
     fn discard(&mut self, state: State) {
+        self.discards += 1;
         for s in &mut self.slots {
             s.start = None
         }

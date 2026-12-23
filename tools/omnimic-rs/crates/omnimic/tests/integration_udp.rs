@@ -15,7 +15,11 @@ use omnimic::{
     config::Config,
     control::request,
     net::{Discover, Interface},
-    proto::handshake::Class,
+    proto::{
+        crypto::Secret,
+        handshake::{CandidateAddr, Class, Message, read_frame, write_frame},
+        packet::PCM,
+    },
     router::{Options, Router},
     sink,
     transport::{Launch, Link, Log, REKEY_AFTER_MS},
@@ -40,6 +44,8 @@ use std::{
 type Results = Arc<Mutex<Vec<(String, io::Result<()>)>>>;
 
 const LEVEL: f32 = 0.4;
+/// Audible, yet impossible to confuse with `LEVEL`.
+const QUIET: f32 = 0.2;
 /// Above any fade or resampler ripple, and far below the signal.
 const AUDIBLE: f32 = 0.1;
 const PERIOD: Duration = Duration::from_millis(10);
@@ -56,6 +62,7 @@ struct Heard {
 struct Device {
     /// What the microphone picks up. Changes take effect at the next callback.
     negative: AtomicBool,
+    quiet: AtomicBool,
     heard: Mutex<Vec<Heard>>,
     events: AtomicU32,
     playbacks: AtomicUsize,
@@ -138,12 +145,14 @@ impl AudioBackend for Backend {
         let mut noise = 1_u32;
         Ok(Pump::start(io, move |io, host_ns| {
             let negative = device.negative.load(Ordering::SeqCst);
+            let quiet = device.quiet.load(Ordering::SeqCst);
+            let level = if quiet { QUIET } else { LEVEL };
             // Noise on top keeps the frozen-input watchdog satisfied.
             let samples: [f32; 480] = std::array::from_fn(|_| {
                 noise ^= noise << 13;
                 noise ^= noise >> 17;
                 noise ^= noise << 5;
-                let level = LEVEL + 0.05 * (noise as f32 / u32::MAX as f32 - 0.5);
+                let level = level + 0.05 * (noise as f32 / u32::MAX as f32 - 0.5);
                 if negative { -level } else { level }
             });
             let buffer = BufferRef {
@@ -188,19 +197,23 @@ impl AudioBackend for Backend {
     }
 }
 
-/// Real discovery refuses loopback, so offer it as a LAN and as a configured overlay.
+/// Real discovery refuses loopback, so offer it as a LAN and, like the real one, as an
+/// overlay only to those who are configured to use it.
 fn loopback(lan: Arc<AtomicBool>) -> Discover {
     // SAFETY: the name is NUL-terminated.
     let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
     assert_ne!(index, 0);
-    Arc::new(move |_| {
+    Arc::new(move |overlay| {
         let interface = |class| Interface {
             index,
             ip: Ipv4Addr::LOCALHOST,
             prefix_len: 8,
             class,
         };
-        let mut found = vec![interface(Class::Overlay)];
+        let mut found = Vec::new();
+        if overlay.contains(&Ipv4Addr::LOCALHOST) {
+            found.push(interface(Class::Overlay));
+        }
         if lan.load(Ordering::SeqCst) {
             found.push(interface(Class::Lan));
         }
@@ -214,6 +227,8 @@ struct Rig {
     sinks: BTreeMap<&'static str, Arc<Device>>,
     mic: Arc<Device>,
     lan: Arc<AtomicBool>,
+    /// While set, new SSH connections hang.
+    offline: Arc<AtomicBool>,
     results: Results,
     logs: Arc<Mutex<Vec<String>>>,
 }
@@ -223,6 +238,7 @@ impl Rig {
         let sinks: BTreeMap<_, _> = ["ska", "vana"].map(|n| (n, Arc::default())).into();
         let mic = Arc::<Device>::default();
         let lan = Arc::new(AtomicBool::new(true));
+        let offline = Arc::new(AtomicBool::new(false));
         let results = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::new(Mutex::new(Vec::new()));
 
@@ -236,7 +252,12 @@ impl Rig {
             dir: dir.path().join("studio"),
             config,
             test_tone: None,
-            launch: fake_ssh(dir.path().into(), sinks.clone(), Arc::clone(&results)),
+            launch: fake_ssh(
+                dir.path().into(),
+                sinks.clone(),
+                Arc::clone(&offline),
+                Arc::clone(&results),
+            ),
             discover: loopback(Arc::clone(&lan)),
             rekey_after_ms,
         };
@@ -256,6 +277,7 @@ impl Rig {
             sinks,
             mic,
             lan,
+            offline,
             results,
             logs,
         }
@@ -345,8 +367,16 @@ impl Rig {
     }
 }
 /// Run `omnimic sink` on a thread, with a socket pair in place of SSH.
-fn fake_ssh(dir: PathBuf, sinks: BTreeMap<&'static str, Arc<Device>>, results: Results) -> Launch {
+fn fake_ssh(
+    dir: PathBuf,
+    sinks: BTreeMap<&'static str, Arc<Device>>,
+    offline: Arc<AtomicBool>,
+    results: Results,
+) -> Launch {
     Arc::new(move |alias| {
+        while offline.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(1));
+        }
         let (studio, remote) = UnixStream::pair()?;
         let backend = Backend {
             info: FakeBackend::device(7, sink::DEVICE, Transport::Virtual),
@@ -481,6 +511,137 @@ fn mute_silences_and_a_crashed_sink_returns_muted() {
     assert_eq!(rig.sinks["vana"].last_loud(), None);
     rig.assert_no_bleed();
     rig.finish(1);
+}
+
+/// The router keeps capturing for a remote that is away. None of that may play later.
+#[test]
+fn a_reconnected_sink_hears_nothing_from_before() {
+    let rig = Rig::start(REKEY_AFTER_MS);
+    rig.until_playing("ska");
+    let ska = &rig.sinks["ska"];
+    rig.offline.store(true, Ordering::SeqCst);
+    ska.events.store(event::SERVICE_RESTARTED, Ordering::SeqCst);
+    rig.until("ska disconnects", |s| {
+        s["remotes"]["ska"]["connected"] == false
+    });
+    // Long enough to fill every queue with the old level, and then to end it.
+    thread::sleep(Duration::from_millis(400));
+    rig.mic.quiet.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(100));
+
+    let back = Instant::now();
+    rig.offline.store(false, Ordering::SeqCst);
+    let status = rig.until_playing("ska");
+    assert_eq!(status["remotes"]["ska"]["reconnects"], 1);
+    thread::sleep(Duration::from_millis(300));
+    let loudest = ska.loudest_since(back);
+    assert!(
+        (loudest - QUIET).abs() < 0.05,
+        "played old audio: {loudest}"
+    );
+    rig.finish(1);
+}
+
+#[test]
+fn losing_the_slot_log_silences_the_automatic_route() {
+    let rig = Rig::start(REKEY_AFTER_MS);
+    let before = rig.until_playing("ska")["route_gen"].as_u64().unwrap();
+    let path = rig.dir.path().join("slots.log");
+    std::fs::remove_file(&path).unwrap();
+    // The sink itself confirms silence for the fence.
+    let status = rig.until("ska is silenced", |s| {
+        let ska = &s["remotes"]["ska"];
+        ska["remote_route_gen"].as_u64() > Some(before) && ska["playout_alive"] == false
+    });
+    let silenced = Instant::now();
+    assert!(status["effective_target"].is_null(), "{status:#}");
+    assert!(status["slot_log_error"].is_string(), "{status:#}");
+
+    // The log returns without saying which slot is active.
+    std::fs::write(&path, "free heap=42\n").unwrap();
+    rig.until("the log is found", |s| s["slot_log_error"].is_null());
+    thread::sleep(Duration::from_millis(300));
+    assert!(rig.command("status")["effective_target"].is_null());
+    assert!(rig.sinks["ska"].loudest_since(silenced) < 1e-3);
+
+    rig.slot_log("BLE connected=1 slot=0");
+    rig.until_playing("ska");
+    rig.finish(0);
+}
+
+/// Serve one connection that names the Studio's overlay address, and return every overlay
+/// allowlist that the sink used.
+fn allowlists(authorized: Option<Ipv4Addr>) -> Vec<Vec<Ipv4Addr>> {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut studio, remote) = UnixStream::pair().unwrap();
+    let used = Arc::new(Mutex::new(Vec::new()));
+    let backend = Backend {
+        info: FakeBackend::device(7, sink::DEVICE, Transport::Virtual),
+        device: Arc::default(),
+    };
+    let discover = loopback(Arc::new(AtomicBool::new(true)));
+    let record = Arc::clone(&used);
+    let options = sink::Options {
+        lock_path: dir.path().join("sink.lock"),
+        device: sink::DEVICE.into(),
+        discover: Arc::new(move |overlay| {
+            record.lock().unwrap().push(overlay.to_vec());
+            discover(overlay)
+        }),
+        overlay: Vec::new(),
+    };
+    let (input, output) = (remote.try_clone().unwrap(), remote);
+    let sink = thread::spawn(move || sink::serve(backend, input, output, options));
+    assert!(matches!(
+        read_frame(&mut studio).unwrap(),
+        Message::Hello { .. }
+    ));
+    // Any address works, as every machine with a network has a route to it.
+    let candidates = || {
+        vec![CandidateAddr {
+            ip: Ipv4Addr::new(192, 0, 2, 1).into(),
+            prefix_len: 32,
+            port: 9,
+            if_index: 1,
+            class: Class::Overlay,
+        }]
+    };
+    let config = Message::Config {
+        session_id: 1,
+        secret_b64: Secret::new([1; 32]),
+        codec: PCM,
+        route_gen: 1,
+        active: false,
+        candidates: candidates(),
+        sink_overlay: authorized,
+    };
+    write_frame(&mut studio, &config).unwrap();
+    while !matches!(read_frame(&mut studio).unwrap(), Message::Ready { .. }) {}
+    let update = Message::CandidatesUpdate {
+        candidates: candidates(),
+    };
+    write_frame(&mut studio, &update).unwrap();
+    // The sink looks at its interfaces again every two seconds.
+    let ready = used.lock().unwrap().len();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while used.lock().unwrap().len() < ready + 1 {
+        assert!(Instant::now() < deadline, "the sink never looked again");
+        thread::sleep(Duration::from_millis(10));
+    }
+    studio.shutdown(Shutdown::Both).unwrap();
+    sink.join().unwrap().unwrap();
+    let used = used.lock().unwrap();
+    used.clone()
+}
+#[test]
+fn a_sink_binds_only_an_authorized_overlay() {
+    // Being able to reach the Studio's overlay through some tunnel authorizes nothing.
+    assert!(allowlists(None).iter().all(Vec::is_empty));
+    let named = Ipv4Addr::new(100, 64, 0, 9);
+    let used = allowlists(Some(named));
+    // Before the Studio has spoken, nothing is authorized yet.
+    assert!(used[0].is_empty());
+    assert!(used[1..].iter().all(|ips| *ips == [named]));
 }
 
 #[test]

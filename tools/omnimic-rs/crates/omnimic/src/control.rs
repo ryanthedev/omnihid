@@ -1,5 +1,6 @@
 use crate::{
     config::Config,
+    log_tail::Followed,
     router::Live,
     slot_fsm::{SlotFsm, SlotState},
     state::{self, Routing},
@@ -84,6 +85,8 @@ pub struct Control {
     state_path: PathBuf,
     boot: String,
     fsm: SlotFsm,
+    /// Why the slot log cannot be followed.
+    untracked: Option<String>,
     pub routing: Arc<Routing>,
     live: Option<Arc<Live>>,
 }
@@ -97,6 +100,7 @@ impl Control {
             state_path,
             boot,
             fsm: SlotFsm::default(),
+            untracked: None,
             routing: Arc::new(Routing::new(muted)),
             live: None,
         })
@@ -106,9 +110,33 @@ impl Control {
         self.live = Some(live);
     }
     pub fn feed(&mut self, line: &str, now: Instant) {
-        let before = self.fsm.state;
-        self.fsm.feed(line, now);
-        if self.fsm.state != before {
+        self.observe(&[line], now);
+    }
+    /// Route according to what the slot log said. While it cannot be followed, close the
+    /// automatic route until a later line names the slot again. Returns a message whenever
+    /// tracking is lost or restored.
+    pub fn follow(&mut self, log: Followed, now: Instant) -> Option<String> {
+        let changed = self.untracked != log.trouble;
+        self.untracked = log.trouble;
+        self.observe(&log.lines, now);
+        changed.then(|| match &self.untracked {
+            Some(reason) => format!("cannot follow the slot log: {reason}"),
+            None => "following the slot log".into(),
+        })
+    }
+    /// Publish only the outcome of `lines`, never a slot that they already moved on from.
+    fn observe<S: AsRef<str>>(&mut self, lines: &[S], now: Instant) {
+        let (mut state, mut changed) = (self.fsm.state, false);
+        for line in lines {
+            self.fsm.feed(line.as_ref(), now);
+            changed |= self.fsm.state != state;
+            state = self.fsm.state;
+        }
+        if self.untracked.is_some() {
+            self.fsm.lose_track();
+            changed |= self.fsm.state != state;
+        }
+        if changed {
             let s = self.routing.load();
             self.publish(s.locked_slot, s.muted, true);
         }
@@ -160,6 +188,7 @@ impl Control {
         "route_gen":s.route_gen,
         "effective_target":s.effective_target,
         "slot_state":state,
+        "slot_log_error":self.untracked,
         "ble_connected":self.fsm.ble_connected,
         "capture":capture,
         "remotes":remotes
@@ -246,6 +275,9 @@ pub fn pretty(status: &Value) -> String {
         text(&capture["peak_dbfs"]),
         text(&capture["frozen_resets"]),
     );
+    if !status["slot_log_error"].is_null() {
+        out += &format!("  slot log: {}", text(&status["slot_log_error"]));
+    }
     if !capture["last_error"].is_null() {
         out += &format!("  last error: {}", text(&capture["last_error"]));
     }

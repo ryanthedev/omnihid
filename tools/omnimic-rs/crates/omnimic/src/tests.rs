@@ -151,6 +151,91 @@ fn tail() {
     assert_eq!(tail.poll().unwrap(), ["x"]);
 }
 #[test]
+fn losing_the_slot_log_closes_the_route_until_the_slot_is_seen() {
+    let d = tempdir().unwrap();
+    // A directory that can turn into a file makes the path fail with an error.
+    let (dir, path) = (d.path().join("logs"), d.path().join("logs/latest"));
+    fs::create_dir(&dir).unwrap();
+    let mut tail = LogTail::new(path.clone());
+    let mut control = Control::new(Config::default(), d.path().join("state.json")).unwrap();
+    let t = Instant::now();
+    let mut follow = |control: &mut Control| {
+        let message = control.follow(tail.follow(), t);
+        (message, control.routing.load())
+    };
+    let missing = "cannot follow the slot log: the file is missing";
+    assert_eq!(follow(&mut control).0.unwrap(), missing);
+
+    fs::write(&path, "booting into slot 0\n").unwrap();
+    let (message, open) = follow(&mut control);
+    assert_eq!(message.unwrap(), "following the slot log");
+    assert_eq!(open.effective_target, Some(0));
+    assert_eq!(follow(&mut control), (None, open));
+
+    // Removed while still open. What the old file goes on to say is not trusted either.
+    let aside = d.path().join("aside");
+    fs::rename(&path, &aside).unwrap();
+    let (message, lost) = follow(&mut control);
+    assert_eq!(message.unwrap(), missing);
+    assert_eq!((lost.observed_slot, lost.effective_target), (None, None));
+    assert_eq!(lost.route_gen, open.route_gen + 1);
+    let append = |path, line: &str| {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "{line}").unwrap();
+    };
+    append(&aside, "slot 2 switch complete");
+    let (message, still) = follow(&mut control);
+    assert_eq!((message, still.effective_target), (None, None));
+    assert_eq!(control.status()["slot_log_error"], "the file is missing");
+
+    // Finding the file again says nothing about the slot. A line naming it does.
+    fs::rename(&aside, &path).unwrap();
+    assert_eq!(follow(&mut control).1.effective_target, None);
+    append(&path, "free heap=42");
+    assert_eq!(follow(&mut control).1.effective_target, None);
+    append(&path, "BLE connected=1 slot=2");
+    assert_eq!(follow(&mut control).1.effective_target, Some(2));
+    assert!(control.status()["slot_log_error"].is_null());
+
+    // An error, during a switch and with a lock: the route must not open early.
+    append(&path, "switching slot 2 -> 0");
+    control.command("lock ska").unwrap();
+    assert_eq!(follow(&mut control).1.effective_target, None);
+    fs::rename(&dir, d.path().join("moved")).unwrap();
+    fs::write(&dir, "").unwrap();
+    let (message, failed) = follow(&mut control);
+    assert!(message.unwrap().contains("Not a directory"));
+    assert_eq!(failed.effective_target, None);
+    fs::remove_file(&dir).unwrap();
+    fs::rename(d.path().join("moved"), &dir).unwrap();
+    append(&path, "slot 0 switch complete");
+    assert_eq!(follow(&mut control).1.effective_target, Some(0));
+
+    // An explicit lock does not depend on the slot, so it outlives the log.
+    fs::remove_file(&path).unwrap();
+    let locked = follow(&mut control).1;
+    assert_eq!(
+        (locked.observed_slot, locked.effective_target),
+        (None, Some(0))
+    );
+    control.command("unlock").unwrap();
+    assert_eq!(control.routing.load().effective_target, None);
+}
+#[test]
+fn a_replayed_log_opens_only_its_final_route() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("latest");
+    fs::write(
+        &path,
+        "booting into slot 0\nswitching slot 0 -> 2\nslot 2 switch complete\n",
+    )
+    .unwrap();
+    let mut control = Control::new(Config::default(), d.path().join("state.json")).unwrap();
+    control.follow(LogTail::new(path).follow(), Instant::now());
+    let route = control.routing.load();
+    assert_eq!((route.route_gen, route.effective_target), (2, Some(2)));
+}
+#[test]
 fn persistence() {
     use RebootMutePolicy::*;
     let d = tempdir().unwrap();

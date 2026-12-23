@@ -4,7 +4,7 @@ use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     io::{self, Read, Write},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
 };
 use zeroize::Zeroizing;
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -71,6 +71,10 @@ pub enum Message {
         route_gen: u32,
         active: bool,
         candidates: Vec<CandidateAddr>,
+        /// The sink's own overlay address according to the Studio's configuration. This is
+        /// authorization to bind exactly this address, and only if the sink holds it.
+        #[serde(deserialize_with = "Option::deserialize")]
+        sink_overlay: Option<Ipv4Addr>,
     },
     Ready {
         device_uid: String,

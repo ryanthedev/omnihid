@@ -9,10 +9,7 @@ use crate::{
         supervisor::{CaptureConfig, DeviceSelector, State, Supervisor, resolve_output},
     },
     dsp::{BLOCK, FrameFlags, resample::Resampler},
-    net::{
-        Discover, Endpoint, Waker, Wakeup, candidates, now_ms, now_us, refresh, source_for, wait,
-        waker,
-    },
+    net::{Discover, Endpoint, Waker, Wakeup, candidates, now_ms, now_us, refresh, wait, waker},
     proto::{
         crypto::{Session, Sessions},
         handshake::{CandidateAddr, Class, Message, read_frame, write_frame},
@@ -39,8 +36,11 @@ use std::{
 };
 
 pub const DEVICE: &str = "BlackHole 2ch";
-/// Silence that ends playout, in samples: 250 ms.
-const EXPIRY: usize = 12_000;
+/// Age at which received audio is no longer played. The Studio relies on a sink that lost
+/// its media being silent after `SILENCE_LEASE_MS`, which is a little longer.
+const EXPIRY_US: u64 = 250_000;
+/// Samples over which output that is cut off falls to zero.
+const RELEASE: usize = 96;
 const ACK_MS: u64 = 20;
 const REFRESH_MS: u64 = 2000;
 /// The Studio sends at least four packets a second. Losing them all means that this
@@ -56,7 +56,8 @@ pub struct Options {
     pub lock_path: PathBuf,
     pub device: String,
     pub discover: Discover,
-    /// Overlay addresses from this machine's own configuration, if it has one.
+    /// Overlay addresses from this machine's own configuration, if it has one. Besides
+    /// these, only the address that the Studio's configuration names for it may be bound.
     pub overlay: Vec<Ipv4Addr>,
 }
 
@@ -124,7 +125,14 @@ struct Playout {
     /// What `block` contains, reported once it has been played.
     rendering: (u32, u32),
     playing_samples: u64,
-    idle: usize,
+    /// Arrival of the newest accepted packet.
+    heard_us: u64,
+    /// `buffer.discards` when `block` was rendered.
+    discards: u64,
+    /// The last sample given to the device.
+    emitted: f32,
+    /// Where the last cut left the output, and samples since then.
+    release: (f32, usize),
 }
 impl Playout {
     fn new(path: u8, packets: Consumer<Packet>, shared: Arc<Shared>) -> Self {
@@ -139,7 +147,10 @@ impl Playout {
             used: BLOCK,
             rendering: (0, 0),
             playing_samples: 0,
-            idle: 0,
+            heard_us: 0,
+            discards: 0,
+            emitted: 0.,
+            release: (0., RELEASE),
         }
     }
     fn next_block(&mut self) {
@@ -175,27 +186,40 @@ impl Playout {
         set(&s.concealed, b.concealed_samples);
         s.rendered.store(pack(generation, flags), Ordering::Release);
     }
-}
-impl PullSource for Playout {
-    fn pull(&mut self, out: &mut [f32]) {
-        let now = self.clock.now_ns() / 1000;
+    /// Drop audio that was taken out of the buffer but not played yet. It is not reported
+    /// as rendered. `soft` lets the output fall from its last level instead of clicking,
+    /// which repeats one sample that was already heard and nothing newer.
+    fn cut(&mut self, soft: bool) {
+        self.used = BLOCK;
+        self.resampler.reset();
+        self.buffer.forget_output();
+        self.release = (if soft { self.emitted } else { 0. }, 0);
+    }
+    fn pull_at(&mut self, now: u64, out: &mut [f32]) {
         self.shared.callback_us.store(now, Ordering::Release);
-        self.idle = self.idle.saturating_add(out.len());
+        // Time passes even when callbacks do not. Judge what is held before adding to it.
+        let expired = now.saturating_sub(self.heard_us) >= EXPIRY_US;
+        if expired {
+            self.buffer.expire();
+        }
         let fence = self.shared.fence.load(Ordering::Acquire);
         if self.fence.replace(fence) != Some(fence) {
             let (generation, active) = unpack(fence);
             self.buffer.fence(generation, active != 0);
         }
         while let Ok(p) = self.packets.pop() {
-            if self
-                .buffer
-                .push(p.route_gen, p.timestamp, &p.samples, p.arrival_us)
+            // A new generation fences the buffer here, even if its fence message was lost.
+            if now.saturating_sub(p.arrival_us) < EXPIRY_US
+                && self
+                    .buffer
+                    .push(p.route_gen, p.timestamp, &p.samples, p.arrival_us)
             {
-                self.idle = 0;
+                self.heard_us = self.heard_us.max(p.arrival_us);
             }
         }
-        if self.idle >= EXPIRY {
-            self.buffer.expire();
+        if self.discards != self.buffer.discards {
+            self.discards = self.buffer.discards;
+            self.cut(!expired);
         }
         let mut written = 0;
         while written < out.len() {
@@ -211,6 +235,17 @@ impl PullSource for Playout {
                 self.finish_block();
             }
         }
+        let (level, since) = &mut self.release;
+        for y in out.iter_mut().take(RELEASE - *since) {
+            *y += *level * (1. - *since as f32 / RELEASE as f32);
+            *since += 1;
+        }
+        self.emitted = out.last().copied().unwrap_or(self.emitted);
+    }
+}
+impl PullSource for Playout {
+    fn pull(&mut self, out: &mut [f32]) {
+        self.pull_at(self.clock.now_ns() / 1000, out);
     }
 }
 
@@ -297,6 +332,8 @@ struct Receiving<W> {
     peers: [Option<Peer>; 2],
     dropped: u64,
     heard: u64,
+    /// When the sockets were last read empty.
+    drained_us: u64,
     refreshed: u64,
     control: W,
 }
@@ -362,19 +399,18 @@ impl<W: Write> Receiving<W> {
                     peer.echo_challenge = 0;
                 }
             }
-            // Replies go to the authenticated source address, so only the interfaces
-            // needed to reach a new overlay matter.
-            Message::CandidatesUpdate { candidates } => {
-                if learn_overlay(&mut self.overlay, &candidates, &self.endpoints) {
-                    self.refreshed = 0;
-                }
-            }
+            // Replies go to the authenticated source address. Where the Studio can be
+            // reached says nothing about which of our own tunnels may be used.
+            Message::CandidatesUpdate { .. } => {}
             _ => return Err(invalid("unexpected control message")),
         }
         Ok(())
     }
     fn receive(&mut self) -> io::Result<()> {
         let mut buffer = [0; 2048];
+        // Datagrams carry no arrival time. After a long pause here, audio may have waited in
+        // the socket for all of it, so it is too old to count as just received.
+        let stalled = now_us().saturating_sub(self.drained_us) >= EXPIRY_US;
         for endpoint in 0..self.endpoints.len() {
             // Any receive error, including an ICMP report, only means nothing to read.
             while let Ok((size, address)) = self.endpoints[endpoint].socket.recv_from(&mut buffer) {
@@ -401,7 +437,11 @@ impl<W: Write> Receiving<W> {
                 let body = &packet[HEADER..size - TAG];
                 match header.flags {
                     AUDIO => {
-                        self.audio(&header, body);
+                        if stalled {
+                            self.dropped += 1;
+                        } else {
+                            self.audio(&header, body);
+                        }
                         // Replying to a packet at once keeps the wait out of its RTT.
                         if now - acked >= ACK_MS - 5 {
                             self.acknowledge(path, now)?;
@@ -419,6 +459,7 @@ impl<W: Write> Receiving<W> {
                 }
             }
         }
+        self.drained_us = now_us();
         Ok(())
     }
     fn audio(&mut self, header: &Header, body: &[u8]) {
@@ -503,27 +544,6 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-/// Find our own overlay address: the one that routes to the Studio's overlay address. The
-/// Studio still accepts it only if it equals the address configured for this machine.
-fn learn_overlay(
-    overlay: &mut Vec<Ipv4Addr>,
-    studio: &[CandidateAddr],
-    endpoints: &[Endpoint],
-) -> bool {
-    let before = overlay.len();
-    for candidate in studio.iter().filter(|c| c.class == Class::Overlay) {
-        if let IpAddr::V4(peer) = candidate.ip
-            && let Ok(ours) = source_for(peer)
-            && !ours.is_loopback()
-            && !overlay.contains(&ours)
-            && !endpoints.iter().any(|e| e.interface.ip == ours)
-        {
-            overlay.push(ours);
-        }
-    }
-    overlay.len() != before
-}
-
 /// Hold the per-user sink lock. A predecessor whose SSH just closed gets a moment to exit.
 fn acquire(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
@@ -594,7 +614,8 @@ pub fn serve<B: AudioBackend>(
         drop(incoming);
         waker.wake();
     });
-    let (session_id, secret, route_gen, studio) = match inbox.recv_timeout(CONFIG_WAIT) {
+    let (session_id, secret, route_gen, studio, authorized) = match inbox.recv_timeout(CONFIG_WAIT)
+    {
         Ok(Message::Config {
             session_id,
             secret_b64,
@@ -603,7 +624,8 @@ pub fn serve<B: AudioBackend>(
             // Audio may only start with a fence, after this sink reports ready.
             active: false,
             candidates,
-        }) => (session_id, secret_b64, route_gen, candidates),
+            sink_overlay,
+        }) => (session_id, secret_b64, route_gen, candidates, sink_overlay),
         Ok(_) => return Err(invalid("expected an inactive PCM Config")),
         Err(RecvTimeoutError::Disconnected) => return Ok(()),
         Err(RecvTimeoutError::Timeout) => {
@@ -612,9 +634,8 @@ pub fn serve<B: AudioBackend>(
     };
     let session = Session::new(&secret, session_id, false, now_ms());
     drop(secret);
-    if learn_overlay(&mut overlay, &studio, &endpoints)
-        && refresh(&mut endpoints, &discover, &overlay)?
-    {
+    overlay.extend(authorized);
+    if authorized.is_some() && refresh(&mut endpoints, &discover, &overlay)? {
         write_frame(
             &mut output,
             &Message::CandidatesUpdate {
@@ -670,6 +691,7 @@ pub fn serve<B: AudioBackend>(
             peers: [None; 2],
             dropped: 0,
             heard: now,
+            drained_us: now_us(),
             refreshed: now,
             control: output,
         };
@@ -818,15 +840,29 @@ mod tests {
             samples: [value; 480],
         }
     }
-    /// Callbacks of an awkward size, as real devices use.
+    /// One callback of an awkward size, as real devices use, `after_us` the previous one.
+    fn callback(playout: &mut Playout, after_us: u64) -> [f32; 512] {
+        let mut out = [0.; 512];
+        let now = playout.shared.callback_us.load(Ordering::Relaxed) + after_us;
+        playout.pull_at(now, &mut out);
+        out
+    }
+    /// Punctual callbacks.
     fn play(playout: &mut Playout, callbacks: usize) -> Vec<f32> {
-        let mut heard = vec![];
-        for _ in 0..callbacks {
-            let mut out = [0.; 512];
-            playout.pull(&mut out);
-            heard.extend(out);
+        let punctual = |_| callback(playout, 512 * 1_000_000 / 48_000);
+        (0..callbacks).flat_map(punctual).collect()
+    }
+    /// A playout in the middle of a loud block of generation 3.
+    fn loud_playout() -> (Producer<Packet>, Playout, Arc<Shared>) {
+        let (mut ring, mut playout, shared) = playout();
+        shared.raise(3, true);
+        for n in 0..6 {
+            ring.push(packet(3, n, 8192)).ok().unwrap();
         }
-        heard
+        let heard = play(&mut playout, 3);
+        assert!((heard.last().unwrap() - 0.25).abs() < 1e-3);
+        assert!(playout.used < BLOCK && playout.buffer.depth_samples() > 0);
+        (ring, playout, shared)
     }
 
     #[test]
@@ -859,6 +895,74 @@ mod tests {
         }
         assert!(last_loud.is_none_or(|(n, _)| n < 2));
         assert_eq!(unpack(shared.rendered.load(Ordering::Relaxed)), (4, 0));
+    }
+    /// The device stops calling while the route moves away and may already play elsewhere.
+    #[test]
+    fn a_stalled_callback_never_plays_the_old_route() {
+        let rendered = |shared: &Shared| unpack(shared.rendered.load(Ordering::Relaxed));
+        // The fence arrived during the stall, with old audio still queued behind it.
+        let (mut ring, mut playout, shared) = loud_playout();
+        for n in 6..10 {
+            ring.push(packet(3, n, 8192)).ok().unwrap();
+        }
+        shared.raise(4, false);
+        assert_eq!(callback(&mut playout, 400_000), [0.; 512]);
+        // Exactly the block that was played is confirmed.
+        assert_eq!(rendered(&shared), (4, 0));
+        assert!(play(&mut playout, 20).iter().all(|x| *x == 0.));
+
+        // The fence and all later audio were lost.
+        let (_ring, mut playout, shared) = loud_playout();
+        assert_eq!(callback(&mut playout, 400_000), [0.; 512]);
+        assert_eq!(rendered(&shared), (3, 0));
+        assert!(play(&mut playout, 20).iter().all(|x| *x == 0.));
+
+        // Audio that waited out the stall in the ring is as old as the stall.
+        let (mut ring, mut playout, _) = loud_playout();
+        for n in 6..14 {
+            ring.push(packet(3, n, 8192)).ok().unwrap();
+        }
+        assert_eq!(callback(&mut playout, 400_000), [0.; 512]);
+        assert!(play(&mut playout, 20).iter().all(|x| *x == 0.));
+
+        // Audio of the next generation overtook its fence.
+        let (mut ring, mut playout, _) = loud_playout();
+        for n in 40..45 {
+            ring.push(packet(5, n, -8192)).ok().unwrap();
+        }
+        let mut heard = callback(&mut playout, 400_000).to_vec();
+        heard.extend(play(&mut playout, 3));
+        let loudest = heard.iter().copied().fold(0., f32::max);
+        assert!(loudest < 1e-3, "played the old route: {loudest}");
+        assert!(heard.iter().any(|x| (x + 0.25).abs() < 1e-3));
+    }
+    /// Expiry follows the clock, not the number of samples that the device asked for.
+    #[test]
+    fn a_slow_callback_expires_media_on_time() {
+        let (_ring, mut playout, _) = loud_playout();
+        let heard = playout.heard_us;
+        let now = playout.shared.callback_us.load(Ordering::Relaxed);
+        callback(&mut playout, heard + EXPIRY_US - 1 - now);
+        assert_ne!(playout.buffer.state(), jitter::State::Silent);
+        assert_eq!(callback(&mut playout, 1), [0.; 512]);
+        assert_eq!(playout.buffer.state(), jitter::State::Silent);
+        assert_eq!(playout.buffer.depth_samples(), 0);
+    }
+    /// A punctual fence releases the last level without a click and plays nothing newer.
+    #[test]
+    fn a_fence_drops_the_block_in_progress() {
+        let (_ring, mut playout, shared) = loud_playout();
+        // The pending rest of the block would be recognizable.
+        playout.block.fill(-0.9);
+        let mut previous = playout.emitted;
+        shared.raise(4, false);
+        let out = callback(&mut playout, 10_667);
+        for y in &out[..RELEASE] {
+            assert!((0.0..=previous).contains(y) && previous - y < 0.01);
+            previous = *y;
+        }
+        assert_eq!(out[RELEASE..], [0.; 512 - RELEASE]);
+        assert!(play(&mut playout, 5).iter().all(|x| *x == 0.));
     }
     #[test]
     fn starved_media_expires_and_can_resume() {
@@ -903,6 +1007,68 @@ mod tests {
         // Generation 1 lost frame 12; generation 2 lost 179 frames.
         assert_eq!(arrivals.totals(), (6, 1 + 179));
     }
+    /// Datagrams that waited in the socket while this thread was stuck are not fresh.
+    #[test]
+    fn a_stalled_receiver_discards_what_piled_up() {
+        // SAFETY: the name is NUL-terminated.
+        let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        let endpoint = Endpoint::bind(crate::net::Interface {
+            index,
+            ip: Ipv4Addr::LOCALHOST,
+            prefix_len: 8,
+            class: Class::Lan,
+        })
+        .unwrap();
+        let address = (Ipv4Addr::LOCALHOST, endpoint.candidate().port);
+        let secret = crate::proto::crypto::Secret::new([5; 32]);
+        let mut studio = Session::new(&secret, 9, true, now_ms());
+        let (packets, mut ring) = RingBuffer::new(RING);
+        let mut receiving = Receiving {
+            endpoints: vec![endpoint],
+            discover: Arc::new(|_| Ok(vec![])),
+            overlay: vec![],
+            sessions: Sessions::new(Session::new(&secret, 9, false, now_ms())),
+            packets,
+            shared: Arc::new(Shared::default()),
+            arrivals: Arrivals::default(),
+            peers: [None; 2],
+            dropped: 0,
+            heard: now_ms(),
+            drained_us: now_us(),
+            refreshed: now_ms(),
+            control: vec![],
+        };
+        let (_waker, wakeup) = waker().unwrap();
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut send = |n: u64| {
+            let mut packet = [0; AUDIO_SIZE];
+            let header = Header {
+                flags: AUDIO,
+                codec: PCM,
+                path_id: LAN,
+                session_id: 0,
+                route_gen: 1,
+                seq: 0,
+                timestamp_samples: n * 480,
+            };
+            studio.seal(header, &mut packet, now_ms()).unwrap();
+            socket.send_to(&packet, address).unwrap();
+        };
+        send(0);
+        wait(&receiving.endpoints, &wakeup, Duration::from_secs(1)).unwrap();
+        receiving.receive().unwrap();
+        assert_eq!(ring.pop().unwrap().timestamp, 0);
+
+        send(1);
+        thread::sleep(Duration::from_micros(EXPIRY_US));
+        receiving.receive().unwrap();
+        assert!(ring.pop().is_err());
+        assert_eq!(receiving.dropped, 1);
+        send(2);
+        wait(&receiving.endpoints, &wakeup, Duration::from_secs(1)).unwrap();
+        receiving.receive().unwrap();
+        assert_eq!(ring.pop().unwrap().timestamp, 960);
+    }
     #[test]
     fn lock_is_exclusive() {
         let dir = tempfile::tempdir().unwrap();
@@ -911,6 +1077,8 @@ mod tests {
         let file = File::open(&path).unwrap();
         assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
         drop(held);
-        assert!(file.try_lock().is_ok());
+        // This waits, because a process that another test is spawning right now may hold a
+        // copy of the descriptor until it executes.
+        acquire(&path).unwrap();
     }
 }

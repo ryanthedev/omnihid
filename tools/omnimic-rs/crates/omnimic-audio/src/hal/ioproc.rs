@@ -8,7 +8,6 @@ use crate::{
     capture::{BufferRef, CaptureIo},
     playback::{BufferMut, PlaybackIo},
 };
-use mach2::mach_time::mach_absolute_time;
 use objc2_core_audio::*;
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioTimeStamp, AudioTimeStampFlags};
 use std::{
@@ -100,7 +99,8 @@ unsafe fn with_outputs(list: NonNull<AudioBufferList>, body: impl FnOnce(&mut [B
 pub(super) struct Cycle {
     input: NonNull<AudioBufferList>,
     output: NonNull<AudioBufferList>,
-    host_ns: u64,
+    /// When the first input sample was captured, if the HAL says so.
+    captured_ns: Option<u64>,
 }
 
 /// A callback body driven by one IO cycle.
@@ -114,8 +114,13 @@ pub(super) trait Callback: Send {
 impl Callback for CaptureIo {
     const UNUSED_SCOPE: u32 = kAudioObjectPropertyScopeOutput;
     unsafe fn run(&mut self, cycle: &Cycle) {
+        // The time now would make delayed audio look fresh and could give it to the wrong
+        // route. Lasting trouble shows up as a stall, because nothing counts as progress.
+        let Some(host_ns) = cycle.captured_ns else {
+            return self.skip();
+        };
         // SAFETY: the caller passes live HAL buffers in the checked format.
-        unsafe { with_inputs(cycle.input, |b| self.capture(b, cycle.host_ns)) };
+        unsafe { with_inputs(cycle.input, |b| self.capture(b, host_ns)) };
     }
 }
 impl Callback for PlaybackIo {
@@ -159,17 +164,14 @@ impl<T: Callback> Context<T> {
     }
 }
 
-fn host_ticks(stamps: [&AudioTimeStamp; 2]) -> u64 {
-    stamps
-        .into_iter()
-        .find(|t| t.mFlags.contains(AudioTimeStampFlags::HostTimeValid))
-        // SAFETY: reads a counter and has no preconditions.
-        .map_or_else(|| unsafe { mach_absolute_time() }, |t| t.mHostTime)
+fn host_ticks(stamp: &AudioTimeStamp) -> Option<u64> {
+    let valid = stamp.mFlags.contains(AudioTimeStampFlags::HostTimeValid);
+    valid.then_some(stamp.mHostTime)
 }
 
 unsafe extern "C-unwind" fn io_proc<T: Callback>(
     _: AudioObjectID,
-    now: NonNull<AudioTimeStamp>,
+    _: NonNull<AudioTimeStamp>,
     input: NonNull<AudioBufferList>,
     input_time: NonNull<AudioTimeStamp>,
     output: NonNull<AudioBufferList>,
@@ -181,11 +183,11 @@ unsafe extern "C-unwind" fn io_proc<T: Callback>(
     let context = unsafe { &*client.cast::<Context<T>>().cast_const() };
     context.enter(|io| {
         // SAFETY: the HAL passes valid timestamps for this cycle.
-        let ticks = host_ticks(unsafe { [input_time.as_ref(), now.as_ref()] });
+        let ticks = host_ticks(unsafe { input_time.as_ref() });
         let cycle = Cycle {
             input,
             output,
-            host_ns: context.timebase.ticks_to_ns(ticks),
+            captured_ns: ticks.map(|t| context.timebase.ticks_to_ns(t)),
         };
         // SAFETY: both lists belong to this cycle.
         unsafe { io.run(&cycle) };
@@ -336,6 +338,8 @@ impl<T> Drop for HalStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::capture_channel;
+    use omnimic_dsp::FrameFlags;
 
     #[repr(C)]
     struct List<const N: usize> {
@@ -403,6 +407,40 @@ mod tests {
             with_inputs(NonNull::from(&mut raw).cast(), |_| panic!("called"));
             with_outputs(NonNull::from(&mut raw).cast(), |_| panic!("called"));
         }
+    }
+
+    #[test]
+    fn audio_without_a_capture_time_is_not_progress() {
+        let (mut io, mut reader, shared) = capture_channel();
+        let mut samples = [0.5; 480];
+        let mut input = list([entry(samples.as_mut_ptr(), 480, 1)]);
+        let mut output = list([]);
+        let mut cycle = Cycle {
+            input: NonNull::from(&mut input).cast(),
+            output: NonNull::from(&mut output).cast(),
+            captured_ns: None,
+        };
+        // SAFETY: the lists describe live local arrays.
+        unsafe { io.run(&cycle) };
+        assert_eq!(shared.callbacks(), 0);
+        assert!(reader.read(0).is_none());
+
+        cycle.captured_ns = Some(1);
+        // SAFETY: as above.
+        unsafe { io.run(&cycle) };
+        assert_eq!(shared.callbacks(), 1);
+        let frame = reader.read(0).unwrap();
+        assert_eq!(frame.pcm, [0.5; 480]);
+        assert!(frame.flags.contains(FrameFlags::DISCONTINUITY));
+
+        let mut stamp = AudioTimeStamp {
+            mHostTime: 7,
+            // SAFETY: plain C data, for which zeros are valid.
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert_eq!(host_ticks(&stamp), None);
+        stamp.mFlags = AudioTimeStampFlags::HostTimeValid;
+        assert_eq!(host_ticks(&stamp), Some(7));
     }
 
     struct Probe(u32);

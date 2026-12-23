@@ -1,7 +1,7 @@
 //! Studio end of one remote: the SSH control channel and its UDP media path.
 use crate::{
     audio::rt::{Qos, set_qos},
-    net::{Discover, Endpoint, Wakeup, candidates, now_ms, now_us, refresh, wait},
+    net::{Discover, Endpoint, Wakeup, candidates, now_ms, now_ns, now_us, refresh, wait},
     proto::{
         crypto::{REKEY_MS, REKEY_SEQ, Secret, Session, Sessions},
         handshake::{CandidateAddr, Class, Message, read_frame, write_frame},
@@ -35,6 +35,8 @@ const STANDBY_PROBE_MS: u64 = 250;
 const RECOVERY_PROBE_MS: u64 = 200;
 const BURST: u32 = 3;
 const REFRESH_MS: u64 = 2000;
+/// Older audio is not live any more. The sink cannot tell, as it only knows arrival times.
+const MAX_AGE_NS: u64 = 250_000_000;
 const REKEY_CONFIRM_MS: u64 = 10_000;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -50,6 +52,8 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Copy)]
 pub struct Pcm {
     pub route_gen: u32,
+    /// When its oldest audio was captured, on the clock of [`now_ns`].
+    pub captured_ns: u64,
     pub timestamp: u64,
     pub samples: [i16; 480],
 }
@@ -313,6 +317,7 @@ impl Transport {
             route_gen: route.route_gen - u32::from(mine),
             active: false,
             candidates: candidates(&endpoints),
+            sink_overlay: self.remote_overlay,
         };
         let closed = |_| protocol("SSH closed during the handshake");
         outbox.send(hello).map_err(closed)?;
@@ -328,11 +333,20 @@ impl Transport {
                 _ => return Err(protocol("sink did not become ready")),
             }
         };
+        // Whatever the ring still holds was captured for a connection that is gone.
+        let ready_ns = now_ns();
         (self.log)(&format!("{} ready on {device}", self.remote.name));
 
         let (forward, updates) = mpsc::channel();
         let ended = AtomicBool::new(false);
-        let mut media = Media::new(self, endpoints, theirs, (session_id, session), outbox);
+        let mut media = Media::new(
+            self,
+            endpoints,
+            theirs,
+            (session_id, session),
+            outbox,
+            ready_ns,
+        );
         thread::scope(|scope| {
             let ended = &ended;
             let media = scope.spawn(move || {
@@ -396,6 +410,11 @@ fn pair(
     (lan, overlay)
 }
 
+/// Whether audio belongs to the connection that began at `ready_ns` and is recent.
+fn live(captured_ns: u64, ready_ns: u64, now_ns: u64) -> bool {
+    captured_ns >= ready_ns && now_ns.saturating_sub(captured_ns) < MAX_AGE_NS
+}
+
 #[derive(Clone, Copy, Default)]
 struct Sent {
     seq: u32,
@@ -432,6 +451,8 @@ struct Media<'a> {
     paths: Telemetry,
     flow: Flow,
     sent: Box<[Sent]>,
+    /// When the sink became ready. Earlier audio is not for this connection.
+    ready_ns: u64,
     generation: Option<u32>,
     phase: Phase,
     burst: (u32, u32, u64),
@@ -453,6 +474,7 @@ impl<'a> Media<'a> {
         theirs: Vec<CandidateAddr>,
         (session_id, session): (u64, Session),
         control: Sender<Message>,
+        ready_ns: u64,
     ) -> Self {
         let now = now_ms();
         let mut media = Self {
@@ -471,6 +493,7 @@ impl<'a> Media<'a> {
             paths: Telemetry::new(now),
             flow: Flow::Lan,
             sent: vec![Sent::default(); OUTSTANDING].into(),
+            ready_ns,
             generation: None,
             phase: Phase::Silent,
             burst: (0, 0, 0),
@@ -651,6 +674,9 @@ impl<'a> Media<'a> {
     }
     fn audio(&mut self, pcm: &Pcm) -> io::Result<()> {
         if self.phase != Phase::Active || self.generation != Some(pcm.route_gen) {
+            return Ok(());
+        }
+        if !live(pcm.captured_ns, self.ready_ns, now_ns()) {
             return Ok(());
         }
         // Commit before the final route check. Whoever takes over after a later route
@@ -901,6 +927,15 @@ mod tests {
             ips(pair(&endpoints, &theirs, Some(far), false)),
             (vec![], overlay)
         );
+    }
+    #[test]
+    fn only_audio_captured_since_ready_is_live() {
+        let ready = 10 * MAX_AGE_NS;
+        assert!(live(ready, ready, ready));
+        assert!(!live(ready - 1, ready, ready));
+        // The media thread stalled for so long that its queue went stale.
+        assert!(live(ready, ready, ready + MAX_AGE_NS - 1));
+        assert!(!live(ready, ready, ready + MAX_AGE_NS));
     }
     #[test]
     fn silence_is_confirmed_or_certain() {

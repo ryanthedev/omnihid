@@ -28,6 +28,8 @@ struct Captured {
 #[derive(Default)]
 pub struct CaptureShared {
     route_gen: AtomicU32,
+    /// When `route_gen` began. Only audio captured from then on belongs to it.
+    route_since_ns: AtomicU64,
     epoch: AtomicU32,
     running: AtomicBool,
     callbacks: AtomicU64,
@@ -40,9 +42,17 @@ pub struct CaptureShared {
     meter: Meter,
 }
 impl CaptureShared {
-    /// Fence off all audio captured for an earlier route.
-    pub fn set_route_gen(&self, generation: u32) {
-        self.route_gen.store(generation, Ordering::Release);
+    /// Fence off all audio captured for an earlier route: everything queued, and every
+    /// sample older than `now_ns` that a late callback has yet to deliver. Read `now_ns`
+    /// after learning of the generation. Repeating the current generation does nothing.
+    /// Only the DSP thread may call this.
+    pub fn set_route_gen(&self, generation: u32, now_ns: u64) {
+        if self.route_gen.load(Ordering::Relaxed) != generation {
+            // A callback that sees the new generation then also sees its cutoff. One that
+            // sees the new cutoff too early only trims audio of the old generation.
+            self.route_since_ns.store(now_ns, Ordering::Relaxed);
+            self.route_gen.store(generation, Ordering::Release);
+        }
     }
     pub fn callbacks(&self) -> u64 {
         self.callbacks.load(Ordering::Acquire)
@@ -124,6 +134,11 @@ impl CaptureIo {
         }
         self.shared.callbacks.fetch_add(1, Ordering::Release);
     }
+    /// Note that a buffer went missing, so that the audio around it is not joined.
+    pub(crate) fn skip(&mut self) {
+        self.lost = true;
+        self.fill = 0;
+    }
     fn append(&mut self, input: &BufferRef<'_>, host_ns: u64) {
         let generation = self.shared.route_gen.load(Ordering::Acquire);
         if self.pending.route_gen != generation {
@@ -132,14 +147,27 @@ impl CaptureIo {
             self.fill = 0;
         }
         self.shared.write_stamp(self.delivered, host_ns);
+        // The callback may run long after its samples were captured, so their own time
+        // decides which route they belong to.
+        let since = self.shared.route_since_ns.load(Ordering::Relaxed);
+        let early = since
+            .saturating_sub(host_ns)
+            .saturating_mul(u64::from(RATE))
+            .div_ceil(1_000_000_000);
+        if early > 0 {
+            self.skip();
+        }
         let mut offset = 0_u64;
         for sample in input.data.chunks_exact(input.channels) {
+            offset += 1;
+            if offset <= early {
+                continue;
+            }
             if self.fill == 0 {
-                self.pending.host_ns = host_ns + offset * 1_000_000_000 / u64::from(RATE);
+                self.pending.host_ns = host_ns + (offset - 1) * 1_000_000_000 / u64::from(RATE);
             }
             self.pending.pcm[self.fill] = sample[0];
             self.fill += 1;
-            offset += 1;
             if self.fill == BLOCK {
                 self.publish();
             }
@@ -179,6 +207,7 @@ impl CaptureReader {
     /// The next 10 ms frame, or `None` when none is due yet. Call until `None`.
     pub fn read(&mut self, now_ns: u64) -> Option<Frame> {
         let generation = self.shared.route_gen.load(Ordering::Acquire);
+        let since = self.shared.route_since_ns.load(Ordering::Relaxed);
         let current = self.shared.epoch.load(Ordering::Acquire);
         while let Ok(Captured { epoch, mut frame }) = self.consumer.pop() {
             if epoch != current {
@@ -191,7 +220,7 @@ impl CaptureReader {
                 self.frozen = false;
                 self.gap = true;
             }
-            if frame.route_gen != generation {
+            if frame.route_gen != generation || frame.host_ns < since {
                 self.gap = true;
                 continue;
             }

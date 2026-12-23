@@ -115,7 +115,7 @@ fn overrun_drops_whole_frames_and_marks_the_gap() {
 fn route_and_stream_fences_leak_nothing() {
     let (mut io, mut reader, shared) = capture_channel();
     feed(&mut io, &[1.; 1000], 1, 1);
-    shared.set_route_gen(5);
+    shared.set_route_gen(5, 1);
     assert!(reader.read(0).is_none());
     // The 40 samples left from the old route must not lead the new frame.
     feed(&mut io, &[2.; BLOCK], 1, 1);
@@ -129,6 +129,43 @@ fn route_and_stream_fences_leak_nothing() {
     let frame = reader.read(0).expect("frame");
     assert_eq!(frame.pcm, [4.; BLOCK]);
     assert!(frame.flags.contains(FrameFlags::DISCONTINUITY));
+}
+
+/// A callback that runs after a route change can still deliver audio from before it.
+#[test]
+fn delayed_callbacks_cannot_carry_audio_into_a_new_route() {
+    const MS: u64 = 1_000_000;
+    let (mut io, mut reader, shared) = capture_channel();
+    shared.set_route_gen(1, 0);
+    feed(&mut io, &[1.; 100], 1, 90 * MS);
+    shared.set_route_gen(2, 100 * MS);
+
+    // Captured entirely before the change, but delivered only now.
+    feed(&mut io, &[1.; 2 * BLOCK], 1, 80 * MS);
+    assert!(reader.read(0).is_none());
+    // Crosses the change: 96 samples, or 2 ms, are too old.
+    let mut crossing = [2.; 96 + BLOCK];
+    crossing[..96].fill(1.);
+    feed(&mut io, &crossing, 1, 98 * MS);
+    let frame = reader.read(0).expect("frame");
+    assert_eq!((frame.route_gen, frame.pcm), (2, [2.; BLOCK]));
+    assert_eq!(frame.host_ns, 100 * MS);
+    assert!(frame.flags.contains(FrameFlags::DISCONTINUITY));
+    assert!(reader.read(0).is_none());
+
+    // Repeating the generation, as every DSP pass does, must not move the cutoff.
+    shared.set_route_gen(2, 500 * MS);
+    feed(&mut io, &[3.; BLOCK], 1, 110 * MS);
+    assert_eq!(reader.read(0).expect("frame").pcm, [3.; BLOCK]);
+
+    // A cutoff between two samples excludes the earlier one.
+    shared.set_route_gen(3, 600 * MS + 1);
+    let mut late = [4.; 1 + BLOCK];
+    late[0] = 1.;
+    feed(&mut io, &late, 1, 600 * MS);
+    let frame = reader.read(0).expect("frame");
+    assert_eq!(frame.pcm, [4.; BLOCK]);
+    assert!(frame.host_ns > 600 * MS);
 }
 
 #[test]

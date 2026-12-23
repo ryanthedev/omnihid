@@ -10,6 +10,14 @@ pub struct LogTail {
     current: Option<File>,
     pending: Vec<u8>,
     anchor: Vec<u8>,
+    /// Whether the last poll read the file that is now at the path.
+    following: bool,
+}
+pub struct Followed {
+    pub lines: Vec<String>,
+    /// Why the current file could not be read. Any lines are then from a file that has been
+    /// removed, and what they say about the slot may be out of date.
+    pub trouble: Option<String>,
 }
 impl LogTail {
     pub fn new(path: PathBuf) -> Self {
@@ -18,9 +26,24 @@ impl LogTail {
             current: None,
             pending: vec![],
             anchor: vec![],
+            following: false,
+        }
+    }
+    /// Like [`LogTail::poll`], but also tells whether the log is really being followed.
+    pub fn follow(&mut self) -> Followed {
+        match self.poll() {
+            Ok(lines) => Followed {
+                lines,
+                trouble: (!self.following).then(|| "the file is missing".into()),
+            },
+            Err(e) => Followed {
+                lines: vec![],
+                trouble: Some(e.to_string()),
+            },
         }
     }
     pub fn poll(&mut self) -> io::Result<Vec<String>> {
+        self.following = false;
         let identity = |m: fs::Metadata| (m.dev(), m.ino());
         let latest = match fs::metadata(&self.path) {
             Ok(m) => Some(identity(m)),
@@ -32,6 +55,7 @@ impl LogTail {
             let same = Some(identity(file.metadata()?)) == latest;
             self.drain(&mut lines)?;
             if same || latest.is_none() {
+                self.following = same;
                 return Ok(lines);
             }
         }
@@ -45,6 +69,7 @@ impl LogTail {
             self.pending.clear();
             self.anchor.clear();
             self.drain(&mut lines)?;
+            self.following = true;
         }
         Ok(lines)
     }
