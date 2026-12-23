@@ -756,20 +756,76 @@ fn overlay_outage_restarts_duplication_window() {
 fn overlay_only_startup() {
     let mut t = Telemetry::new(1000);
     assert_eq!(t.tick(1000), Send::Lan);
-    t.ack(OVERLAY, 1005, 20);
-    assert_eq!(t.tick(1005), Send::Overlay);
-    assert_eq!(t.tick(1064), Send::Overlay);
+    t.ack(OVERLAY, 1010, 10);
+    // Audio flows at once, while LAN keeps its full 60 ms to answer.
+    for now in 1010..1060 {
+        assert_eq!(t.tick(now), Send::Both, "at {now}");
+    }
+    for now in 1060..1070 {
+        assert_eq!(t.tick(now), Send::Overlay, "at {now}");
+    }
     // Losing the only path duplicates, then settles on the overlay once it recovers.
-    assert_eq!(t.tick(1065), Send::Both);
-    t.ack(OVERLAY, 1310, 20);
-    assert_eq!(t.tick(1314), Send::Both);
-    assert_eq!(t.tick(1315), Send::Overlay);
+    assert_eq!(t.tick(1070), Send::Both);
+    t.ack(OVERLAY, 1310, 10);
+    assert_eq!(t.tick(1319), Send::Both);
+    assert_eq!(t.tick(1320), Send::Overlay);
 
     // A qualified LAN is still preferred.
     let mut t = Telemetry::new(0);
     t.ack(OVERLAY, 5, 20);
     t.ack(LAN, 5, 10);
     assert_eq!(t.tick(5), Send::Lan);
+}
+#[test]
+fn lan_answering_after_overlay_wins_startup() {
+    let mut t = Telemetry::new(0);
+    assert_eq!(t.tick(0), Send::Lan);
+    t.ack(OVERLAY, 30, 30);
+    assert_eq!(t.tick(30), Send::Both);
+    assert_eq!(t.tick(39), Send::Both);
+    t.ack(LAN, 40, 40);
+    assert_eq!(t.tick(40), Send::Lan);
+    // The overlay never answers again; a live LAN carries on alone.
+    for now in 41..1000 {
+        if now % 10 == 0 {
+            t.ack(LAN, now, 40);
+        }
+        assert_eq!(t.tick(now), Send::Lan, "at {now}");
+    }
+
+    // The last millisecond before the deadline still counts.
+    let mut t = Telemetry::new(0);
+    t.ack(OVERLAY, 30, 30);
+    assert_eq!(t.tick(30), Send::Both);
+    t.ack(LAN, 59, 59);
+    assert_eq!(t.tick(59), Send::Lan);
+    assert_eq!(t.tick(60), Send::Lan);
+}
+#[test]
+fn startup_with_both_paths_stale_uses_a_full_duplication_window() {
+    let mut t = Telemetry::new(0);
+    t.ack(OVERLAY, 0, 0);
+    assert_eq!(t.tick(0), Send::Both);
+    assert_eq!(t.tick(59), Send::Both);
+    // The overlay expires on the LAN deadline, so neither path is known to work.
+    for now in 60..=310 {
+        if now > 60 && now % 10 == 0 {
+            t.ack(OVERLAY, now, 10);
+        }
+        let want = if now < 310 { Send::Both } else { Send::Overlay };
+        assert_eq!(t.tick(now), want, "at {now}");
+    }
+
+    // LAN answered, then went quiet before the next tick: ordinary failover.
+    let mut t = Telemetry::new(0);
+    t.ack(OVERLAY, 5, 10);
+    assert_eq!(t.tick(5), Send::Both);
+    t.ack(LAN, 6, 10);
+    for now in (70..=320).step_by(10) {
+        t.ack(OVERLAY, now, 10);
+        let want = if now < 320 { Send::Both } else { Send::Overlay };
+        assert_eq!(t.tick(now), want, "at {now}");
+    }
 }
 /// Fail over to the overlay, then send LAN probes at `probes`, ticking every millisecond.
 /// Returns the machine and when it restored LAN, if it did before `end`.

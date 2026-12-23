@@ -54,7 +54,8 @@ pub struct Telemetry {
     /// When LAN was last selected, at startup or on restoration.
     lan_since: u64,
     send: Send,
-    /// When the current duplication window began.
+    /// When the current duplication window began. `None` while in `Send::Both` means
+    /// startup duplication, which lasts only until LAN answers or misses its deadline.
     fail: Option<u64>,
     probes: Option<Streak>,
 }
@@ -99,9 +100,24 @@ impl Telemetry {
                 self.probes = None;
                 self.send = Send::Both;
             }
-            // At startup, do not wait for a LAN that has never answered.
+            // Overlay answered first at startup: let audio flow on it without cutting
+            // short the LAN's own chance to qualify.
             Send::Lan if self.lan.last.is_none() && self.overlay.qualified(now) => {
-                self.send = Send::Overlay;
+                self.fail = None;
+                self.send = Send::Both;
+            }
+            Send::Both if self.fail.is_none() => {
+                if !suspect {
+                    if self.lan.last.is_some() {
+                        self.send = Send::Lan;
+                    }
+                } else if self.lan.last.is_none() && self.overlay.qualified(now) {
+                    self.send = Send::Overlay;
+                } else {
+                    // Neither path is live at the deadline: fail over as usual.
+                    self.fail = Some(now);
+                    self.probes = None;
+                }
             }
             Send::Both
                 if self.fail.is_some_and(|at| now.saturating_sub(at) >= 250)
