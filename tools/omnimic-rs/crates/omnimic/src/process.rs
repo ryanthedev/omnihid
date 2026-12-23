@@ -11,10 +11,13 @@ use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fs, io,
+    fs,
+    io::{self, BufWriter, Write},
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     time::Instant,
 };
+use tempfile::NamedTempFile;
 
 /// Maximum mono float32 WAV frame count that fits within the 32-bit RIFF container limit.
 /// RIFF chunk size = (header - 8) + frames * 4 <= u32::MAX (header <= 64 bytes for IEEE float WAV).
@@ -140,13 +143,47 @@ fn normalize_path(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-/// Reject any output path that collides with `input` or with another planned destination.
+/// Device + inode identifier for an existing path (follows symlinks).
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Case-folded `(canonical_parent_dir, lowercase_filename)` key for detecting
+/// case-insensitive filesystem aliases (such as macOS APFS) before files exist.
+fn case_folded_key(norm: &Path) -> (PathBuf, String) {
+    let parent = norm.parent().map(Path::to_path_buf).unwrap_or_default();
+    let name = norm
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    (parent, name)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Reject any output path that collides with `input` or with another planned destination,
+/// checking `(dev, ino)` for existing paths (catching hard links and symlinks), normalized
+/// paths, and case-folded `(parent, filename)` pairs (catching case-variant aliases on APFS).
 fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
     let input_norm = normalize_path(input)?;
-    let mut seen = HashSet::with_capacity(outputs.len());
+    let input_key = case_folded_key(&input_norm);
+    let input_id = file_id(input);
+    let mut seen_norms = HashSet::with_capacity(outputs.len());
+    let mut seen_keys = HashSet::with_capacity(outputs.len());
+    let mut seen_ids = HashSet::with_capacity(outputs.len());
     for out in outputs {
         let out_norm = normalize_path(out)?;
-        if out_norm == input_norm {
+        let out_key = case_folded_key(&out_norm);
+        let out_id = file_id(out);
+        if out_norm == input_norm
+            || out_key == input_key
+            || (input_id.is_some() && out_id == input_id)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -156,7 +193,10 @@ fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
                 ),
             ));
         }
-        if !seen.insert(out_norm) {
+        if !seen_norms.insert(out_norm)
+            || !seen_keys.insert(out_key)
+            || out_id.is_some_and(|id| !seen_ids.insert(id))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -166,6 +206,41 @@ fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Re-check that `dest` does not currently share `(dev, ino)` with any protected path
+/// (the input or another planned destination), then atomically rename `tmp` into `dest`.
+fn persist_checked(
+    tmp: NamedTempFile,
+    dest: &Path,
+    input_id: Option<(u64, u64)>,
+    other_destinations: &[&Path],
+) -> io::Result<()> {
+    if let Some(dest_id) = file_id(dest) {
+        if input_id == Some(dest_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "output destination {} now shares inode with input; refusing to overwrite",
+                    dest.display()
+                ),
+            ));
+        }
+        for other in other_destinations {
+            if file_id(other) == Some(dest_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output destination {} now shares inode with {}; refusing to overwrite",
+                        dest.display(),
+                        other.display()
+                    ),
+                ));
+            }
+        }
+    }
+    tmp.persist(dest).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -237,7 +312,13 @@ fn percentiles(values: &[u64]) -> (u64, u64, u64) {
     (at(50), at(95), at(100))
 }
 
-fn render_samples(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<ModeReport> {
+fn render_samples(
+    source: &[f32],
+    output: &Path,
+    dsp: &Dsp,
+    input_id: Option<(u64, u64)>,
+    other_destinations: &[&Path],
+) -> io::Result<ModeReport> {
     dsp.validate().map_err(io::Error::other)?;
     let frames = source.len();
     validate_wav_frame_count(frames)?;
@@ -264,25 +345,26 @@ fn render_samples(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<ModeRe
         return Err(io::Error::other("denoiser failed during offline render"));
     }
     let audio = &rendered[latency..latency + frames];
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
+    let parent = parent_dir(output);
+    fs::create_dir_all(parent)?;
+    let tmp = NamedTempFile::new_in(parent)?;
     {
-        fs::create_dir_all(parent)?;
+        let mut writer = WavWriter::new(
+            BufWriter::new(tmp.as_file()),
+            WavSpec {
+                channels: 1,
+                sample_rate: RATE,
+                bits_per_sample: 32,
+                sample_format: SampleFormat::Float,
+            },
+        )
+        .map_err(io::Error::other)?;
+        for &x in audio {
+            writer.write_sample(x).map_err(io::Error::other)?;
+        }
+        writer.finalize().map_err(io::Error::other)?;
     }
-    let mut writer = WavWriter::create(
-        output,
-        WavSpec {
-            channels: 1,
-            sample_rate: RATE,
-            bits_per_sample: 32,
-            sample_format: SampleFormat::Float,
-        },
-    )
-    .map_err(io::Error::other)?;
-    for &x in audio {
-        writer.write_sample(x).map_err(io::Error::other)?;
-    }
-    writer.finalize().map_err(io::Error::other)?;
+    persist_checked(tmp, output, input_id, other_destinations)?;
     let (frame_us_p50, frame_us_p95, frame_us_max) = percentiles(&times);
     Ok(ModeReport {
         denoiser: dsp.denoiser,
@@ -311,9 +393,39 @@ fn render_samples(source: &[f32], output: &Path, dsp: &Dsp) -> io::Result<ModeRe
 /// Process a single WAV file with the resolved DSP settings.
 pub fn process_single(input: &Path, output: &Path, dsp: &Dsp) -> io::Result<ModeReport> {
     validate_destinations(input, &[output])?;
+    let input_id = file_id(input);
     let source = read_wav(input)?;
     validate_wav_frame_count(source.len())?;
-    render_samples(&source, output, dsp)
+    render_samples(&source, output, dsp, input_id, &[])
+}
+
+fn write_atomic_bytes(
+    dest: &Path,
+    bytes: &[u8],
+    input_id: Option<(u64, u64)>,
+    other_destinations: &[&Path],
+) -> io::Result<()> {
+    let parent = parent_dir(dest);
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    persist_checked(tmp, dest, input_id, other_destinations)
+}
+
+fn copy_atomic_checked(
+    src: &Path,
+    dest: &Path,
+    input_id: Option<(u64, u64)>,
+    other_destinations: &[&Path],
+) -> io::Result<()> {
+    let parent = parent_dir(dest);
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    let mut reader = fs::File::open(src)?;
+    io::copy(&mut reader, &mut tmp)?;
+    tmp.flush()?;
+    persist_checked(tmp, dest, input_id, other_destinations)
 }
 
 /// Render latency-compensated, sample-aligned `off.wav`, `rnnoise.wav`, `dfn3.wav`,
@@ -325,6 +437,16 @@ pub fn process_ab(
     extra_output: Option<&Path>,
     dsp: &Dsp,
 ) -> io::Result<AbReport> {
+    process_ab_with_hook(input, ab_dir, extra_output, dsp, |_| {})
+}
+
+fn process_ab_with_hook(
+    input: &Path,
+    ab_dir: &Path,
+    extra_output: Option<&Path>,
+    dsp: &Dsp,
+    mut before_mode: impl FnMut(DenoiserKind),
+) -> io::Result<AbReport> {
     let off_path = ab_dir.join("off.wav");
     let rnnoise_path = ab_dir.join("rnnoise.wav");
     let dfn3_path = ab_dir.join("dfn3.wav");
@@ -334,6 +456,7 @@ pub fn process_ab(
         planned.push(extra);
     }
     validate_destinations(input, &planned)?;
+    let input_id = file_id(input);
     let source = read_wav(input)?;
     validate_wav_frame_count(source.len())?;
     fs::create_dir_all(ab_dir)?;
@@ -343,18 +466,21 @@ pub fn process_ab(
         (&rnnoise_path, DenoiserKind::Rnnoise),
         (&dfn3_path, DenoiserKind::Dfn3),
     ] {
+        before_mode(kind);
+        let others: Vec<&Path> = planned
+            .iter()
+            .copied()
+            .filter(|p| *p != out_path.as_path())
+            .collect();
         let mut mode_dsp = dsp.clone();
         mode_dsp.denoiser = kind;
-        let report = render_samples(&source, out_path, &mode_dsp)?;
+        let report = render_samples(&source, out_path, &mode_dsp, input_id, &others)?;
         if let Some(extra) = extra_output
             && kind == dsp.denoiser
         {
-            if let Some(parent) = extra.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(out_path, extra)?;
+            let extra_others: Vec<&Path> =
+                planned.iter().copied().filter(|p| *p != extra).collect();
+            copy_atomic_checked(out_path, extra, input_id, &extra_others)?;
         }
         modes.push(report);
     }
@@ -364,7 +490,17 @@ pub fn process_ab(
         modes,
     };
     let json = serde_json::to_string_pretty(&ab).map_err(io::Error::other)?;
-    fs::write(&report_path, format!("{json}\n"))?;
+    let report_others: Vec<&Path> = planned
+        .iter()
+        .copied()
+        .filter(|p| *p != report_path.as_path())
+        .collect();
+    write_atomic_bytes(
+        &report_path,
+        format!("{json}\n").as_bytes(),
+        input_id,
+        &report_others,
+    )?;
     Ok(ab)
 }
 
@@ -548,5 +684,90 @@ mod tests {
         let err = validate_wav_frame_count(MAX_WAV_FLOAT32_FRAMES + 1).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(validate_wav_frame_count(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_hardlink_and_case_variant_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.wav");
+        write_impulse_wav(&input, 480, 100);
+        let original_bytes = fs::read(&input).unwrap();
+
+        // Hard-link to input must be rejected immediately via (dev, ino).
+        let hardlink_out = dir.path().join("hardlink.wav");
+        fs::hard_link(&input, &hardlink_out).unwrap();
+        let err = process_single(&input, &hardlink_out, &Dsp::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&input).unwrap(), original_bytes);
+
+        // Hard-link inside --ab-dir colliding with input must be rejected.
+        let ab_hl = dir.path().join("ab_hl");
+        fs::create_dir_all(&ab_hl).unwrap();
+        fs::hard_link(&input, ab_hl.join("dfn3.wav")).unwrap();
+        let err = process_ab(&input, &ab_hl, None, &Dsp::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&input).unwrap(), original_bytes);
+        assert!(!ab_hl.join("report.json").exists());
+
+        // Case-variant filename collision (`OFF.WAV` in `--ab-dir`) for non-existent destination.
+        let fresh_ab = dir.path().join("ab_case");
+        let case_extra = fresh_ab.join("OFF.WAV");
+        let err = process_ab(&input, &fresh_ab, Some(&case_extra), &Dsp::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            !fresh_ab.exists(),
+            "ab_dir must not be created on case-variant collision"
+        );
+    }
+
+    #[test]
+    fn destination_replacement_during_render_preserves_source_and_report_consistency() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.wav");
+        write_impulse_wav(&input, 480, 100);
+        let original_bytes = fs::read(&input).unwrap();
+
+        // Case 1: Destination is swapped to a hard-link of `input` mid-render.
+        // Pre-persist (dev, ino) check rejects it, input stays intact, and no inconsistent report.json is written.
+        let ab_swapped_input = dir.path().join("ab_swap_input");
+        let dfn3_dest = ab_swapped_input.join("dfn3.wav");
+        let err = process_ab_with_hook(&input, &ab_swapped_input, None, &Dsp::default(), |kind| {
+            if kind == DenoiserKind::Dfn3 {
+                fs::hard_link(&input, &dfn3_dest).unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&input).unwrap(), original_bytes);
+        assert!(
+            !ab_swapped_input.join("report.json").exists(),
+            "report.json must not be written when a mode output fails to persist"
+        );
+
+        // Case 2: Destination is replaced by an unrelated file mid-render.
+        // Atomic rename replaces it cleanly, source stays intact, and report.json matches rendered files.
+        let ab_swapped_other = dir.path().join("ab_swap_other");
+        let rnnoise_dest = ab_swapped_other.join("rnnoise.wav");
+        let report =
+            process_ab_with_hook(&input, &ab_swapped_other, None, &Dsp::default(), |kind| {
+                if kind == DenoiserKind::Rnnoise {
+                    fs::write(&rnnoise_dest, b"stale unrelated bytes").unwrap();
+                }
+            })
+            .unwrap();
+        assert_eq!(fs::read(&input).unwrap(), original_bytes);
+        let parsed: AbReport = serde_json::from_str(
+            &fs::read_to_string(ab_swapped_other.join("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.frames, 480);
+        assert_eq!(parsed.modes.len(), 3);
+        assert_eq!(report.modes.len(), 3);
+        let rnnoise_samples: Vec<f32> = WavReader::open(&rnnoise_dest)
+            .unwrap()
+            .into_samples::<f32>()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rnnoise_samples.len(), 480);
     }
 }

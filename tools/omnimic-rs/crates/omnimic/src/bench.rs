@@ -52,12 +52,34 @@ impl fmt::Display for Percentiles {
     }
 }
 
+/// Maximum time to wait for an async denoiser worker to complete a hop during offline benchmarking.
+const OFFLINE_SYNC_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Allocation-free bounded wait for an async denoiser worker between offline benchmark frames.
+/// Returns `Some(elapsed_us)` when ready, or `None` if `timeout` expired.
+fn wait_for_async_sync(mut awaiting: impl FnMut() -> bool, timeout: Duration) -> Option<u64> {
+    if !awaiting() {
+        return Some(0);
+    }
+    let start = Instant::now();
+    while awaiting() {
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        thread::yield_now();
+    }
+    Some(start.elapsed().as_micros() as u64)
+}
+
 pub struct Offline {
     pub ns_per_frame: Percentiles,
     /// Heap calls while processing. `None` if they could not be counted.
     pub heap_calls: Option<u64>,
     pub missed_deadlines: u64,
     pub faulted: bool,
+    /// Maximum time (us) spent waiting for an async worker to finish a hop between
+    /// offline frames (outside the RT DSP frame timer).
+    pub worker_wait_us_max: u64,
 }
 /// Time what the DSP thread does with each 10 ms frame.
 pub fn offline(settings: Settings, frames: u32) -> Offline {
@@ -80,6 +102,8 @@ pub fn offline_with_denoiser(
     let (mut noise, mut dither) = (Dither::new(7), Dither::new(1));
     let (mut frame, mut pcm) = (Frame::default(), [0_i16; BLOCK]);
     let mut times = Vec::with_capacity(frames as usize);
+    let mut worker_wait_us_max = 0_u64;
+    let mut sync_timed_out = false;
     let heap_calls = heap_calls(|| {
         for n in 0..frames {
             for x in &mut frame.pcm {
@@ -94,17 +118,34 @@ pub fn offline_with_denoiser(
             dither.process(&frame.pcm, &mut pcm);
             times.push(start.elapsed().as_nanos() as f64);
             std::hint::black_box(&pcm);
-            while pipeline.processor().awaiting_async_output() {
-                thread::yield_now();
+            match wait_for_async_sync(
+                || pipeline.processor().awaiting_async_output(),
+                OFFLINE_SYNC_TIMEOUT,
+            ) {
+                Some(wait_us) => worker_wait_us_max = worker_wait_us_max.max(wait_us),
+                None => {
+                    sync_timed_out = true;
+                    break;
+                }
             }
         }
     });
+    if sync_timed_out {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "offline denoiser worker stalled for >= {} ms while syncing a hop",
+                OFFLINE_SYNC_TIMEOUT.as_millis()
+            ),
+        ));
+    }
     let health = pipeline.processor().health();
     Ok(Offline {
         ns_per_frame: Percentiles::of(times).expect("at least one frame"),
         heap_calls,
         missed_deadlines: health.missed_deadlines,
         faulted: health.faulted,
+        worker_wait_us_max,
     })
 }
 
@@ -232,5 +273,15 @@ mod tests {
         let res = offline_with_denoiser(Settings::default(), cfg, 40).unwrap();
         assert_eq!(res.missed_deadlines, 0);
         assert!(!res.faulted);
+        assert!(res.worker_wait_us_max < OFFLINE_SYNC_TIMEOUT.as_micros() as u64);
+    }
+
+    #[test]
+    fn offline_sync_wait_times_out_on_stall() {
+        assert_eq!(
+            wait_for_async_sync(|| false, Duration::from_millis(5)),
+            Some(0)
+        );
+        assert_eq!(wait_for_async_sync(|| true, Duration::from_millis(2)), None);
     }
 }

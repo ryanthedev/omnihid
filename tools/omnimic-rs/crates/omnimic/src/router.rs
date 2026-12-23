@@ -47,10 +47,12 @@ const LOG_POLL: Duration = Duration::from_millis(20);
 const SUPERVISE: Duration = Duration::from_millis(20);
 /// How often the DSP thread looks for a finished capture frame.
 const DSP_POLL: Duration = Duration::from_millis(1);
-/// Maximum time (ns) to defer popping the next queued burst block while an async DFN3 hop is in flight.
-const DFN3_BURST_WAIT_NS: u64 = 6_000_000;
 /// Duration of one frame.
 const FRAME_NS: u64 = 10_000_000;
+/// Maximum time (ns) to defer popping the next queued burst block while an async DFN3 hop is in flight.
+/// Matches the full 10 ms hop budget so inferences completing in 6-10 ms do not trigger false overloads,
+/// while a stall >= 10 ms still advances into overload handling.
+const DFN3_BURST_WAIT_NS: u64 = FRAME_NS;
 /// Frames queued to a transport. It drains them every few milliseconds.
 const RING: usize = 16;
 /// RMS 0.177, as v1's selftest expects.
@@ -763,6 +765,7 @@ struct TimestampFifo {
     head: usize,
     len: usize,
     window: usize,
+    latency_frames: usize,
 }
 impl TimestampFifo {
     fn new(latency_frames: usize) -> Self {
@@ -772,6 +775,7 @@ impl TimestampFifo {
             head: 0,
             len: 0,
             window,
+            latency_frames,
         }
     }
     fn clear(&mut self) {
@@ -788,19 +792,45 @@ impl TimestampFifo {
             self.len += 1;
         }
     }
-    fn oldest_contributing(&self, host_ns: u64, delay_ns: u64) -> u64 {
-        let mut oldest = host_ns.saturating_sub(delay_ns);
-        for i in 0..self.len {
-            let ts = self.buf[(self.head + i) % self.window];
-            let age_ns = (self.len - 1 - i) as u64 * FRAME_NS;
-            let candidate = if age_ns >= delay_ns {
-                ts.saturating_add(age_ns - delay_ns)
-            } else {
-                ts.saturating_sub(delay_ns - age_ns)
-            };
-            oldest = oldest.min(candidate);
+    fn nth_back(&self, hops_back: usize) -> Option<u64> {
+        if hops_back >= self.len {
+            return None;
         }
-        oldest
+        Some(self.buf[(self.head + self.len - 1 - hops_back) % self.window])
+    }
+    /// Oldest capture timestamp strictly among the hops that contribute samples to the
+    /// current output frame for delay `D = full_hops * BLOCK + rem`:
+    /// - hop `full_hops` back (sample 0 of that hop), and
+    /// - when `rem > 0`, hop `full_hops + 1` back (sample `BLOCK - rem` of that hop).
+    ///
+    /// Non-contributing later hops are never extrapolated backward.
+    fn oldest_contributing(&self, host_ns: u64) -> u64 {
+        let full_hops = self.latency_frames / BLOCK;
+        let rem = self.latency_frames % BLOCK;
+        let delay_ns = self.latency_frames as u64 * 1_000_000_000 / u64::from(RATE);
+        let rem_ns = rem as u64 * 1_000_000_000 / u64::from(RATE);
+        let tail_offset_ns = (BLOCK - rem) as u64 * 1_000_000_000 / u64::from(RATE);
+        if rem == 0 {
+            if let Some(ts_full) = self.nth_back(full_hops) {
+                return ts_full;
+            }
+            return self.pre_fill_bound(host_ns, delay_ns);
+        }
+        match (self.nth_back(full_hops), self.nth_back(full_hops + 1)) {
+            (Some(ts_full), Some(ts_prev)) => ts_full.min(ts_prev.saturating_add(tail_offset_ns)),
+            (Some(ts_full), None) => ts_full.saturating_sub(rem_ns),
+            _ => self.pre_fill_bound(host_ns, delay_ns),
+        }
+    }
+    fn pre_fill_bound(&self, host_ns: u64, delay_ns: u64) -> u64 {
+        let current_bound = host_ns.saturating_sub(delay_ns);
+        if self.len == 0 {
+            return current_bound;
+        }
+        let oldest_known = self.buf[self.head];
+        let age_ns = (self.len - 1) as u64 * FRAME_NS;
+        let first_bound = oldest_known.saturating_sub(delay_ns.saturating_sub(age_ns));
+        current_bound.min(first_bound)
     }
 }
 
@@ -843,9 +873,8 @@ impl Processed {
         }
         // Resets all history first when the route generation changed.
         self.pipeline.process_frame(&mut frame);
-        let delay_ns = self.pipeline.latency_frames() as u64 * 1_000_000_000 / u64::from(RATE);
         self.ts_fifo.push(frame.host_ns);
-        let captured_ns = self.ts_fifo.oldest_contributing(frame.host_ns, delay_ns);
+        let captured_ns = self.ts_fifo.oldest_contributing(frame.host_ns);
         Some((frame, captured_ns))
     }
 }
@@ -1272,6 +1301,18 @@ struct Dsp {
     prev_denoiser_overloads: u64,
     last_async_submit_ns: Option<u64>,
 }
+/// Whether the DSP drain loop should defer popping the next queued burst block
+/// while an async denoiser hop is in flight within the 10 ms hop budget.
+fn should_defer_async_burst(
+    awaiting_output: bool,
+    last_submit_ns: Option<u64>,
+    now_ns: u64,
+) -> bool {
+    awaiting_output
+        && last_submit_ns
+            .is_some_and(|submitted| now_ns.saturating_sub(submitted) < DFN3_BURST_WAIT_NS)
+}
+
 impl Dsp {
     fn awaiting_async_output(&self) -> bool {
         matches!(
@@ -1279,15 +1320,13 @@ impl Dsp {
             Source::Capture(capture) if capture.pipeline.processor().awaiting_async_output()
         )
     }
-    fn should_wait_for_async(&self, now_ns: u64) -> bool {
-        if !self.awaiting_async_output() {
-            return false;
-        }
-        self.last_async_submit_ns
-            .is_some_and(|submitted| now_ns.saturating_sub(submitted) < DFN3_BURST_WAIT_NS)
+    fn drain_with(&mut self, clock: &impl Clock, awaiting: impl Fn(&Self) -> bool) {
+        while !should_defer_async_burst(awaiting(self), self.last_async_submit_ns, clock.now_ns())
+            && self.step(clock)
+        {}
     }
     fn drain(&mut self, clock: &impl Clock) {
-        while !self.should_wait_for_async(clock.now_ns()) && self.step(clock) {}
+        self.drain_with(clock, Self::awaiting_async_output);
     }
     fn run(mut self, stop: &AtomicBool, log: &Log) {
         if let Source::Capture(capture) = &self.source
@@ -1929,29 +1968,27 @@ mod tests {
     fn timestamp_fifo_propagates_oldest_sample_across_multihop_gaps() {
         // DFN3 = 4 * 480 + 240 = 2160 frames = 45 ms (5 hops).
         let delay_frames = 4 * BLOCK + 240;
-        let delay_ns = delay_frames as u64 * 1_000_000_000 / u64::from(RATE);
         let mut fifo = TimestampFifo::new(delay_frames);
         assert!(fifo.window == 6 && TIMESTAMP_FIFO_CAP >= 11);
 
         // Frame 0 at 1000 ms, then an unmarked 20 ms gap before frame 1 at 1020 ms.
         fifo.push(1000 * MS);
-        assert_eq!(fifo.oldest_contributing(1000 * MS, delay_ns), 955 * MS);
+        assert_eq!(fifo.oldest_contributing(1000 * MS), 955 * MS);
         for (i, t) in [1020, 1030, 1040, 1050].into_iter().enumerate() {
             fifo.push(t * MS);
-            let got = fifo.oldest_contributing(t * MS, delay_ns);
+            let got = fifo.oldest_contributing(t * MS);
             // Oldest contributing sample is still bounded by frame 0 (1000 ms).
             assert!(got <= 1000 * MS, "step {i}: {got}");
         }
         // Frame 5 at 1060 ms still carries the trailing 5 ms of frame 0 (1005..1010 ms).
         fifo.push(1060 * MS);
-        assert_eq!(fifo.oldest_contributing(1060 * MS, delay_ns), 1005 * MS);
+        assert_eq!(fifo.oldest_contributing(1060 * MS), 1005 * MS);
         // Frame 6 at 1070 ms starts at frame 1's trailing 5 ms (1025..1030 ms).
         fifo.push(1070 * MS);
-        assert_eq!(fifo.oldest_contributing(1070 * MS, delay_ns), 1025 * MS);
+        assert_eq!(fifo.oldest_contributing(1070 * MS), 1025 * MS);
 
         // Verify >= 10 hops (100 ms) capacity without truncation.
         let ten_hop_frames = 10 * BLOCK;
-        let ten_hop_ns = ten_hop_frames as u64 * 1_000_000_000 / u64::from(RATE);
         let mut big = TimestampFifo::new(ten_hop_frames);
         assert_eq!(big.window, 11);
         big.push(1000 * MS);
@@ -1959,7 +1996,7 @@ mod tests {
             let t = (1020 + (n - 1) * 10) * MS;
             big.push(t);
         }
-        assert_eq!(big.oldest_contributing(1110 * MS, ten_hop_ns), 1000 * MS);
+        assert_eq!(big.oldest_contributing(1110 * MS), 1000 * MS);
     }
 
     #[test]
@@ -2165,34 +2202,232 @@ mod tests {
     }
 
     #[test]
-    fn processed_reflects_non_monotonic_interior_timestamp() {
+    fn dfn3_burst_pacing_allows_8ms_completion_and_advances_on_10ms_stall() {
+        let (mut io, reader, shared) = capture_channel();
+        let routing = Arc::new(Routing::new(false));
+        routing.publish(Some(0), None, false, false, true);
+        let (ring, mut consumer) = RingBuffer::new(RING);
+        let (waker, _wakeup) = waker().unwrap();
+        let dsp_cfg = DspConfig {
+            denoiser: DenoiserKind::Dfn3,
+            ..Default::default()
+        };
+        let mut dsp = Dsp {
+            source: Source::Capture(Box::new(
+                Processed::new(
+                    reader,
+                    Settings::from(&dsp_cfg),
+                    DenoiserConfig::from(&dsp_cfg),
+                )
+                .unwrap(),
+            )),
+            shared: Arc::clone(&shared),
+            routing: Arc::clone(&routing),
+            live: Arc::new(Live {
+                test_tone: None,
+                capture: Mutex::default(),
+                shared: Arc::clone(&shared),
+                output: Meter::new(),
+                dsp: DspTelemetry::new(&dsp_cfg),
+                remotes: vec![],
+                local: Mutex::default(),
+                local_energy: LocalEnergy::default(),
+            }),
+            outputs: vec![Output {
+                slot: 0,
+                ring,
+                waker,
+            }],
+            local_output: None,
+            dither: Dither::new(1),
+            prev_denoiser_overloads: 0,
+            last_async_submit_ns: None,
+        };
+        let clock = FakeClock::default();
+        clock.advance_ns(1000 * MS);
+        shared.set_route_gen(routing.load().route_gen, clock.now_ns());
+
+        // Part 1: 3-block burst with deterministic 8 ms worker completion per hop.
+        let burst = [0.25_f32; 3 * BLOCK];
+        io.capture(
+            &[BufferRef {
+                data: &burst,
+                channels: 1,
+            }],
+            clock.now_ns(),
+        );
+        let mut received = 0;
+        for hop in 0..3 {
+            let submit_ns = clock.now_ns();
+            let worker_ready_ns = submit_ns + 8 * MS;
+            // Submit one hop, then defer while that hop's worker is still busy (< 8 ms).
+            dsp.drain_with(&clock, |d| {
+                (d.last_async_submit_ns == Some(submit_ns) && clock.now_ns() < worker_ready_ns)
+                    || d.awaiting_async_output()
+            });
+            while consumer.pop().is_ok() {
+                received += 1;
+            }
+            assert_eq!(received, hop + 1, "hop {hop}: must pop exactly one block");
+
+            // At 6 ms and 7.9 ms (< 10 ms budget), drain must still defer the next queued block.
+            if hop < 2 {
+                clock.advance_ns(6 * MS);
+                dsp.drain_with(&clock, |_| true);
+                assert!(
+                    consumer.pop().is_err(),
+                    "hop {hop}: must not pop early at 6 ms"
+                );
+                clock.advance_ns(1_900_000);
+                dsp.drain_with(&clock, |_| true);
+                assert!(
+                    consumer.pop().is_err(),
+                    "hop {hop}: must not pop early at 7.9 ms"
+                );
+                // Advance to 8 ms when worker completes.
+                clock.advance_ns(100_000);
+                if let Source::Capture(capture) = &dsp.source
+                    && let Denoiser::Dfn3(worker) = capture.pipeline.processor()
+                {
+                    worker.wait_offline().unwrap();
+                }
+            }
+        }
+        let snap = dsp.live.dsp.snapshot();
+        assert_eq!(snap.denoiser_missed_deadlines, 0);
+        assert_eq!(snap.dsp_overloads, 0);
+        assert!(!snap.denoiser_fault);
+
+        // Part 2: Stall >= 10 ms must advance instead of blocking indefinitely.
+        if let Source::Capture(capture) = &dsp.source
+            && let Denoiser::Dfn3(worker) = capture.pipeline.processor()
+        {
+            worker.wait_offline().unwrap();
+        }
+        clock.advance_ns(20 * MS);
+        let two_blocks = [0.25_f32; 2 * BLOCK];
+        io.capture(
+            &[BufferRef {
+                data: &two_blocks,
+                channels: 1,
+            }],
+            clock.now_ns(),
+        );
+        // Submit first block, then simulate a stalled worker.
+        dsp.drain_with(&clock, |_| true);
+        assert!(consumer.pop().is_ok());
+        assert!(consumer.pop().is_err());
+        // At 9.9 ms elapsed, still deferred.
+        clock.advance_ns(9_900_000);
+        dsp.drain_with(&clock, |_| true);
+        assert!(consumer.pop().is_err());
+        // At 10.0 ms elapsed (== DFN3_BURST_WAIT_NS), drain must advance and pop the second block.
+        clock.advance_ns(100_000);
+        dsp.drain_with(&clock, |_| true);
+        assert!(
+            consumer.pop().is_ok(),
+            "stalled worker at >= 10 ms must advance"
+        );
+    }
+
+    #[test]
+    fn processed_reflects_contributing_hops_only_and_gates_transport_live() {
         let (mut io, reader, shared) = capture_channel();
         let mut processed = Processed::new(
             reader,
             Settings::default(),
             DenoiserConfig {
                 kind: crate::denoise::DenoiserKind::Dfn3,
+                mix: 0.0,
                 ..Default::default()
             },
         )
         .unwrap();
         shared.set_route_gen(1, 500 * MS);
-        // Feed 6 hops (DFN3 window = 6) with an unmarked backward jump on interior hop 2 (900 ms).
-        let timestamps = [1000, 1010, 900, 1030, 1040, 1050];
-        let mut last_captured = u64::MAX;
+
+        // Part 1: Unmarked backward jump on hop 2 (900 ms).
+        // DFN3 delay = 45 ms (full_hops=4, rem=240).
+        // On hop 5 (1050 ms), ONLY hop 0 (1000 ms) and hop 1 (1010 ms) contribute -> 1005 ms.
+        // Hop 2 (900 ms) does NOT contribute until hop 6 (1060 ms -> 900 ms) and hop 7 (1070 ms -> 905 ms).
+        let timestamps = [1000, 1010, 900, 1030, 1040, 1050, 1060, 1070, 1080];
+        let mut captured = Vec::new();
         for &t_ms in &timestamps {
             feed(&mut io, 0.1, t_ms * MS);
-            let (_, captured_ns) = processed.read(1060 * MS).unwrap();
-            last_captured = captured_ns;
+            let (_, captured_ns) = processed.read(1090 * MS).unwrap();
+            captured.push(captured_ns);
             if let Denoiser::Dfn3(worker) = processed.pipeline.processor() {
                 worker.wait_offline().unwrap();
             }
         }
-        // Hop 2 (900 ms) is an interior contributing hop (age = 30 ms vs 45 ms delay -> 885 ms).
-        assert!(
-            last_captured <= 900 * MS,
-            "expected captured_ns <= 900 ms to reflect interior backward jump, got {last_captured}"
+        assert_eq!(
+            captured[5],
+            1005 * MS,
+            "non-contributing hop 2 must not be extrapolated"
         );
-        assert_eq!(last_captured, 885 * MS);
+        assert_eq!(captured[6], 900 * MS, "hop 2 contributes starting at hop 6");
+        assert_eq!(captured[7], 905 * MS, "hop 2 tail contributes at hop 7");
+        assert_eq!(
+            captured[8],
+            1035 * MS,
+            "hop 3 tail and hop 4 head contribute at hop 8"
+        );
+
+        // Part 2: Pass (frame, captured_ns) through transport::live with ready_ns between
+        // contributing capture times (using mix=0.0 delayed dry path).
+        let (mut io2, reader2, shared2) = capture_channel();
+        let mut proc2 = Processed::new(
+            reader2,
+            Settings::default(),
+            DenoiserConfig {
+                kind: crate::denoise::DenoiserKind::Dfn3,
+                mix: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        shared2.set_route_gen(1, 500 * MS);
+        // Pre-reconnect hops (+0.5) at 1000, 1010 ms; sink becomes ready at 1016 ms;
+        // post-reconnect hops (-0.25) at 1020..=1080 ms.
+        let ready_ns = 1016 * MS;
+        let mut accepted = Vec::new();
+        let mut rejected_boundary = false;
+        let mut accepted_post = false;
+        for (idx, t_ms) in (1000..=1080).step_by(10).enumerate() {
+            let level = if t_ms < 1020 { 0.5 } else { -0.25 };
+            feed(&mut io2, level, t_ms * MS);
+            let now_ns = (t_ms + 10) * MS;
+            let (frame, captured_ns) = proc2.read(now_ns).unwrap();
+            let is_live = crate::transport::live(captured_ns, ready_ns, now_ns);
+            if idx == 6 {
+                // Hop 6 mixes hop 1 tail (1015 ms, +0.5) and hop 2 head (1020 ms, -0.25): must be rejected.
+                assert_eq!(captured_ns, 1015 * MS);
+                assert!(
+                    !is_live,
+                    "boundary frame containing pre-reconnect tail must be rejected"
+                );
+                rejected_boundary = true;
+            }
+            if idx == 7 {
+                // Hop 7 carries hop 2 tail (1025 ms) and hop 3 head (1030 ms): must be accepted.
+                assert_eq!(captured_ns, 1025 * MS);
+                assert!(is_live, "post-reconnect frame must be accepted");
+                accepted_post = true;
+            }
+            if is_live {
+                accepted.extend_from_slice(&frame.pcm);
+            }
+            if let Denoiser::Dfn3(worker) = proc2.pipeline.processor() {
+                worker.wait_offline().unwrap();
+            }
+        }
+        assert!(rejected_boundary && accepted_post);
+        assert!(
+            accepted.iter().all(|&x| x < 0.01),
+            "pre-reconnect +0.5 audio leaked past transport::live"
+        );
+        assert!(
+            accepted.iter().any(|&x| x < -0.1),
+            "post-reconnect -0.25 audio was not delivered"
+        );
     }
 }

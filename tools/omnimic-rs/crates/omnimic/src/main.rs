@@ -396,8 +396,12 @@ fn bench(
         }
         writeln!(
             out,
-            "denoiser {}  ns/frame {}  (a frame is 10 ms)  missed_deadlines {}  faulted {}",
-            config.dsp.denoiser, result.ns_per_frame, result.missed_deadlines, result.faulted
+            "denoiser {}  ns/frame {}  (a frame is 10 ms)  offline_worker_wait_us_max {}  missed_deadlines {}  faulted {}",
+            config.dsp.denoiser,
+            result.ns_per_frame,
+            result.worker_wait_us_max,
+            result.missed_deadlines,
+            result.faulted
         )?;
         match result.heap_calls {
             Some(calls) => writeln!(out, "heap calls {calls}")?,

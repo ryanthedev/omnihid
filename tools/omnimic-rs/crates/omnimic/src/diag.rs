@@ -260,6 +260,35 @@ fn dsp_budget_check(config: &Config, status: Option<&Value>) -> Check {
             "run omnimic start, then omnimic diag",
         );
     };
+    let denoiser = s.get("denoiser").and_then(Value::as_str);
+    let p50 = s.get("dsp_us_p50").and_then(Value::as_u64);
+    let p95 = s.get("dsp_us_p95").and_then(Value::as_u64);
+    let max = s.get("dsp_us_max").and_then(Value::as_u64);
+    let overloads = s.get("dsp_overloads").and_then(Value::as_u64);
+    let missed = s.get("denoiser_missed_deadlines").and_then(Value::as_u64);
+    let fault = s.get("denoiser_fault").and_then(Value::as_bool);
+
+    // Evaluate any present failure indicators FIRST so partial telemetry carrying a real
+    // fault or budget overrun returns Fail rather than Warn.
+    if fault == Some(true) || p95.is_some_and(|v| v >= 8_500) {
+        let fmt_opt = |v: Option<u64>| v.map_or_else(|| "?".to_string(), |n| n.to_string());
+        let detail = format!(
+            "denoiser {}  p50 {} us  p95 {} us  max {} us  overloads {}  missed {}  fault {}",
+            denoiser.unwrap_or("?"),
+            fmt_opt(p50),
+            fmt_opt(p95),
+            fmt_opt(max),
+            fmt_opt(overloads),
+            fmt_opt(missed),
+            fault.map_or("?", |b| if b { "true" } else { "false" }),
+        );
+        return Check::fail(
+            name,
+            detail,
+            "switch to a lighter denoiser (e.g. `omnimic denoiser rnnoise` or `off`) and check CPU load",
+        );
+    }
+
     let (
         Some(denoiser),
         Some(p50),
@@ -268,15 +297,7 @@ fn dsp_budget_check(config: &Config, status: Option<&Value>) -> Check {
         Some(overloads),
         Some(missed),
         Some(fault),
-    ) = (
-        s.get("denoiser").and_then(Value::as_str),
-        s.get("dsp_us_p50").and_then(Value::as_u64),
-        s.get("dsp_us_p95").and_then(Value::as_u64),
-        s.get("dsp_us_max").and_then(Value::as_u64),
-        s.get("dsp_overloads").and_then(Value::as_u64),
-        s.get("denoiser_missed_deadlines").and_then(Value::as_u64),
-        s.get("denoiser_fault").and_then(Value::as_bool),
-    )
+    ) = (denoiser, p50, p95, max, overloads, missed, fault)
     else {
         return Check::warn(
             name,
@@ -290,13 +311,7 @@ fn dsp_budget_check(config: &Config, status: Option<&Value>) -> Check {
     let detail = format!(
         "denoiser {denoiser}  p50 {p50} us  p95 {p95} us  max {max} us  overloads {overloads}  missed {missed}  fault {fault}"
     );
-    if fault || p95 >= 8_500 {
-        Check::fail(
-            name,
-            detail,
-            "switch to a lighter denoiser (e.g. `omnimic denoiser rnnoise` or `off`) and check CPU load",
-        )
-    } else if p95 > 5_000 || overloads > 0 {
+    if p95 > 5_000 || overloads > 0 {
         Check::warn(
             name,
             detail,
@@ -602,6 +617,22 @@ mod tests {
         assert_eq!(
             dsp_budget_check(&cfg, Some(&malformed_status)).verdict,
             Verdict::Warn
+        );
+
+        let partial_fault = json!({
+            "denoiser_fault": true,
+        });
+        assert_eq!(
+            dsp_budget_check(&cfg, Some(&partial_fault)).verdict,
+            Verdict::Fail
+        );
+
+        let partial_overrun = json!({
+            "dsp_us_p95": 9000,
+        });
+        assert_eq!(
+            dsp_budget_check(&cfg, Some(&partial_overrun)).verdict,
+            Verdict::Fail
         );
     }
 }
