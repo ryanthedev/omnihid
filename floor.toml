@@ -1,6 +1,5 @@
 # OmniFloor repository configuration for OmniHID
 auto_push = true
-agent_timeout_ms = 900000
 
 [oracle]
 # Checks run on the build Mac (SSH alias `mini`) in a checkout it keeps, or here when its line is full.
