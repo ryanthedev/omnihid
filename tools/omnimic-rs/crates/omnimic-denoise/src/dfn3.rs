@@ -32,6 +32,10 @@ struct Shared {
     failed: AtomicBool,
     #[cfg(test)]
     hold_rebuild: AtomicBool,
+    #[cfg(test)]
+    builds: tests::Scheduled,
+    #[cfg(test)]
+    serving: tests::Scheduled,
     dropped: AtomicU64,
     timings: metrics::Timings,
 }
@@ -119,37 +123,77 @@ fn serve(
     Ok(())
 }
 
-fn worker(
-    shared: Arc<Shared>,
+/// Build a model, wait for the ports, and serve until a new epoch needs a pristine model.
+fn life(
+    shared: &Shared,
     limit: Option<f32>,
-    rx: mpsc::Receiver<Ports>,
-    tx: mpsc::Sender<Ports>,
-    ready: mpsc::Sender<Result<(), PrepareError>>,
-) {
-    let run = || -> Result<(), PrepareError> {
-        let mut model = build(limit)?;
-        ready.send(Ok(())).map_err(error)?;
+    rx: &mpsc::Receiver<Ports>,
+    tx: &mpsc::Sender<Ports>,
+    ready: &mpsc::Sender<Result<(), PrepareError>>,
+    realtime: Option<&dyn Realtime>,
+) -> Result<(), PrepareError> {
+    let mut model = build(limit)?;
+    #[cfg(test)]
+    shared.builds.count();
+    // Nobody listens after the first life.
+    let _ = ready.send(Ok(()));
+    // Already real-time while on standby, so that a busy Mac cannot delay the takeover.
+    if let Some(realtime) = realtime {
+        realtime.enter();
+    }
+    let served = (|| {
         while !shared.stop.load(Acquire) {
             let mut ports = match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(p) => p,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(e) => return Err(error(e)),
             };
-            let epoch = shared.epoch.load(Acquire);
-            serve(&mut model, &mut ports, &shared, epoch)?;
-            if shared.stop.load(Acquire) {
-                break;
-            }
-            tx.send(ports).map_err(error)?;
-            drop(model);
             #[cfg(test)]
-            while shared.hold_rebuild.load(Acquire) {
-                if shared.stop.load(Acquire) {
-                    return Ok(());
-                }
+            shared.serving.count();
+            let epoch = shared.epoch.load(Acquire);
+            serve(&mut model, &mut ports, shared, epoch)?;
+            if !shared.stop.load(Acquire) {
+                tx.send(ports).map_err(error)?;
+            }
+            break;
+        }
+        Ok(())
+    })();
+    // Freeing a model takes long, too.
+    if let Some(realtime) = realtime {
+        realtime.leave();
+    }
+    served
+}
+
+/// Every model gets a new thread. Once a thread was real-time it can never have a QoS class
+/// again, and building takes far longer than a real-time thread may run.
+fn worker(
+    name: &str,
+    shared: &Shared,
+    limit: Option<f32>,
+    rx: mpsc::Receiver<Ports>,
+    tx: mpsc::Sender<Ports>,
+    ready: mpsc::Sender<Result<(), PrepareError>>,
+    realtime: Option<Arc<dyn Realtime>>,
+) {
+    let mut rx = rx;
+    let mut run = || -> Result<(), PrepareError> {
+        while !shared.stop.load(Acquire) {
+            let (rx, tx, ready, realtime) = (&mut rx, &tx, &ready, realtime.as_deref());
+            thread::scope(|scope| {
+                thread::Builder::new()
+                    .name(name.into())
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || life(shared, limit, rx, tx, ready, realtime))
+                    .map_err(error)?
+                    .join()
+                    .unwrap_or_else(|_| Err(error("DFN3 worker panicked")))
+            })?;
+            #[cfg(test)]
+            while shared.hold_rebuild.load(Acquire) && !shared.stop.load(Acquire) {
                 thread::sleep(Duration::from_millis(1));
             }
-            model = build(limit)?;
         }
         Ok(())
     };
@@ -177,7 +221,11 @@ impl Drop for AsyncDfn3Processor {
     }
 }
 impl AsyncDfn3Processor {
-    pub fn new(config: DenoiserConfig) -> Result<Self, PrepareError> {
+    /// `realtime` schedules the thread of a finished model. Offline rendering has none.
+    pub fn new(
+        config: DenoiserConfig,
+        realtime: Option<Arc<dyn Realtime>>,
+    ) -> Result<Self, PrepareError> {
         config.validate()?;
         let (input, rx) = RingBuffer::new(4);
         let (tx, output) = RingBuffer::new(4);
@@ -216,11 +264,13 @@ impl AsyncDfn3Processor {
         .map_err(error)?;
         for (i, (rx, tx)) in [(ar, b), (br, a)].into_iter().enumerate() {
             let state = shared.clone();
+            let realtime = realtime.clone();
             let (ready, wait) = mpsc::channel();
+            let name = format!("dfn3-{i}");
+            let limit = config.attenuation_limit_db;
             thread::Builder::new()
-                .name(format!("dfn3-{i}"))
-                .stack_size(8 << 20)
-                .spawn(move || worker(state, config.attenuation_limit_db, rx, tx, ready))
+                .name(format!("{name}-lives"))
+                .spawn(move || worker(&name, &state, limit, rx, tx, ready, realtime))
                 .map_err(error)?;
             wait.recv().map_err(error)??;
         }
@@ -383,6 +433,60 @@ impl AudioProcessor for AsyncDfn3Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omnimic_audio::rt;
+
+    /// How often something ran, and how often of these under a real-time policy, according
+    /// to the kernel.
+    #[derive(Default)]
+    pub struct Scheduled {
+        total: AtomicU64,
+        realtime: AtomicU64,
+    }
+    impl Scheduled {
+        pub fn count(&self) {
+            let realtime = rt::has_time_constraint().unwrap();
+            self.realtime.fetch_add(u64::from(realtime), Relaxed);
+            self.total.fetch_add(1, Release);
+        }
+        fn get(&self) -> (u64, u64) {
+            (self.total.load(Acquire), self.realtime.load(Relaxed))
+        }
+    }
+    struct Kernel;
+    impl Realtime for Kernel {
+        fn enter(&self) {
+            let ms = Duration::from_millis;
+            rt::set_time_constraint(ms(10), ms(3), ms(8)).unwrap();
+        }
+        fn leave(&self) {
+            rt::clear_time_constraint().unwrap();
+            assert!(!rt::has_time_constraint().unwrap());
+        }
+    }
+    #[test]
+    fn hops_are_real_time_but_builds_never_are() {
+        for live in [true, false] {
+            let realtime = live.then(|| Arc::new(Kernel) as Arc<dyn Realtime>);
+            let config = DenoiserConfig {
+                kind: DenoiserKind::Dfn3,
+                ..Default::default()
+            };
+            let mut p = AsyncDfn3Processor::new(config, realtime).unwrap();
+            for epoch in 1..=4 {
+                p.process(&mut [0.5; BLOCK]);
+                p.wait_offline().unwrap();
+                p.reset();
+                let start = Instant::now();
+                while p.shared.ack.load(Acquire) != epoch || p.shared.builds.get().0 < epoch + 2 {
+                    assert!(start.elapsed() < Duration::from_secs(30));
+                    assert!(!p.shared.failed.load(Acquire));
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert_eq!(p.shared.builds.get(), (6, 0));
+            assert_eq!(p.shared.serving.get(), (5, if live { 5 } else { 0 }));
+        }
+    }
     fn controlled(policy: OverloadPolicy) -> (AsyncDfn3Processor, Ports) {
         let (input, rx) = RingBuffer::new(4);
         let (tx, output) = RingBuffer::new(4);
@@ -412,11 +516,11 @@ mod tests {
     }
     #[test]
     fn reset_during_standby_rebuild() {
-        let mut p = AsyncDfn3Processor::new(DenoiserConfig {
+        let config = DenoiserConfig {
             kind: DenoiserKind::Dfn3,
             ..Default::default()
-        })
-        .unwrap();
+        };
+        let mut p = AsyncDfn3Processor::new(config, None).unwrap();
         p.shared.hold_rebuild.store(true, Release);
         p.process(&mut [0.9; BLOCK]);
         p.wait_offline().unwrap();

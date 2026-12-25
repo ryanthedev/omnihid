@@ -12,6 +12,7 @@ pub mod logger;
 pub mod net;
 pub mod ops;
 pub mod process;
+pub mod realtime;
 pub mod router;
 pub mod selftest;
 pub mod sink;

@@ -36,6 +36,7 @@ If anything is wrong, `omnimic rollback-v1` returns to v1.
 | `omnimic lock <slot or name>`, `unlock` | Pin the route, or follow OmniHID again |
 | `omnimic logs` | Print the router's log |
 | `omnimic devices` | Audio devices, by the names that `input_device` accepts |
+| `omnimic denoiser <off\|rnnoise\|dfn3>` | Choose the live noise suppression. See [Denoiser](#denoiser) |
 | `omnimic config migrate` | Rewrite the config with every v2 key |
 | `omnimic deploy [--allow-adhoc]` | Replace the binary on every remote |
 | `omnimic install [--allow-adhoc]`, `uninstall` | Install and start the router, or remove it |
@@ -118,6 +119,28 @@ control socket. If v1 does not, see `~/.config/omnimic/router.log`.
 `~/.local/bin/omnimic` is v1 afterwards. To return to v2, run
 `target/release/omnimic install` from here.
 
+## Denoiser
+
+`omnimic denoiser dfn3` writes the choice to the config. A running router applies it after
+`omnimic stop && omnimic start`. Options that are not given keep their value:
+
+| Option | Meaning |
+| --- | --- |
+| `--attenuation-limit-db <0..60 or unlimited>` | How far DFN3 may lower noise |
+| `--mix <0..1>` | Share of the filtered signal |
+| `--overload-policy <delayed-dry or silence>` | What to send while DFN3 is late |
+
+DFN3 runs on its own thread and has 10 ms for each frame. When it misses that, `delayed-dry`
+sends the unfiltered voice of the same moment, so noise may be heard briefly. `silence` sends
+nothing, which is a hole in the audio. `delayed-dry` is the default.
+
+A config that already names `"overload_policy": "silence"` keeps it. Earlier versions of
+`omnimic denoiser` and `omnimic config migrate` wrote that value. To change it, run
+`omnimic denoiser dfn3 --overload-policy delayed-dry`.
+
+DFN3's thread has a real-time policy while it processes audio, so that other programs do not
+delay it. If macOS refuses the policy, the log says so once, and audio goes on without it.
+
 ## Selftest
 
 The router must be stopped, and cannot start during the test: `omnimic stop`.
@@ -171,6 +194,10 @@ unknown keys are errors.
 | `dsp.gain_db` | `0` | -12 to 18 |
 | `dsp.hpf_hz` | `0` | High-pass filter: `0` is off, or 20 to 300 |
 | `dsp.limiter_ceiling_dbfs` | `-1` | -6 to -0.1 |
+| `dsp.denoiser` | `off` | `off`, `rnnoise` or `dfn3` |
+| `dsp.attenuation_limit_db` | `15` | DFN3 only: 0 to 60, or `null` for no limit |
+| `dsp.mix` | `1` | Share of the filtered signal: 0 to 1 |
+| `dsp.overload_policy` | `delayed_dry` | While DFN3 is late: `delayed_dry` sends unfiltered voice, `silence` sends nothing |
 | `network.prefer_lan` | `true` | `false` uses only the overlay, when there is one |
 | `network.overlay_ips` | `{}` | Slot name to its overlay IPv4 address, such as Tailscale's. Include the Studio's own slot, or the overlay is never used |
 | `privacy.reboot_mute_policy` | `reset` | Mute after a reboot: `reset`, `preserve` or `always_muted` |

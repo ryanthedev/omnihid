@@ -186,9 +186,17 @@ impl From<crate::denoise::DenoiserKind> for DenoiserKind {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverloadPolicy {
-    #[default]
     Silence,
+    #[default]
     DelayedDry,
+}
+impl OverloadPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Silence => "silence",
+            Self::DelayedDry => "delayed_dry",
+        }
+    }
 }
 impl From<OverloadPolicy> for crate::denoise::OverloadPolicy {
     fn from(policy: OverloadPolicy) -> Self {
@@ -268,7 +276,7 @@ impl Default for Dsp {
             denoiser: DenoiserKind::Off,
             attenuation_limit_db: Some(15.0),
             mix: 1.0,
-            overload_policy: OverloadPolicy::Silence,
+            overload_policy: OverloadPolicy::default(),
         }
     }
 }

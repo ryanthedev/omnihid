@@ -8,12 +8,13 @@ use crate::{
         capture::capture_channel,
         hal::{HalBackend, MachClock},
         playback::{BufferMut, PlaybackIo, PlaybackShared, open_sink},
-        rt::{Qos, set_qos, set_time_constraint},
+        rt::{Qos, set_qos},
         supervisor::{
             CaptureConfig, DeviceSelector, ResolveError, State, Supervisor, resolve_input_by_uid,
             resolve_output,
         },
     },
+    denoise::Realtime,
     dsp::{BLOCK, FrameFlags, resample::Resampler},
     net::{Discover, Endpoint, Waker, Wakeup, candidates, now_ms, refresh, wait, waker},
     proto::{
@@ -23,6 +24,8 @@ use crate::{
         packet::*,
         telemetry::PLAYING,
     },
+    realtime::Schedule,
+    transport::Log,
 };
 use omnimic_ring::{
     OMNIMIC_NAME, OMNIMIC_UID, PROP_RING_SELECTOR, PROP_STATUS_SELECTOR, RingWriter,
@@ -224,9 +227,9 @@ impl ShmFeeder {
         let handle = thread::Builder::new()
             .name("shm-feeder".into())
             .spawn(move || {
-                let ms = Duration::from_millis;
-                let _ = set_qos(Qos::UserInteractive)
-                    .and_then(|()| set_time_constraint(ms(5), ms(1), ms(4)));
+                // The Studio logs what a sink prints.
+                let log: Log = Arc::new(|line| eprintln!("{line}"));
+                Schedule::driver_feed(&log).enter();
                 let clock = MachClock::new();
                 let mut buf = [0.0_f32; BLOCK];
                 let mut last_fence = initial_fence;

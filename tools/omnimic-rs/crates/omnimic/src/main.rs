@@ -26,7 +26,7 @@ use omnimic::{
         tcc::{REQUEST_TIMEOUT, authorization_status, request_access},
     },
     bench,
-    config::{self, Config, DenoiserKind},
+    config::{self, Config, DenoiserKind, OverloadPolicy},
     control,
     denoise::DenoiserConfig,
     deploy, devices, diag, driver, install, net,
@@ -61,6 +61,23 @@ impl From<DenoiserArg> for DenoiserKind {
             DenoiserArg::Off => Self::Off,
             DenoiserArg::Rnnoise => Self::Rnnoise,
             DenoiserArg::Dfn3 => Self::Dfn3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum OverloadArg {
+    /// Unfiltered voice.
+    #[value(alias = "delayed_dry")]
+    DelayedDry,
+    /// Nothing at all.
+    Silence,
+}
+impl From<OverloadArg> for OverloadPolicy {
+    fn from(arg: OverloadArg) -> Self {
+        match arg {
+            OverloadArg::DelayedDry => Self::DelayedDry,
+            OverloadArg::Silence => Self::Silence,
         }
     }
 }
@@ -175,6 +192,9 @@ enum Cmd {
         /// Wet/dry mix in 0..=1.
         #[arg(long, value_name = "0..1")]
         mix: Option<f64>,
+        /// What to send while DFN3 is late.
+        #[arg(long, value_enum, value_name = "POLICY")]
+        overload_policy: Option<OverloadArg>,
     },
     /// Build, inspect, install, or uninstall the OmniMic.driver CoreAudio HAL plug-in.
     Driver {
@@ -421,6 +441,7 @@ fn set_denoiser(
     mode: DenoiserArg,
     attenuation_limit_db: Option<process::AttenuationLimit>,
     mix: Option<f64>,
+    overload_policy: Option<OverloadArg>,
 ) -> io::Result<()> {
     let _lock = install::acquire_operation_lock(layout, |msg| eprintln!("{msg}"))?;
     let path = layout.config();
@@ -432,24 +453,29 @@ fn set_denoiser(
     if let Some(m) = mix {
         config.dsp.mix = m;
     }
+    if let Some(policy) = overload_policy {
+        config.dsp.overload_policy = policy.into();
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     config.save(&path)?;
     drop(_lock);
-    let atten_str = config
+    let atten = config
         .dsp
         .attenuation_limit_db
         .map_or_else(|| "unlimited".to_string(), |v| format!("{v:.1} dB"));
+    let updated = format!(
+        "updated {} (denoiser={}, attenuation_limit_db={atten}, mix={:.2}, overload_policy={})",
+        path.display(),
+        config.dsp.denoiser,
+        config.dsp.mix,
+        config.dsp.overload_policy.as_str()
+    );
+    let restart = "restart with `omnimic stop && omnimic start`";
     match control::request(&layout.socket(), "status") {
         Ok(v) if v.get("error").is_none() => {
-            println!(
-                "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2}); router is running — restart with `omnimic stop && omnimic start` to apply",
-                path.display(),
-                config.dsp.denoiser,
-                atten_str,
-                config.dsp.mix
-            );
+            println!("{updated}; router is running — {restart} to apply");
         }
         Err(e)
             if matches!(
@@ -457,33 +483,15 @@ fn set_denoiser(
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            println!(
-                "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2})",
-                path.display(),
-                config.dsp.denoiser,
-                atten_str,
-                config.dsp.mix
-            );
+            println!("{updated}");
         }
-        Ok(v) => {
-            println!(
-                "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2}); router status indeterminate ({}) — restart with `omnimic stop && omnimic start` if running to apply",
-                path.display(),
-                config.dsp.denoiser,
-                atten_str,
-                config.dsp.mix,
-                v["error"]
-            );
-        }
-        Err(e) => {
-            println!(
-                "updated {} (denoiser={}, attenuation_limit_db={}, mix={:.2}); could not confirm router status ({e}) — restart with `omnimic stop && omnimic start` if running to apply",
-                path.display(),
-                config.dsp.denoiser,
-                atten_str,
-                config.dsp.mix
-            );
-        }
+        Ok(v) => println!(
+            "{updated}; router status indeterminate ({}) — {restart} if running to apply",
+            v["error"]
+        ),
+        Err(e) => println!(
+            "{updated}; could not confirm router status ({e}) — {restart} if running to apply"
+        ),
     }
     Ok(())
 }
@@ -700,8 +708,9 @@ fn execute(command: Cmd) -> io::Result<ExitCode> {
             mode,
             attenuation_limit_db,
             mix,
+            overload_policy,
         } => {
-            set_denoiser(&layout, mode, attenuation_limit_db, mix)?;
+            set_denoiser(&layout, mode, attenuation_limit_db, mix, overload_policy)?;
             return Ok(ExitCode::SUCCESS);
         }
         operation @ (Cmd::Deploy(_)
@@ -770,6 +779,9 @@ mod tests {
             "omnimic denoiser rnnoise --mix 0.7",
             "omnimic denoiser dfn3 --attenuation-limit-db 12 --mix 1.0",
             "omnimic denoiser dfn3 --attenuation-limit-db unlimited",
+            "omnimic denoiser dfn3 --overload-policy delayed-dry",
+            "omnimic denoiser dfn3 --overload-policy delayed_dry",
+            "omnimic denoiser dfn3 --overload-policy silence",
         ] {
             assert!(accepts(args), "{args}");
         }
@@ -783,6 +795,7 @@ mod tests {
             "omnimic bench --duration 0",
             "omnimic process in.wav",
             "omnimic denoiser invalid",
+            "omnimic denoiser dfn3 --overload-policy drop",
             "omnimic denoiser dfn3 --attenuation-limit-db 99",
         ] {
             assert!(!accepts(args), "{args}");

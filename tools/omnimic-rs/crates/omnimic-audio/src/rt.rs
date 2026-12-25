@@ -1,9 +1,10 @@
 //! Scheduling helpers for the threads that feed or drain CoreAudio.
 use mach2::{
-    kern_return::KERN_SUCCESS,
+    kern_return::{KERN_SUCCESS, kern_return_t},
     thread_policy::{
-        THREAD_TIME_CONSTRAINT_POLICY, THREAD_TIME_CONSTRAINT_POLICY_COUNT, thread_policy_set,
-        thread_time_constraint_policy,
+        THREAD_EXTENDED_POLICY, THREAD_EXTENDED_POLICY_COUNT, THREAD_TIME_CONSTRAINT_POLICY,
+        THREAD_TIME_CONSTRAINT_POLICY_COUNT, thread_extended_policy, thread_policy_get,
+        thread_policy_set, thread_time_constraint_policy,
     },
 };
 use std::{io, time::Duration};
@@ -75,13 +76,59 @@ pub fn set_time_constraint(
             THREAD_TIME_CONSTRAINT_POLICY_COUNT,
         )
     };
+    check("thread_policy_set", status)
+}
+
+fn check(call: &str, status: kern_return_t) -> io::Result<()> {
     if status == KERN_SUCCESS {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "thread_policy_set failed with kern_return {status}"
+            "{call} failed with kern_return {status}"
         )))
     }
+}
+
+/// Return the calling thread to ordinary time sharing. Its QoS class stays lost, so this is
+/// for a thread that still has to clean up or wait, not for one with long work to do.
+pub fn clear_time_constraint() -> io::Result<()> {
+    let mut policy = thread_extended_policy { timeshare: 1 };
+    // SAFETY: as in `set_time_constraint`.
+    let status = unsafe {
+        thread_policy_set(
+            libc::pthread_mach_thread_np(libc::pthread_self()),
+            THREAD_EXTENDED_POLICY,
+            (&raw mut policy).cast(),
+            THREAD_EXTENDED_POLICY_COUNT,
+        )
+    };
+    check("thread_policy_set", status)
+}
+
+/// Whether the kernel schedules the calling thread under a real-time policy.
+pub fn has_time_constraint() -> io::Result<bool> {
+    let mut policy = thread_time_constraint_policy {
+        period: 0,
+        computation: 0,
+        constraint: 0,
+        preemptible: 0,
+    };
+    let mut count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+    // The kernel sets this when the thread has no such policy, and reports the default one.
+    let mut default = 0;
+    // SAFETY: as in `set_time_constraint`. All out-pointers live through the call, and
+    // `count` holds the size of `policy`.
+    let status = unsafe {
+        thread_policy_get(
+            libc::pthread_mach_thread_np(libc::pthread_self()),
+            THREAD_TIME_CONSTRAINT_POLICY,
+            (&raw mut policy).cast(),
+            &raw mut count,
+            &raw mut default,
+        )
+    };
+    check("thread_policy_get", status)?;
+    Ok(default == 0)
 }
 
 #[cfg(test)]
@@ -113,7 +160,15 @@ mod tests {
     fn kernel_accepts_policies() {
         std::thread::spawn(|| {
             set_qos(Qos::UserInitiated).unwrap();
+            assert!(!has_time_constraint().unwrap());
             set_time_constraint(MS * 10, MS, MS * 5).unwrap();
+            assert!(has_time_constraint().unwrap());
+            clear_time_constraint().unwrap();
+            assert!(!has_time_constraint().unwrap());
+            // QoS is gone for good, but the thread can become real-time again.
+            assert!(set_qos(Qos::UserInitiated).is_err());
+            set_time_constraint(MS * 10, MS, MS * 5).unwrap();
+            assert!(has_time_constraint().unwrap());
         })
         .join()
         .unwrap();

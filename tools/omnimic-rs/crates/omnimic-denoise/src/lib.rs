@@ -11,6 +11,7 @@ use omnimic_dsp::{
     processor::{AudioProcessor, Bypass, PrepareError, StreamSpec},
 };
 pub use rnnoise::{RnnoiseProcessor, warm_rnnoise_thread};
+use std::sync::Arc;
 
 type Hop = [f32; BLOCK];
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +23,9 @@ pub enum DenoiserKind {
 }
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverloadPolicy {
-    #[default]
     Silence,
+    /// Unfiltered voice is better than a hole.
+    #[default]
     DelayedDry,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,7 +42,7 @@ impl Default for DenoiserConfig {
             kind: DenoiserKind::Off,
             attenuation_limit_db: Some(15.),
             mix: 1.,
-            overload_policy: OverloadPolicy::Silence,
+            overload_policy: OverloadPolicy::default(),
         }
     }
 }
@@ -77,18 +79,36 @@ fn blend(dry: f32, wet: f32, mix: f32) -> f32 {
     dry * (1. - mix) + wet * mix
 }
 
+/// Real-time scheduling for the thread that runs an asynchronous denoiser. Both calls act on
+/// the calling thread. A policy that cannot be set is the implementation's to report.
+pub trait Realtime: Send + Sync {
+    fn enter(&self);
+    fn leave(&self);
+}
+
 pub enum Denoiser {
     Off(Bypass),
     Rnnoise(RnnoiseProcessor),
     Dfn3(AsyncDfn3Processor),
 }
 impl Denoiser {
+    /// For offline rendering and measurements: nothing runs under a real-time policy.
     pub fn new(config: DenoiserConfig) -> Result<Self, PrepareError> {
+        Self::scheduled(config, None)
+    }
+    /// For live audio. A worker thread is real-time while it processes or awaits hops.
+    pub fn live(config: DenoiserConfig, realtime: Arc<dyn Realtime>) -> Result<Self, PrepareError> {
+        Self::scheduled(config, Some(realtime))
+    }
+    fn scheduled(
+        config: DenoiserConfig,
+        realtime: Option<Arc<dyn Realtime>>,
+    ) -> Result<Self, PrepareError> {
         config.validate()?;
         Ok(match config.kind {
             DenoiserKind::Off => Self::Off(Bypass),
             DenoiserKind::Rnnoise => Self::Rnnoise(RnnoiseProcessor::new(config)?),
-            DenoiserKind::Dfn3 => Self::Dfn3(AsyncDfn3Processor::new(config)?),
+            DenoiserKind::Dfn3 => Self::Dfn3(AsyncDfn3Processor::new(config, realtime)?),
         })
     }
     /// Off-thread snapshot. Percentiles cover the last 256 inferences.
@@ -161,7 +181,7 @@ mod tests {
         let mut c = DenoiserConfig::default();
         assert_eq!(c.attenuation_limit_db, Some(15.));
         assert_eq!(c.mix, 1.);
-        assert_eq!(c.overload_policy, OverloadPolicy::Silence);
+        assert_eq!(c.overload_policy, OverloadPolicy::DelayedDry);
         for x in [None, Some(0.), Some(60.)] {
             c.attenuation_limit_db = x;
             c.validate().unwrap();

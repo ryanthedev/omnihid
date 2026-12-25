@@ -22,7 +22,7 @@ fn migration() {
     assert_eq!(c.dsp.denoiser, DenoiserKind::Off);
     assert_eq!(c.dsp.attenuation_limit_db, Some(15.0));
     assert_eq!(c.dsp.mix, 1.0);
-    assert_eq!(c.dsp.overload_policy, OverloadPolicy::Silence);
+    assert_eq!(c.dsp.overload_policy, OverloadPolicy::DelayedDry);
     assert_eq!(c.logging.max_bytes, 5 * 1024 * 1024);
     assert_eq!(c.logging.max_files, 3);
     assert_eq!(c.logging.dedup_window_secs, 30);
@@ -552,6 +552,11 @@ fn dsp_config_parses_all_denoiser_options_and_status_exposes_telemetry() {
     assert_eq!(cfg.dsp.attenuation_limit_db, None);
     assert_eq!(cfg.dsp.mix, 0.75);
     assert_eq!(cfg.dsp.overload_policy, OverloadPolicy::DelayedDry);
+    let quiet: Config = serde_json::from_str(r#"{"dsp":{"overload_policy":"silence"}}"#).unwrap();
+    assert_eq!(quiet.dsp.overload_policy, OverloadPolicy::Silence);
+    for policy in [OverloadPolicy::Silence, OverloadPolicy::DelayedDry] {
+        assert_eq!(serde_json::to_value(policy).unwrap(), policy.as_str());
+    }
 
     let dir = tempdir().unwrap();
     let control = Control::new(cfg, dir.path().join("state.json")).unwrap();

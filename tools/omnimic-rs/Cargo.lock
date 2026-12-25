@@ -1252,6 +1252,7 @@ dependencies = [
  "libc",
  "ndarray",
  "nnnoiseless",
+ "omnimic-audio",
  "omnimic-dsp",
  "proptest",
  "rtrb",

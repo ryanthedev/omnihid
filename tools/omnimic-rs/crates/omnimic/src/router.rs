@@ -4,12 +4,11 @@ use crate::{
         backend::{AudioBackend, Clock, Direction, MicAuthorization, event},
         capture::{CaptureReader, CaptureShared, capture_channel},
         hal::{HalBackend, MachClock},
-        rt::{Qos, set_qos, set_time_constraint},
         supervisor::{CaptureConfig, DeviceSelector, State, Stats, Supervisor},
     },
     config::{Config, DenoiserKind, Dsp as DspConfig, LocalMode},
     control::{Control, answer, bind},
-    denoise::{Denoiser, DenoiserConfig, DenoiserHealth, warm_rnnoise_thread},
+    denoise::{Denoiser, DenoiserConfig, DenoiserHealth, Realtime, warm_rnnoise_thread},
     dsp::{
         BLOCK, Frame, FrameFlags, RATE,
         dither::Dither,
@@ -21,6 +20,7 @@ use crate::{
     log_tail::LogTail,
     logger::Logger,
     net::{Discover, Waker, now_ms, overlay_v4, waker},
+    realtime::Schedule,
     sink::{RingDriverBridge, attach_ring_writer, find_omnimic_driver},
     state::{Routing, Snapshot},
     transport::{
@@ -425,11 +425,12 @@ impl Router {
         // propagating PrepareError loudly rather than falling back to `off`.
         let processed = if test_tone.is_none() {
             Some(
-                Processed::with_reconnect(
+                Processed::live(
                     reader,
                     settings,
                     denoiser_config,
                     Arc::clone(&reconnect),
+                    Arc::new(Schedule::denoiser(&log)),
                 )
                 .map_err(|e| io::Error::other(e.to_string()))?,
             )
@@ -896,15 +897,35 @@ impl Processed {
             Arc::new(ReconnectSignal::default()),
         )
     }
+    #[cfg(test)]
     fn with_reconnect(
         reader: CaptureReader,
         settings: Settings,
         denoiser: DenoiserConfig,
         reconnect: Arc<ReconnectSignal>,
     ) -> Result<Self, PrepareError> {
+        let processor = Denoiser::new(denoiser)?;
+        Self::with_processor(reader, settings, denoiser, processor, reconnect)
+    }
+    fn live(
+        reader: CaptureReader,
+        settings: Settings,
+        denoiser: DenoiserConfig,
+        reconnect: Arc<ReconnectSignal>,
+        realtime: Arc<dyn Realtime>,
+    ) -> Result<Self, PrepareError> {
+        let processor = Denoiser::live(denoiser, realtime)?;
+        Self::with_processor(reader, settings, denoiser, processor, reconnect)
+    }
+    fn with_processor(
+        reader: CaptureReader,
+        settings: Settings,
+        denoiser: DenoiserConfig,
+        processor: Denoiser,
+        reconnect: Arc<ReconnectSignal>,
+    ) -> Result<Self, PrepareError> {
         let wet_active = denoiser.kind != crate::denoise::DenoiserKind::Off && denoiser.mix > 0.0;
         let has_stateful_history = wet_active || settings.hpf_hz > 0.0;
-        let processor = Denoiser::new(denoiser)?;
         let pipeline = Pipeline::with_processor(settings, processor)?;
         let ts_fifo = TimestampFifo::new(pipeline.latency_frames(), has_stateful_history);
         Ok(Self {
@@ -1219,6 +1240,7 @@ fn run_local_shm(
         }
     };
     let clock = MachClock::new();
+    let schedule = Schedule::driver_feed(&log);
     while !stop.load(Ordering::Relaxed) {
         let events = hal.take_events();
         if events & event::SERVICE_RESTARTED != 0 {
@@ -1275,10 +1297,7 @@ fn run_local_shm(
             }
         };
         log("Studio local virtual mic attached to OmniMic");
-        let ms = Duration::from_millis;
-        let _ =
-            set_qos(Qos::UserInteractive).and_then(|()| set_time_constraint(ms(5), ms(1), ms(4)));
-
+        schedule.enter();
         let mut core = LocalPumpCore::new(mode, local_slot, initial_gen);
         let Some(c) = consumer.as_mut() else {
             core.shutdown(&mut writer, &local_handoff);
@@ -1333,6 +1352,8 @@ fn run_local_shm(
                     }
                 }
                 if detached {
+                    // Finding the driver again may block and take long.
+                    schedule.leave();
                     log("Studio local virtual mic detached (driver unloaded or restarted)");
                     core.detach(&mut writer, &local_handoff, route.route_gen);
                     if ev & event::SERVICE_RESTARTED != 0 {
@@ -1417,12 +1438,7 @@ impl Dsp {
         {
             warm_rnnoise_thread();
         }
-        let ms = Duration::from_millis;
-        if let Err(e) =
-            set_qos(Qos::UserInteractive).and_then(|()| set_time_constraint(ms(10), ms(3), ms(8)))
-        {
-            log(&format!("DSP thread is not real-time: {e}"));
-        }
+        Schedule::dsp(log).enter();
         let clock = MachClock::new();
         while !stop.load(Ordering::Relaxed) {
             self.drain(&clock);
