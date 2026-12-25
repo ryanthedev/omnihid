@@ -2,6 +2,8 @@
 pub const HEADER: usize = 32;
 pub const TAG: usize = 16;
 pub const AUDIO_SIZE: usize = 1008;
+/// Content of an acknowledgement. Whoever changes it must raise `handshake::VERSION`.
+pub const ACK_SIZE: usize = 80;
 pub const AUDIO: u8 = 1;
 pub const SILENCE: u8 = 2;
 pub const HEARTBEAT: u8 = 4;
@@ -55,7 +57,7 @@ impl Header {
         }
         let (codec, size) = match b[5] {
             AUDIO => (PCM, 960),
-            ACK => (CONTROL, 72),
+            ACK => (CONTROL, ACK_SIZE),
             SILENCE => (CONTROL, 0),
             HEARTBEAT | PROBE => (CONTROL, 8),
             _ => return Err(Error::Flags),
@@ -90,8 +92,8 @@ macro_rules! ack {
         }
 
         impl AckPayload {
-            pub fn encode(self) -> [u8; 72] {
-                let mut bytes = [0; 72];
+            pub fn encode(self) -> [u8; ACK_SIZE] {
+                let mut bytes = [0; ACK_SIZE];
                 let mut dst = &mut bytes[..];
                 $(
                     dst.split_off_mut(..size_of::<$ty>()).unwrap()
@@ -102,7 +104,7 @@ macro_rules! ack {
             }
 
             pub fn decode(mut bytes: &[u8]) -> Result<Self, Error> {
-                if bytes.len() != 72 {
+                if bytes.len() != ACK_SIZE {
                     return Err(Error::Length);
                 }
                 Ok(Self {
@@ -132,4 +134,8 @@ ack!(
     overflows: u32,
     concealed_samples: u32,
     callback_age_us: u32,
+    // The longest within the last one to two seconds, so that losing a few
+    // acknowledgements hides nothing.
+    arrival_gap_us: u32,
+    sink_pause_us: u32,
 );

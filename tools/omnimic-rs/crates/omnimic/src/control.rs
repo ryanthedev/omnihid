@@ -224,7 +224,9 @@ impl Control {
         "dsp_us_max":dsp.dsp_us_max,
         "dsp_overloads":dsp.dsp_overloads,
         "denoiser_missed_deadlines":dsp.denoiser_missed_deadlines,
+        "denoiser_worker_restarts":dsp.denoiser_worker_restarts,
         "denoiser_fault":dsp.denoiser_fault,
+        "local_dropouts":self.live.as_ref().map(|l| l.local_dropouts_json()),
         "capture":capture,
         "remotes":remotes
         })
@@ -292,6 +294,21 @@ pub fn answer(control: &Mutex<Control>, client: UnixStream) -> io::Result<()> {
     exchange(client, |line| crate::transport::lock(control).command(line))
 }
 
+/// A line with the counters that are not zero, if there are any.
+fn nonzero(label: &str, counters: &Value) -> String {
+    let some: Vec<_> = counters
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, n)| n.as_f64().is_some_and(|n| n > 0.))
+        .map(|(key, n)| format!("{key} {n}"))
+        .collect();
+    if some.is_empty() {
+        return String::new();
+    }
+    format!("\n  {label}: {}", some.join("  "))
+}
+
 /// `status` as text for people.
 pub fn pretty(status: &Value) -> String {
     let text = |v: &Value| match v {
@@ -346,6 +363,7 @@ pub fn pretty(status: &Value) -> String {
             text(&status["denoiser_fault"]),
         );
     }
+    out += &nonzero("local dropouts", &status["local_dropouts"]);
     for (name, r) in status["remotes"].as_object().into_iter().flatten() {
         let link = if r["connected"] == true { "up" } else { "down" };
         out += &format!("\n{name} (slot {}) {link}", text(&r["slot"]));
@@ -369,6 +387,7 @@ pub fn pretty(status: &Value) -> String {
         if !r["last_error"].is_null() {
             out += &format!("  last error: {}", text(&r["last_error"]));
         }
+        out += &nonzero("dropouts", &r["dropouts"]);
     }
     out
 }

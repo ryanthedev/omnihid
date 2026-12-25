@@ -554,6 +554,10 @@ fn a_reconnected_sink_hears_nothing_from_before() {
     rig.offline.store(false, Ordering::SeqCst);
     let status = rig.until_playing("ska");
     assert_eq!(status["remotes"]["ska"]["reconnects"], 1);
+    // What could not be queued meanwhile is known, but is no fault.
+    let dropouts = &status["remotes"]["ska"]["dropouts"];
+    assert!(dropouts["offline_drops"].as_u64() > Some(0), "{dropouts}");
+    assert_eq!(dropouts["ring_drops"], 0, "{dropouts}");
     thread::sleep(Duration::from_millis(300));
     let loudest = ska.loudest_since(back);
     assert!(

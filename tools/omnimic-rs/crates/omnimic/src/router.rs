@@ -19,6 +19,7 @@ use crate::{
     },
     log_tail::LogTail,
     logger::Logger,
+    losses::Count,
     net::{Discover, Waker, now_ms, overlay_v4, waker},
     realtime::Schedule,
     sink::{RingDriverBridge, attach_ring_writer, find_omnimic_driver},
@@ -120,6 +121,7 @@ pub struct DspStatus {
     pub dsp_us_max: u64,
     pub dsp_overloads: u64,
     pub denoiser_missed_deadlines: u64,
+    pub denoiser_worker_restarts: u64,
     pub denoiser_fault: bool,
 }
 
@@ -131,6 +133,7 @@ struct DspTelemetry {
     count: AtomicU64,
     dsp_overloads: AtomicU64,
     denoiser_missed_deadlines: AtomicU64,
+    denoiser_worker_restarts: AtomicU64,
     denoiser_fault: AtomicBool,
 }
 impl DspTelemetry {
@@ -143,6 +146,7 @@ impl DspTelemetry {
             count: AtomicU64::new(0),
             dsp_overloads: AtomicU64::new(0),
             denoiser_missed_deadlines: AtomicU64::new(0),
+            denoiser_worker_restarts: AtomicU64::new(0),
             denoiser_fault: AtomicBool::new(false),
         }
     }
@@ -157,6 +161,8 @@ impl DspTelemetry {
             overload_delta += h_delta;
             self.denoiser_missed_deadlines
                 .store(h.missed_deadlines, Ordering::Relaxed);
+            self.denoiser_worker_restarts
+                .store(h.worker_restarts, Ordering::Relaxed);
             self.denoiser_fault.store(h.faulted, Ordering::Relaxed);
         }
         if u64::from(elapsed_us) > DSP_OVERLOAD_US && overload_delta == 0 {
@@ -189,6 +195,7 @@ impl DspTelemetry {
             dsp_us_max: max,
             dsp_overloads: self.dsp_overloads.load(Ordering::Relaxed),
             denoiser_missed_deadlines: self.denoiser_missed_deadlines.load(Ordering::Relaxed),
+            denoiser_worker_restarts: self.denoiser_worker_restarts.load(Ordering::Relaxed),
             denoiser_fault: self.denoiser_fault.load(Ordering::Relaxed),
         }
     }
@@ -212,6 +219,8 @@ pub struct Live {
     remotes: Vec<Arc<Remote>>,
     local: Mutex<LocalStatus>,
     local_energy: LocalEnergy,
+    /// Also says how the Studio's own virtual microphone fares.
+    local_handoff: Arc<LocalHandoff>,
 }
 fn dbfs(level: f32) -> f64 {
     (20. * f64::from(level).log10()).max(-120.)
@@ -256,6 +265,9 @@ impl Live {
     pub fn dsp_status(&self) -> DspStatus {
         self.dsp.snapshot()
     }
+    pub fn local_dropouts_json(&self) -> Value {
+        self.local_handoff.losses.totals().local_json()
+    }
     pub fn local_energy(&self) -> (f64, u64) {
         self.local_energy.snapshot()
     }
@@ -286,6 +298,7 @@ impl Live {
                 "reconnects": s.reconnects,
                 "rekeys": s.rekeys,
                 "last_error": s.last_error,
+                "dropouts": r.losses.totals().remote_json(),
             });
             (r.name.clone(), value)
         };
@@ -437,6 +450,10 @@ impl Router {
         } else {
             None
         };
+        let latency_ns = processed.as_ref().map_or(0, |p| {
+            p.pipeline.latency_frames() as u64 * 1_000_000_000 / u64::from(RATE)
+        });
+        let local_handoff = Arc::new(LocalHandoff::new(local_mode == LocalMode::Follow));
         let live = Arc::new(Live {
             test_tone,
             capture: Mutex::default(),
@@ -449,6 +466,7 @@ impl Router {
                 ..LocalStatus::default()
             }),
             local_energy: LocalEnergy::default(),
+            local_handoff: Arc::clone(&local_handoff),
         });
 
         let mut control = Control::new(config, dir.join("state.json"))?;
@@ -478,13 +496,13 @@ impl Router {
                     local_slot,
                     mode: local_mode,
                     ring: producer,
+                    handoff: Arc::clone(&local_handoff),
                 }),
                 Some(consumer),
             )
         } else {
             (None, None)
         };
-        let local_handoff = Arc::new(LocalHandoff::new(local_mode == LocalMode::Follow));
         {
             let routing = Arc::clone(&routing);
             let live = Arc::clone(&live);
@@ -527,7 +545,7 @@ impl Router {
             let (producer, consumer) = RingBuffer::new(RING);
             let (waker, wakeup) = waker()?;
             outputs.push(Output {
-                slot: remote.slot,
+                remote: Arc::clone(&remote),
                 ring: producer,
                 waker,
             });
@@ -545,6 +563,7 @@ impl Router {
                 overlay: overlay.clone(),
                 prefer_lan,
                 rekey_after_ms,
+                latency_ns,
                 schedule: Arc::clone(&schedule),
                 log: Arc::clone(&log),
                 stop: Arc::clone(&stop),
@@ -996,6 +1015,7 @@ struct LocalShmOutput {
     local_slot: Option<u8>,
     mode: LocalMode,
     ring: Producer<LocalFrame>,
+    handoff: Arc<LocalHandoff>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1073,6 +1093,7 @@ impl LocalPumpCore {
             writer.set_fence(route.route_gen, true);
         }
         let active = self.phase == LocalPhase::Active;
+        local_handoff.losses.set_open(active);
         while let Ok(frame) = consumer.pop() {
             if !active || frame.route_gen != route.route_gen {
                 continue;
@@ -1082,6 +1103,7 @@ impl LocalPumpCore {
                 let drop_n = drop_n.min(self.fifo_len);
                 self.fifo.copy_within(drop_n..self.fifo_len, 0);
                 self.fifo_len -= drop_n;
+                local_handoff.losses.add(Count::LocalTrims, 1);
             }
             self.fifo[self.fifo_len..self.fifo_len + BLOCK].copy_from_slice(&frame.samples);
             self.fifo_len += BLOCK;
@@ -1125,6 +1147,7 @@ impl LocalPumpCore {
                 if progress.written < LOCAL_BLOCK {
                     out[progress.written..].fill(0.0);
                     self.primed = false;
+                    local_handoff.losses.add(Count::LocalUnderruns, 1);
                 }
                 writer.write_samples(&out, now_continuous_ns);
             } else {
@@ -1153,6 +1176,7 @@ impl LocalPumpCore {
         self.last_want_active = false;
         let fenced = self.last_route_gen.max(current_route_gen);
         writer.set_fence(fenced, false);
+        local_handoff.losses.set_open(false);
         local_handoff.mark_silenced(fenced);
     }
     /// Final router shutdown: fence past the last generation and permanently release remotes.
@@ -1163,6 +1187,7 @@ impl LocalPumpCore {
         self.phase = LocalPhase::Silent;
         self.last_want_active = false;
         writer.set_fence(self.last_route_gen.saturating_add(1), false);
+        local_handoff.losses.set_open(false);
         local_handoff.mark_silenced(u32::MAX);
     }
 }
@@ -1412,7 +1437,7 @@ fn run_local_shm(
 }
 
 struct Output {
-    slot: u8,
+    remote: Arc<Remote>,
     ring: Producer<Pcm>,
     waker: Waker,
 }
@@ -1505,29 +1530,40 @@ impl Dsp {
             self.last_async_submit_ns = Some(now_ns);
         }
         self.live.output.update(&frame.pcm, limiting);
+        let mic_gap = u64::from(frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE));
         let route = self.routing.load();
         if route.route_gen == frame.route_gen {
             if let Some(local) = &mut self.local_output
                 && local_is_active(local.mode, local.local_slot, route)
             {
-                let _ = local.ring.push(LocalFrame {
+                let losses = &local.handoff.losses;
+                losses.add(Count::MicGaps, mic_gap);
+                let frame = LocalFrame {
                     route_gen: frame.route_gen,
                     samples: frame.pcm,
-                });
+                };
+                if local.ring.push(frame).is_err() {
+                    losses.ring_full();
+                }
             }
             if let Some(target) = route.effective_target
-                && let Some(output) = self.outputs.iter_mut().find(|o| o.slot == target)
+                && let Some(output) = self.outputs.iter_mut().find(|o| o.remote.slot == target)
             {
                 let mut samples = [0; BLOCK];
                 self.dither.process(&frame.pcm, &mut samples);
-                // A full ring means that the remote is offline, where stale audio is useless.
-                let _ = output.ring.push(Pcm {
+                let losses = &output.remote.losses;
+                losses.add(Count::MicGaps, mic_gap);
+                let pcm = Pcm {
                     route_gen: frame.route_gen,
                     captured_ns: stamps.captured_ns,
                     state_epoch_ns: stamps.state_epoch_ns,
                     timestamp: frame.seq * BLOCK as u64,
                     samples,
-                });
+                };
+                // Stale audio is useless to a remote that is offline or too slow.
+                if output.ring.push(pcm).is_err() {
+                    losses.ring_full();
+                }
                 output.waker.wake();
             }
         }
@@ -1580,7 +1616,12 @@ mod tests {
             let (ring, consumer) = RingBuffer::new(RING);
             let (waker, wakeup) = waker().unwrap();
             consumers.push((consumer, wakeup));
-            Output { slot, ring, waker }
+            let remote = Arc::new(Remote::new(format!("r{slot}"), slot));
+            Output {
+                remote,
+                ring,
+                waker,
+            }
         });
         let dsp = Dsp {
             source: Source::Capture(Box::new(
@@ -1597,6 +1638,7 @@ mod tests {
                 remotes: vec![],
                 local: Mutex::default(),
                 local_energy: LocalEnergy::default(),
+                local_handoff: Arc::new(LocalHandoff::new(false)),
             }),
             outputs: outputs.into(),
             local_output: None,
@@ -1613,6 +1655,32 @@ mod tests {
             channels: 1,
         };
         io.capture(&[buffer], host_ns);
+    }
+    #[test]
+    fn a_full_ring_is_counted_and_is_a_fault_only_of_a_connected_remote() {
+        let (mut io, mut dsp, routing, consumers) = dsp();
+        let clock = FakeClock::default();
+        clock.advance_ns(1000 * MS);
+        routing.publish(Some(0), None, false, false, true);
+        dsp.step(&clock);
+        let remote = Arc::clone(&dsp.outputs[0].remote);
+        let mut capture = |frames| {
+            for _ in 0..frames {
+                feed(&mut io, 0.1, clock.now_ns());
+                clock.advance_ns(10 * MS);
+                while dsp.step(&clock) {}
+            }
+            let totals = remote.losses.totals();
+            (
+                totals.count(Count::OfflineDrops),
+                totals.count(Count::RingDrops),
+            )
+        };
+        assert_eq!(capture(RING), (0, 0));
+        assert_eq!(capture(3), (3, 0));
+        remote.losses.set_open(true);
+        assert_eq!(capture(2), (3, 2));
+        drop(consumers);
     }
     /// Drives the DSP thread's body against a microphone callback that runs late.
     #[test]
@@ -2296,9 +2364,10 @@ mod tests {
                 remotes: vec![],
                 local: Mutex::default(),
                 local_energy: LocalEnergy::default(),
+                local_handoff: Arc::new(LocalHandoff::new(false)),
             }),
             outputs: vec![Output {
-                slot: 0,
+                remote: Arc::new(Remote::new("ska".into(), 0)),
                 ring,
                 waker,
             }],
@@ -2365,9 +2434,10 @@ mod tests {
                 remotes: vec![],
                 local: Mutex::default(),
                 local_energy: LocalEnergy::default(),
+                local_handoff: Arc::new(LocalHandoff::new(false)),
             }),
             outputs: vec![Output {
-                slot: 0,
+                remote: Arc::new(Remote::new("ska".into(), 0)),
                 ring,
                 waker,
             }],

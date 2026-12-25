@@ -9,6 +9,7 @@ pub mod driver;
 pub mod install;
 pub mod log_tail;
 pub mod logger;
+pub mod losses;
 pub mod net;
 pub mod ops;
 pub mod process;

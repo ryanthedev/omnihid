@@ -30,7 +30,9 @@ fn wire() {
         ..Default::default()
     };
     assert_eq!(AckPayload::decode(&a.encode()), Ok(a));
-    assert!(AckPayload::decode(&[0; 71]).is_err());
+    assert!(AckPayload::decode(&[0; ACK_SIZE - 1]).is_err());
+    // Two 64-bit fields and sixteen 32-bit ones.
+    assert_eq!(ACK_SIZE, 2 * 8 + 16 * 4);
 }
 #[test]
 fn authenticated() {
@@ -260,7 +262,12 @@ fn exact_control_lengths_and_direction() {
     let key = Secret::new([3; 32]);
     let mut sink = Session::new(&key, 23, false, 0);
     let mut studio = Session::new(&key, 23, true, 0);
-    for (flags, n) in [(SILENCE, 48), (HEARTBEAT, 56), (PROBE, 56), (ACK, 120)] {
+    for (flags, n) in [
+        (SILENCE, 48),
+        (HEARTBEAT, 56),
+        (PROBE, 56),
+        (ACK, HEADER + ACK_SIZE + TAG),
+    ] {
         let mut d = vec![0; n];
         let h = Header {
             flags,

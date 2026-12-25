@@ -1,10 +1,11 @@
 //! Studio end of one remote: the SSH control channel and its UDP media path.
 use crate::{
     denoise::Realtime,
+    losses::{Count, Losses, Peak},
     net::{Discover, Endpoint, Wakeup, candidates, now_ms, now_ns, now_us, refresh, wait},
     proto::{
         crypto::{REKEY_MS, REKEY_SEQ, Secret, Session, Sessions},
-        handshake::{CandidateAddr, Class, Message, read_frame, write_frame},
+        handshake::{CandidateAddr, Class, Message, VERSION, read_frame, write_frame},
         packet::*,
         telemetry::{PLAYING, Send as Flow, Telemetry, playout_alive},
     },
@@ -41,6 +42,11 @@ const REFRESH_MS: u64 = 2000;
 const HURRY_MS: u64 = 200;
 /// Older audio is not live any more. The sink cannot tell, as it only knows arrival times.
 const MAX_AGE_NS: u64 = 250_000_000;
+/// Time from capture to sending that needs no explanation besides the delay of processing:
+/// 10 ms to fill a frame, about as much for the device's buffer, and some for scheduling.
+const PUNCTUAL_NS: u64 = 30_000_000;
+/// By then, every other receiver is silent and a route is open.
+const ROUTE_SETTLED_MS: u64 = SILENCE_LEASE_MS + 200;
 const REKEY_CONFIRM_MS: u64 = 10_000;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -158,6 +164,7 @@ pub struct Remote {
     round_trips: Mutex<[RoundTrips; 2]>,
     meter_wanted: AtomicU32,
     energy: Mutex<Option<Energy>>,
+    pub losses: Losses,
 }
 impl Remote {
     pub fn new(name: String, slot: u8) -> Self {
@@ -170,6 +177,7 @@ impl Remote {
             round_trips: Mutex::default(),
             meter_wanted: AtomicU32::new(0),
             energy: Mutex::default(),
+            losses: Losses::default(),
         }
     }
     /// LAN, then overlay.
@@ -217,6 +225,7 @@ pub struct LocalHandoff {
     exclusive: bool,
     silent_gen: AtomicU32,
     last_audio_ms: AtomicU64,
+    pub losses: Losses,
 }
 impl LocalHandoff {
     pub fn new(exclusive: bool) -> Self {
@@ -224,6 +233,7 @@ impl LocalHandoff {
             exclusive,
             silent_gen: AtomicU32::new(0),
             last_audio_ms: AtomicU64::new(0),
+            losses: Losses::default(),
         }
     }
     pub fn note_audio(&self, now_ms: u64) {
@@ -318,6 +328,8 @@ pub struct Transport {
     pub remote_overlay: Option<Ipv4Addr>,
     pub prefer_lan: bool,
     pub rekey_after_ms: u64,
+    /// Delay of the processing before this.
+    pub latency_ns: u64,
     /// For the thread that sends and receives audio.
     pub schedule: Arc<Schedule>,
     pub log: Log,
@@ -429,13 +441,19 @@ impl Transport {
         wakeup: &Wakeup,
     ) -> io::Result<()> {
         let Message::Hello {
-            version: 1,
+            version,
             codecs,
             candidates: mut theirs,
         } = self.expect(inbox, HELLO_TIMEOUT)?
         else {
-            return Err(protocol("sink did not send a version 1 Hello"));
+            return Err(protocol("sink did not send a Hello"));
         };
+        if version != VERSION {
+            let what = format!(
+                "sink speaks version {version}, but this router speaks {VERSION}: run omnimic deploy"
+            );
+            return Err(protocol(&what));
+        }
         if !codecs.contains(&PCM) {
             return Err(protocol("sink does not support PCM"));
         }
@@ -500,6 +518,8 @@ impl Transport {
             let (ended, wishes) = (&ended, &wishes);
             let media = scope.spawn(move || {
                 let result = media.run(audio, wakeup, &orders, ended);
+                // Until the next connection, nobody takes audio.
+                self.remote.losses.set_open(false);
                 ended.store(true, Ordering::Relaxed);
                 result
             });
@@ -691,6 +711,14 @@ struct Media<'a> {
     probed: [u64; 2],
     heartbeat: u64,
     ack: Option<(u64, u32, AckPayload)>,
+    /// The sink's counters have been added up to here.
+    counted: AckPayload,
+    /// Lost packets counted so far, or that belong to an earlier route.
+    lost: u32,
+    /// Generation and time of the last frame sent.
+    last_sent: Option<(u32, u64)>,
+    /// When the current generation began.
+    routed: u64,
     srtt_us: [Option<f64>; 2],
     /// When each path last answered.
     answered: [u64; 2],
@@ -741,6 +769,10 @@ impl<'a> Media<'a> {
             probed: [0; 2],
             heartbeat: 0,
             ack: None,
+            counted: AckPayload::default(),
+            lost: 0,
+            last_sent: None,
+            routed: now,
             srtt_us: [None; 2],
             answered: [0; 2],
             loss_base: (now, 0, 0),
@@ -813,10 +845,11 @@ impl<'a> Media<'a> {
         let closed = |_| protocol("SSH stopped accepting control messages");
         self.control.send(message).map_err(closed)
     }
-    /// Seal and send one packet. An unreachable path is left to path selection.
-    fn send(&mut self, flags: u8, path: u8, generation: u32, body: Body<'_>) -> io::Result<()> {
+    /// Seal and send one packet, and tell whether it left. An unreachable path is left to
+    /// path selection.
+    fn send(&mut self, flags: u8, path: u8, generation: u32, body: Body<'_>) -> io::Result<bool> {
         let Some(route) = self.route(path) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut packet = [0; AUDIO_SIZE];
         let (size, timestamp, challenge) = match body {
@@ -860,18 +893,24 @@ impl<'a> Media<'a> {
         if endpoint.socket.send_to(packet, route.peer).is_err() {
             // The interface may have changed.
             self.wishes.refresh.store(true, Ordering::Relaxed);
+            // Probing a path that is down fails all the time and loses no audio.
+            if flags == AUDIO {
+                self.shared.remote.losses.add(Count::SendErrors, 1);
+            }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
     /// Send on the path or paths selected for live traffic.
-    fn broadcast(&mut self, flags: u8, generation: u32, body: Body<'_>) -> io::Result<()> {
+    fn broadcast(&mut self, flags: u8, generation: u32, body: Body<'_>) -> io::Result<bool> {
+        let mut left = false;
         if self.flow != Flow::Overlay {
-            self.send(flags, LAN, generation, body)?;
+            left |= self.send(flags, LAN, generation, body)?;
         }
         if self.flow != Flow::Lan {
-            self.send(flags, OVERLAY, generation, body)?;
+            left |= self.send(flags, OVERLAY, generation, body)?;
         }
-        Ok(())
+        Ok(left)
     }
     /// Fence the sink on every route change, and open it only when it is this remote's turn
     /// and no other remote can still be playing.
@@ -885,6 +924,8 @@ impl<'a> Media<'a> {
             // this sink is about to play the new one.
             let quiet = generation - u32::from(mine);
             self.phase = if mine { Phase::Waiting } else { Phase::Silent };
+            self.routed = now;
+            shared.remote.losses.set_open(false);
             self.burst = (quiet, BURST, now);
             self.tell(Message::RouteFence {
                 route_gen: quiet,
@@ -907,6 +948,7 @@ impl<'a> Media<'a> {
             && shared.local_handoff.silenced(generation, now)
         {
             self.phase = Phase::Active;
+            shared.remote.losses.set_open(true);
             self.tell(Message::RouteFence {
                 route_gen: generation,
                 active: true,
@@ -915,10 +957,21 @@ impl<'a> Media<'a> {
         Ok(())
     }
     fn audio(&mut self, pcm: &Pcm) -> io::Result<()> {
+        let losses = &self.shared.remote.losses;
         if self.phase != Phase::Active || self.generation != Some(pcm.route_gen) {
+            if self.generation == Some(pcm.route_gen)
+                && now_ms().saturating_sub(self.routed) >= ROUTE_SETTLED_MS
+            {
+                losses.add(Count::RouteDrops, 1);
+            }
             return Ok(());
         }
-        if !live_epoch(pcm.captured_ns, pcm.state_epoch_ns, self.ready_ns, now_ns()) {
+        let now = now_ns();
+        if !live_epoch(pcm.captured_ns, pcm.state_epoch_ns, self.ready_ns, now) {
+            // Audio from before this connection is never sent, and is no loss.
+            if pcm.captured_ns >= self.ready_ns {
+                losses.add(Count::StaleDrops, 1);
+            }
             return Ok(());
         }
         // Commit before the final route check. Whoever takes over after a later route
@@ -928,7 +981,25 @@ impl<'a> Media<'a> {
         if self.shared.routing.load().route_gen != pcm.route_gen {
             return Ok(());
         }
-        self.broadcast(AUDIO, pcm.route_gen, Body::Pcm(pcm))
+        let left = self.broadcast(AUDIO, pcm.route_gen, Body::Pcm(pcm))?;
+        let losses = &self.shared.remote.losses;
+        if !left {
+            losses.add(Count::Unsent, 1);
+            return Ok(());
+        }
+        let now = now_ns();
+        let expected = self.shared.latency_ns + PUNCTUAL_NS;
+        let lateness = now.saturating_sub(pcm.captured_ns).saturating_sub(expected);
+        if lateness > 0 {
+            losses.add(Count::LateSends, 1);
+            losses.peak(Peak::Lateness, lateness / 1000);
+        }
+        if let Some((generation, at)) = self.last_sent.replace((pcm.route_gen, now))
+            && generation == pcm.route_gen
+        {
+            losses.peak(Peak::SendGap, now.saturating_sub(at) / 1000);
+        }
+        Ok(())
     }
     fn probe(&mut self, now: u64) -> io::Result<()> {
         let generation = self.generation.unwrap_or(0);
@@ -1006,7 +1077,7 @@ impl<'a> Media<'a> {
                 {
                     continue;
                 }
-                let payload = &packet[HEADER..HEADER + 72];
+                let payload = &packet[HEADER..HEADER + ACK_SIZE];
                 let payload = AckPayload::decode(payload).map_err(wire)?;
                 self.acknowledge(path, header.seq, payload, now);
             }
@@ -1040,6 +1111,7 @@ impl<'a> Media<'a> {
             return;
         }
         self.ack = Some((now, seq, ack));
+        self.count(ack);
         if ack.state_flags & PLAYING == 0 {
             let silent = &self.shared.remote.silent_gen;
             silent.fetch_max(ack.rendered_gen, Ordering::SeqCst);
@@ -1055,6 +1127,35 @@ impl<'a> Media<'a> {
             };
             self.loss_base = (now, ack.received, ack.lost);
         }
+    }
+    /// Add what the sink counted while it played the current route. Around a route change it
+    /// may run dry or play nothing, as it should.
+    fn count(&mut self, ack: AckPayload) {
+        let old = std::mem::replace(&mut self.counted, ack);
+        let current = |a: &AckPayload| self.generation == Some(a.rendered_gen);
+        if self.phase != Phase::Active || !current(&ack) || !current(&old) {
+            self.lost = self.lost.max(ack.lost);
+            return;
+        }
+        let losses = &self.shared.remote.losses;
+        for (count, new, old) in [
+            (Count::Underruns, ack.underruns, old.underruns),
+            (
+                Count::ConcealedSamples,
+                ack.concealed_samples,
+                old.concealed_samples,
+            ),
+            (Count::Overflows, ack.overflows, old.overflows),
+            (Count::Late, ack.late, old.late),
+        ] {
+            losses.add(count, new.saturating_sub(old).into());
+        }
+        // Reordered packets are missing only for a moment.
+        let lost = ack.lost.min(old.lost);
+        losses.add(Count::Lost, lost.saturating_sub(self.lost).into());
+        self.lost = self.lost.max(lost);
+        losses.peak(Peak::ArrivalGap, ack.arrival_gap_us.into());
+        losses.peak(Peak::SinkPause, ack.sink_pause_us.into());
     }
     /// Whoever reads these holds the locks only briefly, but this thread never waits: the
     /// next round publishes what this one could not.
@@ -1194,6 +1295,145 @@ mod tests {
         // The media thread stalled for so long that its queue went stale.
         assert!(live(ready, ready, ready + MAX_AGE_NS - 1));
         assert!(!live(ready, ready, ready + MAX_AGE_NS));
+    }
+    fn transport(hello: Vec<u8>) -> Transport {
+        let remote = Arc::new(Remote::new("a".into(), 0));
+        Transport {
+            alias: "a".into(),
+            remote: Arc::clone(&remote),
+            remotes: vec![remote],
+            local_handoff: Arc::new(LocalHandoff::new(false)),
+            routing: Arc::new(Routing::new(false)),
+            reconnect: Arc::default(),
+            launch: Arc::new(move |_| {
+                Ok(Link {
+                    reader: Box::new(io::Cursor::new(hello.clone())),
+                    writer: Box::new(io::sink()),
+                    close: Box::new(|| ()),
+                })
+            }),
+            discover: Arc::new(|_| Ok(vec![])),
+            overlay: vec![],
+            remote_overlay: None,
+            prefer_lan: true,
+            rekey_after_ms: REKEY_AFTER_MS,
+            latency_ns: 40_000_000,
+            schedule: Arc::new(Schedule::media(&(Arc::new(|_: &str| ()) as Log))),
+            log: Arc::new(|_| ()),
+            stop: Arc::default(),
+        }
+    }
+    #[test]
+    fn a_sink_of_another_build_is_refused_with_advice() {
+        let mut hello = vec![];
+        let old = Message::Hello {
+            version: VERSION - 1,
+            codecs: vec![PCM],
+            candidates: vec![],
+        };
+        write_frame(&mut hello, &old).unwrap();
+        let (_ring, mut audio) = rtrb::RingBuffer::new(1);
+        let (_waker, wakeup) = crate::net::waker().unwrap();
+        let error = transport(hello).connection(&mut audio, &wakeup);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("run omnimic deploy"), "{error}");
+    }
+    #[test]
+    fn every_frame_that_is_late_or_lost_is_counted() {
+        // SAFETY: the name is NUL-terminated.
+        let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        let endpoint = Arc::new(
+            Endpoint::bind(crate::net::Interface {
+                index,
+                ip: Ipv4Addr::LOCALHOST,
+                prefix_len: 8,
+                class: Class::Lan,
+            })
+            .unwrap(),
+        );
+        let shared = transport(vec![]);
+        shared.routing.publish(Some(0), None, false, false, true);
+        let (wishes, start) = (Wishes::default(), now_ns() - 1_000_000_000);
+        let mut media = Media::new(
+            &shared,
+            &wishes,
+            vec![Arc::clone(&endpoint)],
+            vec![],
+            (1, Session::new(&Secret::new([1; 32]), 1, true, now_ms())),
+            mpsc::channel().0,
+            start,
+            "test",
+        );
+        let losses = &shared.remote.losses;
+        let generation = shared.routing.load().route_gen;
+        let pcm = |age_ms: u64| {
+            let captured_ns = now_ns() - age_ms * 1_000_000;
+            Pcm {
+                route_gen: generation,
+                captured_ns,
+                state_epoch_ns: captured_ns,
+                timestamp: 0,
+                samples: [0; 480],
+            }
+        };
+        media.generation = Some(generation);
+        media.phase = Phase::Waiting;
+        // Waiting for the previous receiver is normal at first, but not forever.
+        media.audio(&pcm(50)).unwrap();
+        assert_eq!(losses.totals(), Default::default());
+        media.routed -= ROUTE_SETTLED_MS;
+        media.audio(&pcm(50)).unwrap();
+        assert_eq!(losses.totals().count(Count::RouteDrops), 1);
+
+        media.phase = Phase::Active;
+        media.audio(&pcm(50)).unwrap();
+        assert_eq!(losses.totals().count(Count::Unsent), 1);
+        media.lan = vec![Pair {
+            endpoint: 0,
+            peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, endpoint.candidate().port),
+        }];
+        media.audio(&pcm(50)).unwrap();
+        assert_eq!(losses.totals().count(Count::LateSends), 0);
+        media.audio(&pcm(170)).unwrap();
+        let totals = losses.totals();
+        assert_eq!(totals.count(Count::LateSends), 1);
+        assert!((100_000..200_000).contains(&totals.peak_us(Peak::Lateness)));
+        media.audio(&pcm(250)).unwrap();
+        assert_eq!(losses.totals().count(Count::StaleDrops), 1);
+        // From before the connection.
+        media.audio(&pcm(2000)).unwrap();
+        assert_eq!(losses.totals().count(Count::StaleDrops), 1);
+        // The kernel refuses to broadcast from this socket.
+        media.lan = vec![Pair {
+            endpoint: 0,
+            peer: SocketAddrV4::new(Ipv4Addr::BROADCAST, 9),
+        }];
+        media.audio(&pcm(50)).unwrap();
+        media.send(PROBE, LAN, generation, Body::Challenge).unwrap();
+        let totals = losses.totals();
+        assert_eq!(
+            [Count::SendErrors, Count::Unsent].map(|c| totals.count(c)),
+            [1, 2]
+        );
+
+        // The sink's counters matter only from one report on this route to the next.
+        let mut report = |rendered_gen, underruns, lost| {
+            media.count(AckPayload {
+                rendered_gen,
+                underruns,
+                lost,
+                ..AckPayload::default()
+            });
+            let totals = losses.totals();
+            (totals.count(Count::Underruns), totals.count(Count::Lost))
+        };
+        assert_eq!(report(generation - 1, 5, 5), (0, 0));
+        assert_eq!(report(generation, 6, 6), (0, 0));
+        assert_eq!(report(generation, 8, 9), (2, 0));
+        // Two of the three missing packets were only reordered.
+        assert_eq!(report(generation, 8, 7), (2, 1));
+        assert_eq!(report(generation, 9, 7), (3, 1));
+        assert_eq!(report(generation + 1, 50, 7), (3, 1));
     }
     #[test]
     fn silence_is_confirmed_or_certain() {

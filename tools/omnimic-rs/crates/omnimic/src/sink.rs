@@ -18,7 +18,7 @@ use crate::{
     net::{Discover, Endpoint, Waker, Wakeup, candidates, now_ms, refresh, wait, waker},
     proto::{
         crypto::{Session, Sessions},
-        handshake::{CandidateAddr, Class, Message, read_frame, write_frame},
+        handshake::{CandidateAddr, Class, Message, VERSION, read_frame, write_frame},
         jitter::{self, JitterBuffer},
         packet::*,
         telemetry::PLAYING,
@@ -430,6 +430,8 @@ struct Shared {
     rendered: AtomicU64,
     rendered_samples: AtomicU64,
     callback_us: AtomicU64,
+    /// Longest time between callbacks since the receiver last took it.
+    pause_us: AtomicU64,
     depth: AtomicU64,
     target: AtomicU64,
     jitter_us: AtomicU64,
@@ -551,7 +553,11 @@ impl<C: Clock> Playout<C> {
     }
     /// `slept` says whether the system slept since the last callback.
     fn pull_at(&mut self, now: u64, slept: bool, out: &mut [f32]) {
-        self.shared.callback_us.store(now, Ordering::Release);
+        let before = self.shared.callback_us.swap(now, Ordering::AcqRel);
+        if before != 0 {
+            let pause = now.saturating_sub(before);
+            self.shared.pause_us.fetch_max(pause, Ordering::Relaxed);
+        }
         // Time passes even when callbacks do not, or when the system sleeps. Judge what is
         // held before adding to it. However short a sleep was, the route may have moved.
         if slept {
@@ -669,6 +675,34 @@ impl Arrivals {
     }
 }
 
+/// A maximum over the last one to two seconds.
+#[derive(Default)]
+struct Longest {
+    current: u64,
+    previous: u64,
+    since_us: u64,
+}
+impl Longest {
+    const PERIOD_US: u64 = 1_000_000;
+    fn get(&mut self, now_us: u64) -> u64 {
+        let age = now_us.saturating_sub(self.since_us);
+        if age >= Self::PERIOD_US {
+            self.previous = if age < 2 * Self::PERIOD_US {
+                self.current
+            } else {
+                0
+            };
+            self.current = 0;
+            self.since_us = now_us;
+        }
+        self.current.max(self.previous)
+    }
+    fn record(&mut self, us: u64, now_us: u64) {
+        self.get(now_us);
+        self.current = self.current.max(us);
+    }
+}
+
 /// Never a sequence number, so it echoes nothing.
 const NO_ECHO: u32 = u32::MAX;
 #[derive(Clone, Copy)]
@@ -711,6 +745,12 @@ struct Receiving<C> {
     shared: Arc<Shared>,
     playback: Arc<PlaybackShared>,
     arrivals: Arrivals,
+    /// Generation and time of the last audio packet, and the longest time between two.
+    last_audio: Option<(u32, u64)>,
+    gap: Longest,
+    /// When this thread last ran, and the longest that it or the playback did not.
+    ran_us: u64,
+    pause: Longest,
     peers: [Option<Peer>; 2],
     dropped: u64,
     heard: u64,
@@ -730,6 +770,11 @@ impl<C: Clock> Receiving<C> {
         Schedule::media(&log).enter();
         while !stop.load(Ordering::Relaxed) {
             wait(&self.endpoints, wakeup, Duration::from_millis(ACK_MS / 2))?;
+            let now = age_clock_us(&self.clock);
+            let ran = std::mem::replace(&mut self.ran_us, now);
+            if ran != 0 {
+                self.pause.record(now.saturating_sub(ran), now);
+            }
             loop {
                 match inbox.try_recv() {
                     Ok(order) => self.command(order)?,
@@ -873,6 +918,12 @@ impl<C: Clock> Receiving<C> {
         {
             return;
         }
+        let last = self.last_audio.replace((header.route_gen, read_us));
+        if let Some((generation, at)) = last
+            && generation == header.route_gen
+        {
+            self.gap.record(read_us.saturating_sub(at), read_us);
+        }
         let mut samples = [0; jitter::FRAME];
         for (sample, bytes) in samples.iter_mut().zip(body.as_chunks::<2>().0) {
             *sample = i16::from_le_bytes(*bytes);
@@ -903,6 +954,9 @@ impl<C: Clock> Receiving<C> {
         let get = |cell: &AtomicU64| wire32(cell.load(Ordering::Relaxed));
         let (received, lost) = self.arrivals.totals();
         let callback = s.callback_us.load(Ordering::Acquire);
+        let now_us = age_clock_us(&self.clock);
+        self.pause
+            .record(s.pause_us.swap(0, Ordering::Relaxed), now_us);
         let payload = AckPayload {
             echo_seq: peer.echo_seq,
             echo_challenge: peer.echo_challenge,
@@ -919,10 +973,12 @@ impl<C: Clock> Receiving<C> {
             underruns: get(&s.underruns),
             overflows: wire32(s.overflows.load(Ordering::Relaxed) + self.dropped),
             concealed_samples: get(&s.concealed),
-            callback_age_us: wire32(age_clock_us(&self.clock).saturating_sub(callback)),
+            callback_age_us: wire32(now_us.saturating_sub(callback)),
+            arrival_gap_us: wire32(self.gap.get(now_us)),
+            sink_pause_us: wire32(self.pause.get(now_us)),
         };
-        let mut packet = [0; HEADER + 72 + TAG];
-        packet[HEADER..HEADER + 72].copy_from_slice(&payload.encode());
+        let mut packet = [0; HEADER + ACK_SIZE + TAG];
+        packet[HEADER..HEADER + ACK_SIZE].copy_from_slice(&payload.encode());
         let header = Header {
             flags: ACK,
             codec: CONTROL,
@@ -1020,7 +1076,7 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
     write_frame(
         &mut output,
         &Message::Hello {
-            version: 1,
+            version: VERSION,
             codecs: vec![PCM],
             candidates: candidates(&endpoints),
         },
@@ -1158,6 +1214,10 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
             shared,
             playback: Arc::clone(&playback),
             arrivals: Arrivals::default(),
+            last_audio: None,
+            gap: Longest::default(),
+            ran_us: 0,
+            pause: Longest::default(),
             peers: [None; 2],
             dropped: 0,
             heard: now,
@@ -1478,6 +1538,38 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_pause_is_remembered_for_one_to_two_seconds() {
+        let mut longest = Longest::default();
+        longest.record(70, 5_000_000);
+        longest.record(30, 5_500_000);
+        assert_eq!(longest.get(5_999_999), 70);
+        longest.record(40, 6_100_000);
+        assert_eq!(longest.get(6_900_000), 70);
+        assert_eq!(longest.get(7_100_000), 40);
+        assert_eq!(longest.get(60_000_000), 0);
+    }
+    #[test]
+    fn silence_between_routes_is_no_gap() {
+        let (mut receiving, _ring, _) = receiving(&[Class::Lan]);
+        let mut heard = |route_gen, n: u64, at_us| {
+            let header = Header {
+                flags: AUDIO,
+                codec: PCM,
+                path_id: LAN,
+                session_id: 0,
+                route_gen,
+                seq: 0,
+                timestamp_samples: n * 480,
+            };
+            receiving.audio(&header, &[0; 960], at_us);
+            receiving.gap.get(at_us)
+        };
+        assert_eq!(heard(1, 0, 10_000_000), 0);
+        assert_eq!(heard(1, 1, 10_010_000), 10_000);
+        assert_eq!(heard(2, 500, 10_800_000), 10_000);
+        assert_eq!(heard(2, 501, 10_890_000), 90_000);
+    }
+    #[test]
     fn silence_is_confirmed_only_after_it_was_played() {
         let (mut ring, mut playout, shared) = playout();
         shared.raise(3, true);
@@ -1687,6 +1779,10 @@ mod tests {
             shared: Arc::new(Shared::default()),
             playback: Arc::default(),
             arrivals: Arrivals::default(),
+            last_audio: None,
+            gap: Longest::default(),
+            ran_us: 0,
+            pause: Longest::default(),
             peers: [None; 2],
             dropped: 0,
             heard: now_ms(),

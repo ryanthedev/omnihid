@@ -7,6 +7,8 @@ use std::{
     net::{IpAddr, Ipv4Addr},
 };
 use zeroize::Zeroizing;
+/// The router refuses a sink that says another version in its `Hello`.
+pub const VERSION: u8 = 2;
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 pub enum Class {
     Lan,
