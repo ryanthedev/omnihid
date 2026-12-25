@@ -310,17 +310,25 @@ impl JitterBuffer {
     /// Playout latency: the timeline distance to the newest frame, including missing frames
     /// but not dropped ones.
     pub fn latency_samples(&self) -> u64 {
-        let dropped = self.slots.iter().filter(|s| s.dropped);
-        let ahead = dropped.filter(|s| s.start.is_some_and(|t| t >= self.head));
+        let ahead = self.queued(true).filter(|t| *t >= self.head);
         self.end.saturating_sub(self.head) - ahead.count() as u64 * F
     }
-    /// Start times of frames holding unplayed audio, in no particular order.
+    /// Start times of frames holding unplayed audio, the oldest first.
     fn buffered(&self) -> impl Iterator<Item = u64> + '_ {
-        self.slots
-            .iter()
-            .filter(|s| !s.dropped)
-            .filter_map(|s| s.start)
-            .filter(|t| t + F > self.head)
+        self.queued(false)
+    }
+    /// The same for frames that were dropped, or that were not. It looks no further than the
+    /// newest frame, so it takes few steps while little is queued.
+    fn queued(&self, dropped: bool) -> impl Iterator<Item = u64> + '_ {
+        let first = if self.end > self.head {
+            self.head - (self.head - self.grid) % F
+        } else {
+            self.end
+        };
+        (first..self.end).step_by(FRAME).filter(move |t| {
+            let slot = &self.slots[Self::index(*t)];
+            slot.start == Some(*t) && slot.dropped == dropped
+        })
     }
     pub fn target_frames(&self) -> usize {
         self.target
@@ -453,8 +461,17 @@ impl JitterBuffer {
     }
     /// Sample at `t` plus the fractional playout phase.
     fn interpolated(&self, t: u64) -> Option<i16> {
-        let a = self.sample(t)?;
-        let b = self.sample(t + 1).unwrap_or(a);
+        let index = self.slot(t)?;
+        if self.slots[index].dropped {
+            return None;
+        }
+        let at = ((t - self.grid) % F) as usize;
+        let a = self.audio[index][at];
+        if self.phase == 0. {
+            return Some(a);
+        }
+        let next = self.audio[index].get(at + 1).copied();
+        let b = next.or_else(|| self.sample(t + 1)).unwrap_or(a);
         Some((a as f64 + (b as f64 - a as f64) * self.phase).round() as i16)
     }
     /// Copy what is in memory from `t` on, and return for how many samples there was any.
@@ -600,7 +617,8 @@ impl JitterBuffer {
     }
     /// Move the playout position past missing frames to the oldest buffered audio.
     fn skip_gap(&mut self) {
-        if let Some(t) = self.buffered().min()
+        let oldest = self.buffered().next();
+        if let Some(t) = oldest
             && t > self.head
         {
             self.head = t;
@@ -614,7 +632,7 @@ impl JitterBuffer {
         if self.held || depth == 0 {
             return false;
         }
-        let missing = self.buffered().min().is_some_and(|t| t > self.head);
+        let missing = self.buffered().next().is_some_and(|t| t > self.head);
         if missing && self.expected() {
             return false;
         }
@@ -700,7 +718,7 @@ impl JitterBuffer {
             level,
         };
         self.audio[idx].copy_from_slice(data);
-        if self.buffered().count() > CEILING_FRAMES {
+        if self.end - self.head > CEILING && self.buffered().count() > CEILING_FRAMES {
             self.drop_one();
         }
         self.received += 1;

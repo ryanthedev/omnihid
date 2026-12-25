@@ -82,6 +82,8 @@ pub struct Needs {
     /// By how much a packet came after newer ones.
     overtaken: Longest,
     now: u64,
+    /// See `target`.
+    target: usize,
 }
 impl Needs {
     pub fn new() -> Self {
@@ -99,6 +101,7 @@ impl Needs {
             short: Longest::default(),
             overtaken: Longest::default(),
             now: 0,
+            target: 0,
         }
     }
     /// Another route may take another way.
@@ -112,6 +115,7 @@ impl Needs {
         self.single = Longest::default();
         self.short = Longest::default();
         self.overtaken = Longest::default();
+        self.target = 0;
     }
     /// The packet for time `t` arrived at `us`, when the newest one was `overtaken` later.
     /// Returns whether it was so late that `target` has to deal with it.
@@ -150,14 +154,27 @@ impl Needs {
                 self.single.record(delay, us);
             }
         }
+        self.target = self.find_target();
         late >= MARGIN as f64
     }
     /// Losses return, so a frame more may help.
     pub fn suffer(&mut self, target: usize) {
         self.short.record(target, self.now);
+        self.target = self.find_target();
     }
     /// The target that lets all but a few percent of the packets be in time, or 0.
     pub fn target(&self) -> usize {
+        self.target
+    }
+    fn find_target(&self) -> usize {
+        self.usual().max(self.short.get()).min(MAX_TARGET)
+    }
+    /// What constant lateness needs, or 0.
+    fn usual(&self) -> usize {
+        let punctual: usize = self.counts[..MARGIN].iter().map(|n| usize::from(*n)).sum();
+        if PACKETS - punctual <= EXCEPTIONS {
+            return 0;
+        }
         let mut later = 0;
         let usual = (0..=LATEST).rev().find(|frames| {
             later += usize::from(self.counts[*frames]);
@@ -165,8 +182,7 @@ impl Needs {
         });
         // What the link did half a minute ago does not matter if it has recovered.
         let usual = usual.unwrap_or(0).min(self.latest.get());
-        let usual = if usual >= MARGIN { usual + MARGIN } else { 0 };
-        usual.max(self.short.get()).min(MAX_TARGET)
+        if usual >= MARGIN { usual + MARGIN } else { 0 }
     }
     /// How many newer frames may be there before a missing one is given up.
     pub fn patience(&self) -> usize {
