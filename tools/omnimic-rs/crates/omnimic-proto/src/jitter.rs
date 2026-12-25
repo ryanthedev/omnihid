@@ -3,15 +3,53 @@ use crate::packet::{LAN, OVERLAY};
 pub const FRAME: usize = 480;
 const F: u64 = FRAME as u64;
 const FADE: usize = 96;
+const FRAME_US: f64 = 10_000.;
+/// The most latency that is accepted, in frames. It leaves room above the largest target for
+/// the burst that ends a stall, and stays below the age at which a sink drops audio.
+pub const CEILING_FRAMES: usize = 24;
+const CEILING: u64 = CEILING_FRAMES as u64 * F;
 // One extra slot for partial consumption at the head.
-const SLOTS: usize = 13;
-const CEILING: u64 = 12 * F;
+const SLOTS: usize = CEILING_FRAMES + 1;
+/// The largest target, for a link that stalls.
+pub const MAX_TARGET: usize = 16;
+/// The largest target that mere jitter or losses justify.
+const MAX_JITTER_TARGET: usize = 8;
+/// Frames beyond the longest delay: a callback takes one at once, and may be late itself.
+const MARGIN: usize = 2;
+/// Callbacks after which playback starts with less than the target.
+const PATIENCE: usize = 12;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Silent,
     Prefill,
     Playing,
     Conceal,
+}
+/// Finds out how late each packet is, compared to the fastest one of the last 10 to 20 s.
+/// Sender and receiver need no common clock, and their drift does not matter for that long.
+#[derive(Default)]
+struct Transit {
+    /// The least transit time in the current and the previous period, in microseconds.
+    least: [Option<f64>; 2],
+    since: u64,
+    last: f64,
+}
+impl Transit {
+    const PERIOD_US: u64 = 10_000_000;
+    fn lateness(&mut self, t: u64, us: u64) -> f64 {
+        self.last = us as f64 - t as f64 / 0.048;
+        if us.saturating_sub(self.since) >= Self::PERIOD_US {
+            self.least = [None, self.least[0]];
+            self.since = us;
+        }
+        let least = self.least[0].map_or(self.last, |x| x.min(self.last));
+        self.least[0] = Some(least);
+        self.last - self.least[1].map_or(least, |x| x.min(least))
+    }
+    /// Take the last packet as punctual.
+    fn restart(&mut self) {
+        self.least = [Some(self.last), None];
+    }
 }
 struct Slot {
     start: Option<u64>,
@@ -33,6 +71,14 @@ pub struct JitterBuffer {
     filtered: f64,
     last_arrival: Option<(u64, u64)>,
     stable: usize,
+    transit: Transit,
+    /// Packets were later than any buffer could bridge. What piled up meanwhile is skipped
+    /// before playback goes on. The delay itself is no reason for a larger target.
+    outage: bool,
+    /// The target that late packets call for, or 0. Losses alone never raise it.
+    needed: usize,
+    /// Packets since the last callback.
+    fresh: usize,
     /// Concealing a hole that has audio queued beyond it: the timeline keeps moving instead
     /// of holding position to prefill.
     gliding: bool,
@@ -82,6 +128,10 @@ impl JitterBuffer {
             filtered: 0.,
             last_arrival: None,
             stable: 0,
+            transit: Transit::default(),
+            outage: false,
+            needed: 0,
+            fresh: 0,
             gliding: false,
             waited: 0,
             external_drift: false,
@@ -153,11 +203,18 @@ impl JitterBuffer {
         true
     }
     /// Discard everything buffered after media stopped arriving. The generation stays
-    /// valid, so newly arriving audio prefills and plays again.
+    /// valid, so newly arriving audio prefills and plays again. So does what is known about
+    /// the link, which matters most after such a pause.
     pub fn expire(&mut self) {
         // While silent, a frame may still be waiting for others to join it.
         if self.active && (self.state != State::Silent || self.last_arrival.is_some()) {
+            let target = self.target.max(self.initial);
+            let needed = self.needed;
+            let transit = std::mem::take(&mut self.transit);
             self.discard(State::Silent);
+            self.target = target;
+            self.needed = needed;
+            self.transit = transit;
         }
     }
     /// Continue from silence. For a caller that dropped the last rendered block unheard,
@@ -179,6 +236,10 @@ impl JitterBuffer {
         self.filtered = 0.;
         self.ppm = 0.;
         self.stable = 0;
+        self.transit = Transit::default();
+        self.outage = false;
+        self.needed = 0;
+        self.fresh = 0;
         self.gliding = false;
         self.waited = 0;
         self.target = self.initial;
@@ -188,7 +249,7 @@ impl JitterBuffer {
         self.blend = 0;
     }
     fn desired(&self) -> usize {
-        ((2. + self.jitter_us / 2500.).ceil() as usize).clamp(2, 8)
+        ((2. + self.jitter_us / 2500.).ceil() as usize).clamp(2, MAX_JITTER_TARGET)
     }
     fn observe(&mut self, t: u64, us: u64) {
         if let Some((prev, at)) = self.last_arrival {
@@ -197,10 +258,24 @@ impl JitterBuffer {
             self.jitter_us += (d.abs() - self.jitter_us) / 16.;
         }
         self.last_arrival = Some((t, us));
-        let want = self.desired();
-        if want >= self.target {
-            self.target = want;
+        self.want(self.desired());
+        self.learn(t, us);
+    }
+    fn want(&mut self, target: usize) {
+        if target >= self.target {
+            self.target = target;
             self.stable = 0;
+        }
+    }
+    /// Raise the target to what would have bridged the delay of this packet.
+    fn learn(&mut self, t: u64, us: u64) {
+        let late = self.transit.lateness(t, us) / FRAME_US;
+        if late > CEILING_FRAMES as f64 {
+            self.outage = true;
+        } else if late >= MARGIN as f64 && !self.outage {
+            let target = (late.ceil() as usize + MARGIN).min(MAX_TARGET);
+            self.needed = self.needed.max(target);
+            self.want(target);
         }
     }
     fn index(t: u64) -> usize {
@@ -243,7 +318,13 @@ impl JitterBuffer {
         self.stable = 0;
         self.waited = 0;
         self.underruns += 1;
-        self.target = (self.target + 1).min(8);
+        self.target = self.target.max((self.target + 1).min(MAX_JITTER_TARGET));
+    }
+    /// Whether playback runs so far ahead of what late packets need that the frame missing
+    /// now is probably still on its way. Then it is better to wait for the target once than
+    /// to lose every such frame: drift correction alone would take minutes to get there.
+    fn too_early(&self) -> bool {
+        self.span() + MARGIN as u64 * F <= self.needed as u64 * F
     }
     /// Move the playout position past missing frames to the oldest buffered audio.
     fn skip_gap(&mut self) {
@@ -293,10 +374,31 @@ impl JitterBuffer {
         self.gliding = false;
     }
     /// Playback may start once the target is really buffered. Under sustained loss that can
-    /// never happen, so the wait is also bounded by the latency ceiling.
+    /// never happen, so the wait is also bounded. After an outage it first lets everything
+    /// that piled up arrive.
     fn ready(&self) -> bool {
         let depth = self.depth_samples();
-        depth >= self.target as u64 * F || (depth > 0 && self.waited * F >= CEILING)
+        let patient = self.waited < self.target.max(PATIENCE) as u64;
+        if patient && self.outage && self.fresh > 1 {
+            return false;
+        }
+        depth >= self.target as u64 * F || (depth > 0 && !patient)
+    }
+    /// After an outage, skip what piled up beyond the target. None of it was due yet, so this
+    /// only makes the silence longer in the recording, and not the delay from now on.
+    fn catch_up(&mut self) {
+        self.outage = false;
+        self.transit.restart();
+        let landing = self.end.saturating_sub(self.target as u64 * F);
+        let before = self.depth_samples();
+        if let Some(t) = self.buffered().filter(|t| *t <= landing).max() {
+            self.head = t;
+            self.phase = 0.;
+        }
+        self.commit_discarded();
+        if self.depth_samples() < before {
+            self.overflows += 1;
+        }
     }
     /// Accept authenticated audio from either path. Arrival time is monotonic microseconds.
     pub fn push(&mut self, g: u32, t: u64, data: &[i16; FRAME], us: u64) -> bool {
@@ -323,6 +425,10 @@ impl JitterBuffer {
         if t < self.head {
             if t < self.committed || self.end.saturating_sub(t) > CEILING {
                 self.late += 1;
+                // Its slot was not reused yet, so it is no duplicate of a played frame.
+                if self.end.saturating_sub(t) <= CEILING {
+                    self.learn(t, us);
+                }
                 return false;
             }
             self.head = t;
@@ -350,6 +456,7 @@ impl JitterBuffer {
             }
         }
         self.received += 1;
+        self.fresh += 1;
         true
     }
     /// `x` crossfaded with the fade source at position `i`.
@@ -369,11 +476,15 @@ impl JitterBuffer {
     /// Render one 10 ms callback. No heap operations or synchronization.
     pub fn render(&mut self, out: &mut [i16; FRAME]) {
         if self.active && self.state != State::Playing && !self.gliding && self.ready() {
+            if self.outage {
+                self.catch_up();
+            }
             self.skip_gap();
             self.state = State::Playing;
             self.waited = 0;
             self.arm_fade();
         }
+        self.fresh = 0;
         if self.state == State::Playing {
             self.control();
         } else if !self.gliding {
@@ -402,7 +513,7 @@ impl JitterBuffer {
             } else if due.is_none() {
                 if self.state == State::Playing {
                     self.conceal();
-                    self.gliding = self.depth_samples() > 0;
+                    self.gliding = self.depth_samples() > 0 && !self.too_early();
                     self.arm_fade();
                 }
                 self.concealed_samples += 1;
@@ -420,10 +531,16 @@ impl JitterBuffer {
     }
     /// Per-callback target decay and drift correction, frozen outside Playing.
     fn control(&mut self) {
+        if self.outage {
+            // The timeline moved on by itself, so nothing piled up.
+            self.outage = false;
+            self.transit.restart();
+        }
         if self.desired() < self.target {
             self.stable += 1;
             if self.stable >= 1000 {
                 self.target -= 1;
+                self.needed = self.needed.min(self.target);
                 self.stable = 0;
             }
         }

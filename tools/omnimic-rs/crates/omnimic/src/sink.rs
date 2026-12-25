@@ -341,7 +341,9 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 const CONFIG_WAIT: Duration = Duration::from_secs(30);
 const RENDER_WAIT: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_millis(1000);
-const RING: usize = 64;
+/// Frames between the receiver and the callback. All that piles up in a stall of two seconds
+/// must fit: if the newest frames were lost here, a second gap would follow the first.
+const RING: usize = 256;
 
 pub struct Options {
     pub lock_path: PathBuf,
@@ -1727,6 +1729,43 @@ mod tests {
         }
         let heard = play(&mut playout, 4);
         assert!(heard.iter().any(|x| (x - 0.25).abs() < 1e-3));
+    }
+    /// Media stops for a second and then arrives at once, twice. Each time playback goes on
+    /// after one gap, without a growing delay and without the audio that expired.
+    #[test]
+    fn a_long_stall_costs_one_gap() {
+        let (mut ring, mut playout, shared) = playout();
+        shared.raise(2, true);
+        let callback_us = 512 * 1_000_000 / 48_000;
+        let (mut next, mut heard) = (1, vec![]);
+        for tick in 1..1500 {
+            let now = tick * callback_us;
+            let within = |length: u64| {
+                [3_000_000, 9_000_000]
+                    .iter()
+                    .any(|from| (*from..from + length).contains(&now))
+            };
+            let stalled = within(1_000_000);
+            while !stalled && next * 10_000 <= now {
+                let mut p = packet(2, next, 8192);
+                // The burst was read when the link came back.
+                if now - p.read_us > 100_000 {
+                    p.arrival_us = now;
+                    p.read_us = now;
+                }
+                ring.push(p).ok().unwrap();
+                next += 1;
+            }
+            let out = callback(&mut playout, callback_us);
+            heard.push(out.iter().any(|x| *x != 0.));
+            assert!(playout.buffer.depth_samples() <= 11 * 480 || within(1_100_000));
+        }
+        assert_eq!(playout.buffer.underruns, 2);
+        // Silent until the first start, and then for the two stalls alone.
+        let silences = heard.windows(2).filter(|w| w[0] && !w[1]).count();
+        assert_eq!(silences, 2);
+        let silent = heard.iter().filter(|x| !**x).count() as u64 * callback_us;
+        assert!((1_900_000..2_400_000).contains(&silent), "{silent}");
     }
     #[test]
     fn fences_only_advance() {
