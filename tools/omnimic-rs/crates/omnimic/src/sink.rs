@@ -1806,6 +1806,40 @@ mod tests {
         assert_eq!(playout.buffer.state(), jitter::State::Silent);
         assert_eq!(playout.buffer.depth_samples(), 0);
     }
+    /// A voice in frame `n`.
+    fn voice(route_gen: u32, n: u64) -> Packet {
+        let sample = |i| (((n * 480 + i as u64) as f64 * 0.03).sin() * 8000.) as i16;
+        Packet {
+            samples: std::array::from_fn(sample),
+            ..packet(route_gen, n, 0)
+        }
+    }
+    /// The Studio lets another Mac play once the lease is over, whether this one still holds
+    /// audio or continues the end of it.
+    #[test]
+    fn nothing_sounds_after_the_lease_without_new_audio() {
+        for frames in (3..60).chain([200]) {
+            let (mut ring, mut playout, shared) = playout();
+            shared.raise(3, true);
+            for n in 0..frames {
+                let mut packet = voice(3, n);
+                (packet.arrival_us, packet.read_us) = (1, 1);
+                ring.push(packet).ok().unwrap();
+            }
+            let mut heard = false;
+            for now in (10_000..1_500_000).step_by(10_000) {
+                let mut out = [0.; BLOCK];
+                playout.pull_at(now, false, &mut out);
+                let loud = out.iter().any(|x| *x != 0.);
+                heard |= loud;
+                // The last sample of this callback is heard 10 ms later.
+                let lease_us = crate::transport::SILENCE_LEASE_MS * 1000;
+                assert!(!loud || now + 10_000 < lease_us, "{frames} frames at {now}");
+            }
+            assert!(heard);
+            assert!(frames < 200 || playout.buffer.depth_samples() > 0);
+        }
+    }
     /// A punctual fence releases the last level without a click and plays nothing newer.
     #[test]
     fn a_fence_drops_the_block_in_progress() {

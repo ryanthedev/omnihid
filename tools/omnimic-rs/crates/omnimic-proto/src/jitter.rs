@@ -745,6 +745,11 @@ impl JitterBuffer {
             if self.state == State::Playing {
                 self.conceal();
             }
+            // Another Mac may play soon, so nothing goes on here for longer than this fade.
+            if self.voice.period > 0 {
+                self.arm_crossfade(WINDOW, |b, _| Some(b.voice.next()));
+                self.voice.period = 0;
+            }
             self.gliding = false;
             self.delay = 0;
         }
