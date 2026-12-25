@@ -47,6 +47,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod cost;
 pub mod replay;
 
 pub const AUTO_DEVICE: &str = "auto";

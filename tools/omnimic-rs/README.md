@@ -378,8 +378,9 @@ percentiles of round trip, jitter and loss for each remote, and exits with 1 if 
 answered.
 
 `omnimic bench --offline` needs no router. It prints the time to process a 10 ms frame and the
-number of heap calls while doing so, and exits with 1 unless that is 0. `--denoiser` chooses
-another denoiser than the config's. Use a release build.
+number of heap calls while doing so, then the same for the slowest render callback of a sink when
+two seconds of audio are waiting. It exits with 1 unless there are no heap calls. `--denoiser`
+chooses another denoiser than the config's. Use a release build.
 
 ## Config
 

@@ -2,6 +2,7 @@
 use omnimic::{
     alloc_count::{Counting, heap_calls},
     losses::{Count, Losses, Peak},
+    sink::cost,
 };
 
 #[global_allocator]
@@ -20,4 +21,27 @@ fn counting_losses_never_touches_the_heap() {
         }
     });
     assert_eq!(calls, Some(0));
+}
+/// With a full backlog, while catching up, in gaps, and after a sleep and a new route.
+#[test]
+fn playback_never_touches_the_heap_and_is_quick() {
+    let cost = cost::measure();
+    assert_eq!(cost.heap_calls, Some(0));
+    for samples in [
+        cost.caught_up_samples,
+        cost.discarded_samples,
+        cost.concealed_samples,
+    ] {
+        assert!(samples > 0);
+    }
+    println!(
+        "slowest of {} callbacks: {:.0} us",
+        cost.callbacks, cost.worst_us
+    );
+    // A device wants its samples every 5 to 11 ms.
+    assert!(
+        cfg!(debug_assertions) || cost.worst_us < 1000.,
+        "{:.0} us",
+        cost.worst_us
+    );
 }

@@ -445,7 +445,19 @@ fn bench(
             Some(calls) => writeln!(out, "heap calls {calls}")?,
             None => writeln!(out, "heap calls were not counted")?,
         }
-        return Ok(result.heap_calls == Some(0) && result.missed_deadlines == 0 && !result.faulted);
+        let playback = sink::cost::measure();
+        let calls = playback.heap_calls;
+        writeln!(
+            out,
+            "playback with {} ms waiting: slowest callback {:.0} us, heap calls {}",
+            omnimic::proto::jitter::CEILING_FRAMES * 10,
+            playback.worst_us,
+            calls.map_or("not counted".into(), |n| n.to_string()),
+        )?;
+        return Ok(calls == Some(0)
+            && result.heap_calls == Some(0)
+            && result.missed_deadlines == 0
+            && !result.faulted);
     }
     let remotes = bench::live(&layout.socket(), Duration::from_secs(duration))?;
     for (name, quality) in &remotes {
