@@ -1840,6 +1840,207 @@ mod tests {
             assert!(frames < 200 || playout.buffer.depth_samples() > 0);
         }
     }
+    /// Where up to two seconds of speech may wait.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Backlog {
+        /// Between the receiver and the callback.
+        Ring,
+        /// In the jitter buffer, which has not played any of it yet.
+        Buffer,
+        /// There too, while a crossfade that leaves out a period is in progress.
+        CatchingUp,
+        /// There too, but the link stalled again and the sink is silent until more arrives.
+        Held,
+        /// Nothing is left, and the end of the voice is being continued.
+        Concealed,
+    }
+    impl Backlog {
+        const ALL: [Self; 5] = [
+            Self::Ring,
+            Self::Buffer,
+            Self::CatchingUp,
+            Self::Held,
+            Self::Concealed,
+        ];
+        /// A playout of generation 3 in this state, with callbacks of one block, and the clock.
+        fn playout(self) -> (Producer<Packet>, Playout, Arc<Shared>) {
+            let (mut ring, mut playout, shared) = playout();
+            let clock = playout.clock.clone();
+            clock.advance_ns(1_000_000_000);
+            let mut receive = |n: std::ops::Range<u64>| {
+                for n in n {
+                    let mut packet = voice(3, n);
+                    packet.arrival_us = age_clock_us(&clock);
+                    packet.read_us = packet.arrival_us;
+                    ring.push(packet).ok().unwrap();
+                }
+            };
+            shared.raise(3, true);
+            for n in 0..10 {
+                receive(n..n + 1);
+                pull(&mut playout);
+            }
+            if self == Self::Concealed {
+                while playout.buffer.state() == jitter::State::Playing {
+                    pull(&mut playout);
+                }
+                assert!(pull(&mut playout).iter().any(|x| *x != 0.));
+                return (ring, playout, shared);
+            }
+            receive(10..210);
+            if self == Self::Ring {
+                assert_eq!(playout.packets.slots(), 200);
+                return (ring, playout, shared);
+            }
+            pull(&mut playout);
+            assert!(playout.buffer.depth_samples() > 195 * 480);
+            let before = playout.buffer.caught_up_samples;
+            match self {
+                Self::CatchingUp => {
+                    while playout.buffer.caught_up_samples == before {
+                        pull(&mut playout);
+                    }
+                }
+                Self::Held => {
+                    while playout.buffer.state() == jitter::State::Playing {
+                        pull(&mut playout);
+                    }
+                }
+                _ => {}
+            }
+            assert!(playout.buffer.depth_samples() > 100 * 480);
+            (ring, playout, shared)
+        }
+    }
+    /// A callback 10 ms after the previous one.
+    fn pull(playout: &mut Playout) -> [f32; BLOCK] {
+        playout.clock.advance_ns(10_000_000);
+        let mut out = [0.; BLOCK];
+        playout.pull_now(&mut out);
+        out
+    }
+    /// The next callbacks play none of the old audio: at most the last level falls to zero.
+    #[track_caller]
+    fn assert_discarded(playout: &mut Playout, case: &str) {
+        let mut level = playout.emitted.abs();
+        let first = pull(playout);
+        for y in &first[..RELEASE] {
+            assert!(y.abs() <= level, "{case}: played old audio");
+            level = y.abs();
+        }
+        assert_eq!(first[RELEASE..], [0.; BLOCK - RELEASE], "{case}");
+        assert_eq!(playout.buffer.depth_samples(), 0, "{case}");
+        assert_eq!(playout.packets.slots(), 0, "{case}");
+        for _ in 0..250 {
+            assert_eq!(pull(playout), [0.; BLOCK], "{case}");
+        }
+    }
+    /// A mute and a route that moves away are a silent generation. So is what ends a route
+    /// whose own fence was lost.
+    #[test]
+    fn a_fence_discards_every_backlog_at_once() {
+        for backlog in Backlog::ALL {
+            for (generation, late) in [(3, 3), (4, 3), (9, 4)] {
+                let case = format!("{backlog:?}, silent generation {generation}");
+                let (mut ring, mut playout, shared) = backlog.playout();
+                shared.raise(generation, false);
+                // The link still delivers what was on its way.
+                let mut packet = voice(late, 211);
+                packet.arrival_us = age_clock_us(&playout.clock);
+                ring.push(packet).ok().unwrap();
+                let discarded = playout.buffer.discarded_samples;
+                assert_discarded(&mut playout, &case);
+                let rendered = shared.rendered.load(Ordering::Relaxed);
+                assert_eq!(unpack(rendered), (generation, 0), "{case}");
+                // This is no loss.
+                assert_eq!(playout.buffer.discarded_samples, discarded, "{case}");
+            }
+        }
+    }
+    /// The same for a sleep, after which nobody can tell whether the route is still open.
+    #[test]
+    fn a_sleep_discards_every_backlog_at_once() {
+        for backlog in Backlog::ALL {
+            let (_ring, mut playout, _) = backlog.playout();
+            playout.clock.sleep_ns(SHORT_NS);
+            // Not even the last level is repeated.
+            playout.emitted = 0.;
+            assert_discarded(&mut playout, &format!("{backlog:?}"));
+        }
+    }
+    /// A new route plays only its own audio, whether or not its fence arrives.
+    #[test]
+    fn a_new_generation_plays_nothing_of_a_backlog() {
+        for backlog in Backlog::ALL {
+            for fenced in [true, false] {
+                let case = format!("{backlog:?}, fenced {fenced}");
+                let (mut ring, mut playout, shared) = backlog.playout();
+                if fenced {
+                    shared.raise(5, true);
+                }
+                let level = playout.emitted.abs();
+                let mut heard = vec![];
+                for n in 300..320 {
+                    let mut packet = packet(5, n, -8192);
+                    packet.arrival_us = age_clock_us(&playout.clock);
+                    packet.read_us = packet.arrival_us;
+                    ring.push(packet).ok().unwrap();
+                    heard.extend(pull(&mut playout));
+                }
+                assert!(heard[..RELEASE].iter().all(|x| x.abs() <= level), "{case}");
+                // The fade from silence to the new level, and that level.
+                let new = heard[RELEASE..].windows(2);
+                assert!(new.clone().all(|w| w[1] <= w[0] + 1e-3), "{case}");
+                assert!((heard.last().unwrap() + 0.25).abs() < 1e-3, "{case}");
+            }
+        }
+    }
+    /// Two frames of a new route are played, and then it stalls. What continues them is made
+    /// from up to three frames, and may contain none of the old route.
+    #[test]
+    fn a_new_generation_is_never_continued_with_a_backlog() {
+        for backlog in Backlog::ALL {
+            let (mut ring, mut playout, shared) = backlog.playout();
+            shared.raise(5, true);
+            // Noise resembles nothing, so as much as possible is repeated. It is much quieter
+            // than the old route.
+            let mut random = 1_u32;
+            for n in 210..212 {
+                let mut packet = voice(5, n);
+                for x in &mut packet.samples {
+                    random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    *x = (random >> 16) as i16 / 64;
+                }
+                packet.arrival_us = age_clock_us(&playout.clock);
+                packet.read_us = packet.arrival_us;
+                ring.push(packet).ok().unwrap();
+            }
+            let heard: Vec<_> = (0..40).flat_map(|_| pull(&mut playout)).collect();
+            assert!(playout.buffer.concealed_samples > 0);
+            let most = heard[RELEASE..].iter().fold(0_f32, |a, x| a.max(x.abs()));
+            assert!((0.01..0.02).contains(&most), "{backlog:?}: {most}");
+        }
+    }
+    /// A reconnect starts another sink with another key. What still arrives for the old one
+    /// means nothing to it.
+    #[test]
+    fn a_new_connection_plays_nothing_of_a_backlog() {
+        let mut old = Rig::playing();
+        let secret = crate::proto::crypto::Secret::new([6; 32]);
+        let mut new = Rig::new();
+        new.receiving.sessions = Sessions::new(Session::new(&secret, 10, false, now_ms()));
+        new.receiving.shared.raise(1, true);
+        std::mem::swap(&mut new.studio, &mut old.studio);
+        new.clock.advance_ns(10_000_000);
+        new.drain(10..210, 8192);
+        assert_eq!(new.playout.packets.slots(), 0);
+        for _ in 0..250 {
+            new.clock.advance_ns(10_000_000);
+            assert!(new.silent(), "played old audio");
+        }
+        new.studio = Session::new(&secret, 10, true, now_ms());
+        new.assert_only_new_audio_plays();
+    }
     /// A punctual fence releases the last level without a click and plays nothing newer.
     #[test]
     fn a_fence_drops_the_block_in_progress() {
