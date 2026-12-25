@@ -20,12 +20,14 @@
 #define HID_MOD_RIGHT_SHIFT (1 << 5)
 #define HID_MOD_RIGHT_ALT   (1 << 6)
 #define HID_MOD_RIGHT_GUI   (1 << 7)
+#define HID_MOD_ANY_SHIFT   (HID_MOD_LEFT_SHIFT | HID_MOD_RIGHT_SHIFT)
 
-/* ---------- HID usage codes for target switching ---------- */
+/* ---------- HID usage codes for target switching and mic chords ---------- */
 #define HID_KEY_1   0x1E
 #define HID_KEY_2   0x1F
 #define HID_KEY_3   0x20
 #define HID_KEY_4   0x21
+#define HID_KEY_M   0x10
 
 /* ---------- HID usage codes for settings mode ---------- */
 #define HID_KEY_0      0x27

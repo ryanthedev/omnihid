@@ -2,6 +2,7 @@ idf_component_register(
     SRCS "main.c"
           "core/target_switcher.c"
           "core/hid_bridge.c"
+          "core/mic_chords.c"
           "core/mouse_settings.c"
           "core/settings_mode.c"
           "core/scroll_filter.c"

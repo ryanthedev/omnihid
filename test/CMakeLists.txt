@@ -17,6 +17,7 @@ set(MOCKS_DIR "${CMAKE_SOURCE_DIR}/mocks")
 set(CORE_SOURCES
     "${MAIN_DIR}/core/target_switcher.c"
     "${MAIN_DIR}/core/hid_bridge.c"
+    "${MAIN_DIR}/core/mic_chords.c"
     "${MAIN_DIR}/core/mouse_settings.c"
     "${MAIN_DIR}/core/settings_mode.c"
     "${MAIN_DIR}/core/scroll_filter.c"
@@ -43,6 +44,15 @@ add_executable(test_hid_bridge
 target_include_directories(test_hid_bridge PRIVATE ${CORE_INCLUDES})
 target_compile_options(test_hid_bridge PRIVATE -pedantic)
 target_link_libraries(test_hid_bridge PRIVATE unity)
+
+# test_mic_chords: OmniMic chords, driven through the bridge (pure C).
+add_executable(test_mic_chords
+    test_mic_chords.c
+    ${CORE_SOURCES}
+)
+target_include_directories(test_mic_chords PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_mic_chords PRIVATE -pedantic)
+target_link_libraries(test_mic_chords PRIVATE unity)
 
 # test_settings: sensitivity dial + settings-mode keyboard layer (pure C).
 add_executable(test_settings
@@ -114,10 +124,11 @@ add_custom_target(run_tests
     COMMAND test_settings
     COMMAND test_scroll_filter
     COMMAND test_hid_bridge
+    COMMAND test_mic_chords
     COMMAND test_ble_hid_adapter
     COMMAND test_nvs_bond_manager
     COMMAND test_usb_recovery
     COMMAND test_hid_desc_filter
-    DEPENDS test_vial_rgb test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter
+    DEPENDS test_vial_rgb test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_mic_chords test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter
     COMMENT "Running all omnihid tests"
 )

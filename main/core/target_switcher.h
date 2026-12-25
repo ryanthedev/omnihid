@@ -32,7 +32,8 @@ void target_switcher_init(uint8_t initial_target, target_switch_cb_t on_switch,
                           void *ctx);
 
 /*
- * Check a keyboard report for LAlt+1-4 combo.
+ * Check a keyboard report for LAlt+1-4 combo. With either Shift held it is not a
+ * combo: LAlt+Shift+1-4 belongs to mic_chords.
  *
  * Returns true if the report was consumed (it was a switch combo).
  * Returns false if the report should be forwarded normally.

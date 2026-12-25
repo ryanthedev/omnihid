@@ -325,14 +325,27 @@ void test_DW_1_5_callback_receives_correct_targets(void)
     TEST_ASSERT_EQUAL(1, rec.last_new);
 }
 
-void test_DW_1_5_ralt_plus_other_modifiers_with_fkey(void)
+void test_DW_1_5_lalt_plus_ctrl_with_digit_switches(void)
 {
     target_switcher_init(0, NULL, NULL);
-    /* RAlt + LShift + F2 -- RAlt is set, so combo should trigger */
+    /* LAlt + LCtrl + 2 -- modifiers other than Shift do not matter */
     hid_keyboard_report_t r = make_report_1(
-        HID_MOD_LEFT_ALT | HID_MOD_LEFT_SHIFT, HID_KEY_2);
+        HID_MOD_LEFT_ALT | HID_MOD_LEFT_CTRL, HID_KEY_2);
     TEST_ASSERT_TRUE(target_switcher_check_and_consume(&r));
     TEST_ASSERT_EQUAL(1, target_switcher_get_active());
+}
+
+void test_lalt_shift_digit_does_not_switch(void)
+{
+    /* LAlt+Shift+1-4 belongs to mic_chords */
+    const uint8_t shifts[] = { HID_MOD_LEFT_SHIFT, HID_MOD_RIGHT_SHIFT };
+    for (size_t s = 0; s < sizeof(shifts); s++) {
+        target_switcher_init(0, NULL, NULL);
+        hid_keyboard_report_t r = make_report_1(
+            HID_MOD_LEFT_ALT | shifts[s], HID_KEY_2);
+        TEST_ASSERT_FALSE(target_switcher_check_and_consume(&r));
+        TEST_ASSERT_EQUAL(0, target_switcher_get_active());
+    }
 }
 
 void test_DW_1_5_fkey_in_later_slot(void)
@@ -390,7 +403,8 @@ int main(void)
     RUN_TEST(test_DW_1_5_switch_to_same_target);
     RUN_TEST(test_DW_1_5_empty_report_forwards);
     RUN_TEST(test_DW_1_5_callback_receives_correct_targets);
-    RUN_TEST(test_DW_1_5_ralt_plus_other_modifiers_with_fkey);
+    RUN_TEST(test_DW_1_5_lalt_plus_ctrl_with_digit_switches);
+    RUN_TEST(test_lalt_shift_digit_does_not_switch);
     RUN_TEST(test_DW_1_5_fkey_in_later_slot);
     RUN_TEST(test_DW_1_5_null_callback_no_crash);
 
