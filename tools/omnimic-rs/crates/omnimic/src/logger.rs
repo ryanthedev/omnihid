@@ -8,10 +8,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-fn timestamp() -> io::Result<String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
+pub(crate) fn timestamp(at: SystemTime) -> io::Result<String> {
+    let now = at.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
     let seconds = libc::time_t::try_from(now.as_secs()).map_err(io::Error::other)?;
     let mut tm = std::mem::MaybeUninit::uninit();
     // SAFETY: gmtime_r initializes the caller-owned tm on success. Both pointers live through the call.
@@ -85,7 +83,11 @@ impl Logger {
         path.into()
     }
     fn append(&self, message: &str) -> io::Result<()> {
-        let line = format!("{} {}\n", timestamp()?, message.escape_debug());
+        let line = format!(
+            "{} {}\n",
+            timestamp(SystemTime::now())?,
+            message.escape_debug()
+        );
         let size = u64::try_from(line.len()).unwrap();
         if size > self.settings.max_bytes {
             return Err(io::Error::new(

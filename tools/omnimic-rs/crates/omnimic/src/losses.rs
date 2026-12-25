@@ -1,11 +1,15 @@
 //! Where audio got lost or late on its way to one receiver. Real-time threads write these
-//! counters, so nothing here allocates or locks.
+//! counters, so counting neither allocates nor locks.
+use crate::dropouts::Recent;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Totals that only grow, also when a remote reconnects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Count {
+    /// Frames that the denoiser finished too late, once the route had settled.
+    DenoiserMisses,
+    DenoiserRestarts,
     /// Frames for which the microphone delivered nothing.
     MicGaps,
     /// Frames that a connected receiver was too slow to take from the DSP thread.
@@ -74,9 +78,59 @@ impl Totals {
     pub fn concealed_ms(&self) -> u64 {
         self.count(Count::ConcealedSamples) / 48
     }
+    /// Whether no receiver lost anything that it should have heard.
+    pub fn is_quiet(&self) -> bool {
+        self.counts
+            .iter()
+            .enumerate()
+            .all(|(i, n)| *n == 0 || i == Count::OfflineDrops as usize)
+    }
+    fn sender_text(&self) -> String {
+        format!(
+            "denoiser missed {} restarts {}, mic gaps {}, ring drops {}",
+            self.count(Count::DenoiserMisses),
+            self.count(Count::DenoiserRestarts),
+            self.count(Count::MicGaps),
+            self.count(Count::RingDrops),
+        )
+    }
+    pub fn local_text(&self) -> String {
+        format!(
+            "{}, queue trims {}, underruns {}",
+            self.sender_text(),
+            self.count(Count::LocalTrims),
+            self.count(Count::LocalUnderruns),
+        )
+    }
+    pub fn remote_text(&self) -> String {
+        let n = |count| self.count(count);
+        format!(
+            "{}, late sends {} (max {:.1} ms), longest send pause {:.1} ms, send errors {}, \
+             unsent {}, stale {}, held back {}; sink underruns {}, concealed {} ms, \
+             overflows {}, late {}, lost {}, longest arrival gap {:.1} ms, \
+             longest sink pause {:.1} ms",
+            self.sender_text(),
+            n(Count::LateSends),
+            self.ms(Peak::Lateness),
+            self.ms(Peak::SendGap),
+            n(Count::SendErrors),
+            n(Count::Unsent),
+            n(Count::StaleDrops),
+            n(Count::RouteDrops),
+            n(Count::Underruns),
+            self.concealed_ms(),
+            n(Count::Overflows),
+            n(Count::Late),
+            n(Count::Lost),
+            self.ms(Peak::ArrivalGap),
+            self.ms(Peak::SinkPause),
+        )
+    }
     pub fn remote_json(&self) -> Value {
         let n = |count| self.count(count);
         json!({
+            "denoiser_missed": n(Count::DenoiserMisses),
+            "denoiser_restarts": n(Count::DenoiserRestarts),
             "mic_gaps": n(Count::MicGaps),
             "ring_drops": n(Count::RingDrops),
             "offline_drops": n(Count::OfflineDrops),
@@ -99,6 +153,8 @@ impl Totals {
     pub fn local_json(&self) -> Value {
         let n = |count| self.count(count);
         json!({
+            "denoiser_missed": n(Count::DenoiserMisses),
+            "denoiser_restarts": n(Count::DenoiserRestarts),
             "mic_gaps": n(Count::MicGaps),
             "ring_drops": n(Count::RingDrops),
             "offline_drops": n(Count::OfflineDrops),
@@ -115,6 +171,8 @@ pub struct Losses {
     counts: [AtomicU64; COUNTS],
     /// Since the start, and since the last [`Losses::interval`].
     peaks: [[AtomicU64; 2]; PEAKS],
+    /// Not for real-time threads.
+    pub recent: Recent,
 }
 impl Losses {
     pub fn add(&self, count: Count, n: u64) {

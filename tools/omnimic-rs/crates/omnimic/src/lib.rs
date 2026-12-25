@@ -6,6 +6,7 @@ pub mod deploy;
 pub mod devices;
 pub mod diag;
 pub mod driver;
+pub mod dropouts;
 pub mod install;
 pub mod log_tail;
 pub mod logger;

@@ -227,6 +227,7 @@ impl Control {
         "denoiser_worker_restarts":dsp.denoiser_worker_restarts,
         "denoiser_fault":dsp.denoiser_fault,
         "local_dropouts":self.live.as_ref().map(|l| l.local_dropouts_json()),
+        "local_recent_dropouts":self.live.as_ref().map(|l| l.local_recent_dropouts_json()),
         "capture":capture,
         "remotes":remotes
         })

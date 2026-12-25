@@ -164,7 +164,7 @@ pub struct Remote {
     round_trips: Mutex<[RoundTrips; 2]>,
     meter_wanted: AtomicU32,
     energy: Mutex<Option<Energy>>,
-    pub losses: Losses,
+    pub losses: Arc<Losses>,
 }
 impl Remote {
     pub fn new(name: String, slot: u8) -> Self {
@@ -177,7 +177,7 @@ impl Remote {
             round_trips: Mutex::default(),
             meter_wanted: AtomicU32::new(0),
             energy: Mutex::default(),
-            losses: Losses::default(),
+            losses: Arc::default(),
         }
     }
     /// LAN, then overlay.
@@ -225,7 +225,7 @@ pub struct LocalHandoff {
     exclusive: bool,
     silent_gen: AtomicU32,
     last_audio_ms: AtomicU64,
-    pub losses: Losses,
+    pub losses: Arc<Losses>,
 }
 impl LocalHandoff {
     pub fn new(exclusive: bool) -> Self {
@@ -233,7 +233,7 @@ impl LocalHandoff {
             exclusive,
             silent_gen: AtomicU32::new(0),
             last_audio_ms: AtomicU64::new(0),
-            losses: Losses::default(),
+            losses: Arc::default(),
         }
     }
     pub fn note_audio(&self, now_ms: u64) {

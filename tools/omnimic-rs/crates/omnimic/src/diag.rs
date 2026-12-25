@@ -408,6 +408,53 @@ fn path_check(config: &Config, name: &str, status: Option<&Value>) -> Check {
         Check::ok(title, detail)
     }
 }
+/// What the last hour's dropouts of one receiver point to. `recent` comes from `status`.
+fn dropout_check(name: &str, recent: &Value) -> Option<Check> {
+    let title = format!("{name} dropouts");
+    let n = |key: &str| recent[key].as_u64().unwrap_or(0);
+    // Absent if the router is of an older build, which the version check reports.
+    let intervals = recent["intervals"].as_u64()?;
+    if intervals == 0 {
+        return Some(Check::ok(title, "none in the last hour"));
+    }
+    let detail = format!(
+        "in {intervals} intervals of 10 s during the last hour, the last one {} s ago, {} ms \
+         concealed. They point to: sender {}, link {}, sink {}, unclear {}",
+        n("last_s_ago"),
+        n("concealed_ms"),
+        n("sender"),
+        n("link"),
+        n("sink"),
+        n("unclear"),
+    );
+    let advice = [
+        (
+            "sender",
+            "on this Mac: compare the load in the dropouts lines of omnimic logs, and try \
+             omnimic denoiser rnnoise if the denoiser missed deadlines",
+        ),
+        (
+            "link",
+            "the network: run omnimic bench, then compare Wi-Fi with a cable",
+        ),
+        (
+            "sink",
+            "the remote Mac: look for what keeps it busy while audio drops out",
+        ),
+        (
+            "unclear",
+            "the dropouts lines of omnimic logs, which have every counter",
+        ),
+    ];
+    // The most frequent first.
+    let mut advice: Vec<_> = advice.into_iter().filter(|(key, _)| n(key) > 0).collect();
+    advice.sort_by_key(|(key, _)| std::cmp::Reverse(n(key)));
+    let next: Vec<_> = advice
+        .iter()
+        .map(|(key, what)| format!("({key}) check {what}"))
+        .collect();
+    Some(Check::warn(title, detail, next.join("; ")))
+}
 /// Run every check. `running` is this executable and `own` is its microphone access.
 pub fn diagnose(ops: &Ops<'_>, running: &Path, own: MicAuthorization) -> Vec<Check> {
     let mut checks = Vec::new();
@@ -469,6 +516,11 @@ pub fn diagnose(ops: &Ops<'_>, running: &Path, own: MicAuthorization) -> Vec<Che
     };
     checks.push(dsp_budget_check(&config, status.as_ref()));
     checks.push(studio_virtual_mic_check(&config, status.as_ref()));
+    checks.extend(
+        status
+            .as_ref()
+            .and_then(|s| dropout_check("studio virtual mic", &s["local_recent_dropouts"])),
+    );
     checks.push(serial_log_check(Path::new(&config.log_path)));
     if let Some(error) = status.as_ref().and_then(|s| s["slot_log_error"].as_str()) {
         checks.push(Check::fail(
@@ -497,6 +549,9 @@ pub fn diagnose(ops: &Ops<'_>, running: &Path, own: MicAuthorization) -> Vec<Che
                 scope.spawn(move || {
                     let mut checks = remote_checks(ops, config, alias, version);
                     checks.push(path_check(config, name, status));
+                    checks.extend(status.and_then(|s| {
+                        dropout_check(name, &s["remotes"][name.as_str()]["recent_dropouts"])
+                    }));
                     checks
                 })
             })
@@ -523,6 +578,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn dropouts_are_reported_by_origin_with_advice() {
+        assert!(dropout_check("ska", &Value::Null).is_none());
+        let quiet = json!({"intervals": 0, "last_s_ago": null});
+        assert_eq!(dropout_check("ska", &quiet).unwrap().verdict, Verdict::Ok);
+        let recent = json!({"intervals": 5, "concealed_ms": 700, "last_s_ago": 42,
+            "sender": 1, "link": 4, "sink": 0, "unclear": 0});
+        let check = dropout_check("ska", &recent).unwrap();
+        assert_eq!(check.verdict, Verdict::Warn);
+        assert!(check.detail.contains("sender 1, link 4"), "{check}");
+        let next = check.next.unwrap();
+        assert!(
+            next.starts_with("(link)") && next.contains("(sender)"),
+            "{next}"
+        );
+        assert!(!next.contains("(sink)"), "{next}");
+    }
     #[test]
     fn dsp_budget_check_verdicts() {
         let cfg = Config::default();

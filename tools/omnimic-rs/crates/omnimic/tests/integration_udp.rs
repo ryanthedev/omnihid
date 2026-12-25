@@ -71,6 +71,8 @@ struct Device {
     playbacks: AtomicUsize,
     /// Finished capture callbacks.
     captures: AtomicUsize,
+    /// Milliseconds for which the next playback callback hangs.
+    stall: AtomicU32,
 }
 impl Device {
     fn heard_since(&self, since: Instant) -> Vec<Heard> {
@@ -177,6 +179,8 @@ impl AudioBackend for Backend {
         self.device.playbacks.fetch_add(1, Ordering::SeqCst);
         let device = Arc::clone(&self.device);
         Ok(Pump::start(io, move |io, _| {
+            let stall = device.stall.swap(0, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(stall.into()));
             let mut data = [0.; 960];
             io.render(&mut [BufferMut {
                 data: &mut data,
@@ -711,6 +715,29 @@ fn slow_discovery_does_not_interrupt_audio() {
     let heard = rig.sinks["ska"].heard_since(slow);
     let quiet = heard.iter().filter(|h| h.max < AUDIBLE).count();
     assert!(quiet * 20 < heard.len(), "{quiet} of {}", heard.len());
+    rig.finish(0);
+}
+
+/// The log says when a sink dropped out, and which one.
+#[test]
+fn a_hanging_sink_is_logged_with_its_origin() {
+    let rig = Rig::start(REKEY_AFTER_MS);
+    rig.until_playing("ska");
+    thread::sleep(Duration::from_millis(1000));
+    rig.sinks["ska"].stall.store(200, Ordering::SeqCst);
+    let status = rig.until("the dropout is reported", |s| {
+        s["remotes"]["ska"]["recent_dropouts"]["intervals"] == 1
+    });
+    let ska = &status["remotes"]["ska"];
+    assert!(
+        ska["dropouts"]["sink_pause_max_ms"].as_f64() >= Some(200.),
+        "{ska}"
+    );
+    assert_eq!(ska["recent_dropouts"]["sink"], 1, "{ska}");
+    assert_eq!(status["remotes"]["vana"]["recent_dropouts"]["intervals"], 0);
+    let logs = rig.logs.lock().unwrap().join("\n");
+    assert_eq!(logs.matches("dropouts ").count(), 1, "{logs}");
+    assert!(logs.contains("dropouts ska from "), "{logs}");
     rig.finish(0);
 }
 

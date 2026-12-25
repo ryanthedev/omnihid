@@ -9,6 +9,7 @@ use crate::{
     config::{Config, DenoiserKind, Dsp as DspConfig, LocalMode},
     control::{Control, answer, bind},
     denoise::{Denoiser, DenoiserConfig, DenoiserHealth, Realtime, warm_rnnoise_thread},
+    dropouts::{self, Monitor},
     dsp::{
         BLOCK, Frame, FrameFlags, RATE,
         dither::Dither,
@@ -19,7 +20,7 @@ use crate::{
     },
     log_tail::LogTail,
     logger::Logger,
-    losses::Count,
+    losses::{Count, Losses},
     net::{Discover, Waker, now_ms, overlay_v4, waker},
     realtime::Schedule,
     sink::{RingDriverBridge, attach_ring_writer, find_omnimic_driver},
@@ -42,11 +43,13 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const LOG_POLL: Duration = Duration::from_millis(20);
 const SUPERVISE: Duration = Duration::from_millis(20);
+/// Frames after a route change during which the denoiser may still be starting over.
+const SETTLING: u32 = 50;
 /// How often the DSP thread looks for a finished capture frame.
 const DSP_POLL: Duration = Duration::from_millis(1);
 /// Duration of one frame.
@@ -265,6 +268,9 @@ impl Live {
     pub fn dsp_status(&self) -> DspStatus {
         self.dsp.snapshot()
     }
+    pub fn local_recent_dropouts_json(&self) -> Value {
+        self.local_handoff.losses.recent.json(SystemTime::now())
+    }
     pub fn local_dropouts_json(&self) -> Value {
         self.local_handoff.losses.totals().local_json()
     }
@@ -299,6 +305,7 @@ impl Live {
                 "rekeys": s.rekeys,
                 "last_error": s.last_error,
                 "dropouts": r.losses.totals().remote_json(),
+                "recent_dropouts": r.losses.recent.json(SystemTime::now()),
             });
             (r.name.clone(), value)
         };
@@ -419,11 +426,9 @@ impl Router {
         );
         let overlay = overlay_v4(overlay_ips.values());
         let local_mode = config.privacy.local_mode;
-        let local_slot: Option<u8> = config
-            .slots
-            .iter()
-            .find(|(_, s)| s.ssh.is_none())
-            .and_then(|(k, _)| k.parse().ok());
+        let local = config.slots.iter().find(|(_, s)| s.ssh.is_none());
+        let local_slot: Option<u8> = local.and_then(|(k, _)| k.parse().ok());
+        let local_name = local.map(|(_, s)| s.name.clone());
         let mut remotes = Vec::new();
         for (key, s) in &config.slots {
             if let Some(alias) = &s.ssh {
@@ -604,6 +609,30 @@ impl Router {
                 }
             })?;
         }
+        {
+            let mut monitor = Monitor::new(Arc::clone(&log));
+            for remote in &all {
+                monitor.watch(&remote.name, false, Arc::clone(&remote.losses));
+            }
+            let name = local_name.as_deref().unwrap_or("local microphone");
+            monitor.watch(name, true, Arc::clone(&local_handoff.losses));
+            let (stop, log) = (Arc::clone(&stop), Arc::clone(&log));
+            router.spawn("dropouts".into(), move || {
+                let mut start = Instant::now();
+                loop {
+                    sleep_interruptible(dropouts::INTERVAL, &stop);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let length = start.elapsed();
+                    start = Instant::now();
+                    let load = dropouts::load_average();
+                    if let Err(e) = monitor.tick(SystemTime::now(), length, load) {
+                        log(&format!("cannot report dropouts: {e}"));
+                    }
+                }
+            })?;
+        }
         let source = match test_tone {
             Some(hz) => Source::Tone(Tone::new(hz)),
             None => {
@@ -632,6 +661,8 @@ impl Router {
             dither: Dither::new(0x6f6d_6963),
             prev_denoiser_overloads: 0,
             last_async_submit_ns: None,
+            denoiser_seen: (0, 0),
+            settled: (0, 0),
         };
         router.spawn("dsp".into(), move || dsp.run(&stop, &log))?;
         Ok(router)
@@ -1452,6 +1483,10 @@ struct Dsp {
     dither: Dither,
     prev_denoiser_overloads: u64,
     last_async_submit_ns: Option<u64>,
+    /// Missed deadlines and restarts so far.
+    denoiser_seen: (u64, u64),
+    /// The newest generation, and frames since it began.
+    settled: (u32, u32),
 }
 /// Whether the DSP drain loop should defer popping the next queued burst block
 /// while an async denoiser hop is in flight within the 10 ms hop budget.
@@ -1493,6 +1528,21 @@ impl Dsp {
             thread::sleep(DSP_POLL);
         }
     }
+    /// Deadlines that the denoiser missed for this frame, and restarts. A new route resets
+    /// it, and what it misses until a fresh model has taken over is no fault.
+    fn denoiser_trouble(&mut self, route_gen: u32, health: Option<DenoiserHealth>) -> (u64, u64) {
+        let seen = health.map_or((0, 0), |h| (h.missed_deadlines, h.worker_restarts));
+        let old = std::mem::replace(&mut self.denoiser_seen, seen);
+        let (generation, frames) = &mut self.settled;
+        if *generation != route_gen {
+            (*generation, *frames) = (route_gen, 0);
+        }
+        *frames = frames.saturating_add(1);
+        if *frames <= SETTLING {
+            return (0, 0);
+        }
+        (seen.0.saturating_sub(old.0), seen.1.saturating_sub(old.1))
+    }
     /// Process one frame. Returns false when none is due.
     fn step(&mut self, clock: &impl Clock) -> bool {
         let start = Instant::now();
@@ -1531,13 +1581,19 @@ impl Dsp {
         }
         self.live.output.update(&frame.pcm, limiting);
         let mic_gap = u64::from(frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE));
+        let trouble = self.denoiser_trouble(frame.route_gen, health);
+        let count = |losses: &Losses| {
+            losses.add(Count::MicGaps, mic_gap);
+            losses.add(Count::DenoiserMisses, trouble.0);
+            losses.add(Count::DenoiserRestarts, trouble.1);
+        };
         let route = self.routing.load();
         if route.route_gen == frame.route_gen {
             if let Some(local) = &mut self.local_output
                 && local_is_active(local.mode, local.local_slot, route)
             {
                 let losses = &local.handoff.losses;
-                losses.add(Count::MicGaps, mic_gap);
+                count(losses);
                 let frame = LocalFrame {
                     route_gen: frame.route_gen,
                     samples: frame.pcm,
@@ -1552,7 +1608,7 @@ impl Dsp {
                 let mut samples = [0; BLOCK];
                 self.dither.process(&frame.pcm, &mut samples);
                 let losses = &output.remote.losses;
-                losses.add(Count::MicGaps, mic_gap);
+                count(losses);
                 let pcm = Pcm {
                     route_gen: frame.route_gen,
                     captured_ns: stamps.captured_ns,
@@ -1645,6 +1701,8 @@ mod tests {
             dither: Dither::new(1),
             prev_denoiser_overloads: 0,
             last_async_submit_ns: None,
+            denoiser_seen: (0, 0),
+            settled: (0, 0),
         };
         (io, dsp, routing, consumers)
     }
@@ -1681,6 +1739,27 @@ mod tests {
         remote.losses.set_open(true);
         assert_eq!(capture(2), (3, 2));
         drop(consumers);
+    }
+    #[test]
+    fn the_denoiser_is_blamed_only_after_the_route_has_settled() {
+        let (_io, mut dsp, _, _consumers) = dsp();
+        let mut missed = 0;
+        let mut frame = |generation, misses| {
+            missed += misses;
+            let health = DenoiserHealth {
+                missed_deadlines: missed,
+                worker_restarts: missed / 3,
+                ..DenoiserHealth::default()
+            };
+            dsp.denoiser_trouble(generation, Some(health))
+        };
+        for generation in [1, 2] {
+            for _ in 0..SETTLING {
+                assert_eq!(frame(generation, 3), (0, 0));
+            }
+            assert_eq!(frame(generation, 0), (0, 0));
+            assert_eq!(frame(generation, 3), (3, 1));
+        }
     }
     /// Drives the DSP thread's body against a microphone callback that runs late.
     #[test]
@@ -2375,6 +2454,8 @@ mod tests {
             dither: Dither::new(1),
             prev_denoiser_overloads: 0,
             last_async_submit_ns: None,
+            denoiser_seen: (0, 0),
+            settled: (0, 0),
         };
         let clock = MachClock::new();
         let now = clock.now_ns();
@@ -2445,6 +2526,8 @@ mod tests {
             dither: Dither::new(1),
             prev_denoiser_overloads: 0,
             last_async_submit_ns: None,
+            denoiser_seen: (0, 0),
+            settled: (0, 0),
         };
         let clock = FakeClock::default();
         clock.advance_ns(1000 * MS);
