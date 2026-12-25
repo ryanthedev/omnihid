@@ -7,7 +7,8 @@ host = "mini"
 workspace = "persistent"
 overflow = "local"
 tier = "T0"
-verify = 'cd test && cmake -S . -B build && cmake --build build && for t in build/test_*; do "$t" || exit 1; done && cd .. && export PATH=/usr/bin:$PATH && export IDF_PYTHON_ENV_PATH="$HOME/.espressif/python_env/idf5.5_py3.13_env" && source "$HOME/esp/esp-idf/export.sh" >/dev/null 2>&1 && idf.py build'
+# OmniMic's Rust workspace first, then the firmware's host tests and its build.
+verify = '(cd tools/omnimic-rs && cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --release --locked --workspace) && cd test && cmake -S . -B build && cmake --build build && for t in build/test_*; do "$t" || exit 1; done && cd .. && export PATH=/usr/bin:$PATH && export IDF_PYTHON_ENV_PATH="$HOME/.espressif/python_env/idf5.5_py3.13_env" && source "$HOME/esp/esp-idf/export.sh" >/dev/null 2>&1 && idf.py build'
 
 [handoff]
 next_steps = [
