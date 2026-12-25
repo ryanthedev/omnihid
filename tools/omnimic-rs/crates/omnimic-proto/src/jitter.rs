@@ -330,6 +330,10 @@ impl JitterBuffer {
             slot.start == Some(*t) && slot.dropped == dropped
         })
     }
+    /// How much longer the packet that was pushed last took than the fastest one lately.
+    pub fn lateness_us(&self) -> u64 {
+        self.needs.lateness_us()
+    }
     pub fn target_frames(&self) -> usize {
         self.target
     }

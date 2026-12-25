@@ -332,9 +332,10 @@ impl<P> SinkOutput<P> {
 }
 /// Age at which received audio is no longer played, however late the link delivers the rest.
 const EXPIRY_US: u64 = 2_000_000;
-/// Without audio for this long, the sink is silent and keeps what it holds until more of the
-/// same route arrives. The Studio relies on it: after `SILENCE_LEASE_MS`, which is a little
-/// longer, it lets another Mac play. It is longer than the largest target.
+/// Without audio for this long, the sink is silent and keeps what it holds until it gets audio
+/// of the same route that was sent as recently. The Studio relies on it: `SILENCE_LEASE_MS`
+/// after the last packet, which is a little longer, it lets another Mac play. What it sent
+/// before that may arrive much later. This is longer than the largest target.
 const QUIET_US: u64 = 450_000;
 /// Between two callbacks. Nobody can tell what happened to the route while the device stood
 /// still, so older audio than `HUNG_AGE_US` is then as stale as after a sleep.
@@ -495,6 +496,13 @@ struct Playout<C, O = ()> {
     playing_samples: u64,
     /// Arrival of the newest accepted packet.
     heard_us: u64,
+    /// When the newest packet would have arrived over the link at its fastest. That is hardly
+    /// after the Studio sent it.
+    sent_us: u64,
+    /// The sink was cut off, and another Mac may play now. Late audio does not disprove it, and
+    /// the fence may be right behind. By this time it would be here, so the audio only looks
+    /// late because the Studio itself stood still.
+    quiet_until: u64,
     /// Whether that was too long ago at the last callback.
     expired: bool,
     /// Audio that became too old here without being played.
@@ -537,6 +545,8 @@ impl<C: Clock, O: Observer> Playout<C, O> {
             rendering: (0, 0),
             playing_samples: 0,
             heard_us: 0,
+            sent_us: 0,
+            quiet_until: 0,
             expired: true,
             expired_samples: 0,
             called,
@@ -601,6 +611,38 @@ impl<C: Clock, O: Observer> Playout<C, O> {
         self.called = now;
         self.pull_at(now.us, slept, out);
     }
+    fn heed_fence(&mut self) {
+        let fence = self.shared.fence.load(Ordering::Acquire);
+        if self.fence.replace(fence) != Some(fence) {
+            let (generation, active) = unpack(fence);
+            self.buffer.fence(generation, active != 0);
+        }
+    }
+    /// Take what the receiver has passed on, except for what is `oldest` or older.
+    fn take(&mut self, now: u64, oldest: u64) {
+        while let Ok(p) = self.packets.pop() {
+            // A new generation fences the buffer here, even if its fence message was lost.
+            if p.arrival_us < self.woke_us {
+                continue;
+            }
+            if now.saturating_sub(p.arrival_us) >= oldest {
+                if self.buffer.generation() == Some(p.route_gen) {
+                    self.expired_samples += BLOCK as u64;
+                }
+                continue;
+            }
+            if self
+                .buffer
+                .push(p.route_gen, p.timestamp, &p.samples, p.read_us)
+            {
+                self.heard_us = self.heard_us.max(p.arrival_us);
+                let sent_us = p.arrival_us.saturating_sub(self.buffer.lateness_us());
+                self.sent_us = self.sent_us.max(sent_us);
+            }
+        }
+        // These packets may have been read together with a fence that was not there before.
+        self.heed_fence();
+    }
     /// `slept` says whether the system slept since the last callback.
     fn pull_at(&mut self, now: u64, slept: bool, out: &mut [f32]) {
         let before = self.shared.callback_us.swap(now, Ordering::AcqRel);
@@ -626,35 +668,19 @@ impl<C: Clock, O: Observer> Playout<C, O> {
             }
             self.buffer.expire();
         }
-        let fence = self.shared.fence.load(Ordering::Acquire);
-        if self.fence.replace(fence) != Some(fence) {
-            let (generation, active) = unpack(fence);
-            self.buffer.fence(generation, active != 0);
-        }
-        while let Ok(p) = self.packets.pop() {
-            // A new generation fences the buffer here, even if its fence message was lost.
-            if p.arrival_us < self.woke_us {
-                continue;
-            }
-            if now.saturating_sub(p.arrival_us) >= oldest {
-                if self.buffer.generation() == Some(p.route_gen) {
-                    self.expired_samples += BLOCK as u64;
-                }
-                continue;
-            }
-            if self
-                .buffer
-                .push(p.route_gen, p.timestamp, &p.samples, p.read_us)
-            {
-                self.heard_us = self.heard_us.max(p.arrival_us);
-            }
-        }
+        self.heed_fence();
+        self.take(now, oldest);
         if slept || expired && !was_expired || self.discards != self.buffer.discards {
             self.discards = self.buffer.discards;
             self.cut(!expired);
         }
-        self.buffer
-            .hold(now.saturating_sub(self.heard_us) >= QUIET_US);
+        let recent = |us: u64| now.saturating_sub(us) < QUIET_US;
+        if !recent(self.heard_us) {
+            self.quiet_until = now + EXPIRY_US;
+        } else if recent(self.sent_us) {
+            self.quiet_until = 0;
+        }
+        self.buffer.hold(now < self.quiet_until);
         let mut written = 0;
         while written < out.len() {
             if self.used == BLOCK {
@@ -821,6 +847,8 @@ impl From<Message> for Order {
 struct Intake<C> {
     clock: C,
     packets: Producer<Packet>,
+    /// Audio that waits until the sockets are empty. A fence may be behind it.
+    unread: Vec<Packet>,
     arrivals: Arrivals,
     /// Generation and time of the last audio packet, and the longest time between two.
     last_audio: Option<(u32, u64)>,
@@ -840,6 +868,7 @@ impl<C: Clock> Intake<C> {
     fn new(clock: C, packets: Producer<Packet>, drained: Moment) -> Self {
         Self {
             clock,
+            unread: Vec::with_capacity(packets.buffer().capacity()),
             packets,
             arrivals: Arrivals::default(),
             last_audio: None,
@@ -864,8 +893,9 @@ impl<C: Clock> Intake<C> {
             read.slept_since(&self.drained) || read.us.saturating_sub(self.drained.us) >= EXPIRY_US;
         Some((datagram, read.us))
     }
-    /// Every socket was read empty.
+    /// Every socket was read empty, so a fence that arrived with this audio is raised.
     fn finish(&mut self, reading: Reading) {
+        self.pass_on();
         self.drained = reading
             .drained
             .unwrap_or_else(|| Moment::now(&self.clock))
@@ -899,9 +929,20 @@ impl<C: Clock> Intake<C> {
             read_us,
             samples: samples(),
         };
-        if self.packets.push(packet).is_err() {
-            self.dropped += 1;
+        // No socket holds as much, so this only happens if more arrives all the time.
+        if self.unread.len() == self.unread.capacity() {
+            self.pass_on();
         }
+        self.unread.push(packet);
+    }
+    /// Everything at once, so that no callback sees only a part.
+    fn pass_on(&mut self) {
+        let free = self.packets.slots().min(self.unread.len());
+        self.dropped += (self.unread.len() - free) as u64;
+        if let Ok(chunk) = self.packets.write_chunk_uninit(free) {
+            chunk.fill_from_iter(self.unread.drain(..));
+        }
+        self.unread.clear();
     }
 }
 
@@ -2349,9 +2390,13 @@ mod tests {
         (receiving, ring, Session::new(&secret, 9, true, now_ms()))
     }
     fn datagram(studio: &mut Session, path_id: u8, n: u64, value: i16) -> [u8; AUDIO_SIZE] {
+        sound(studio, path_id, n, &[value; 480])
+    }
+    fn sound(studio: &mut Session, path_id: u8, n: u64, pcm: &[i16; 480]) -> [u8; AUDIO_SIZE] {
         let mut packet = [0; AUDIO_SIZE];
-        for sample in packet[HEADER..AUDIO_SIZE - TAG].as_chunks_mut::<2>().0 {
-            *sample = value.to_le_bytes();
+        let body = packet[HEADER..AUDIO_SIZE - TAG].as_chunks_mut::<2>().0;
+        for (bytes, x) in body.iter_mut().zip(pcm) {
+            *bytes = x.to_le_bytes();
         }
         let header = Header {
             flags: AUDIO,
@@ -2515,6 +2560,194 @@ mod tests {
             assert!(heard.iter().all(|x| *x < 1e-3), "played old audio");
             assert!(heard.iter().any(|x| (x + 0.25).abs() < 1e-3));
         }
+    }
+    /// What the link delivers to a `Rig`.
+    #[derive(Clone, Copy)]
+    enum Sent {
+        /// Frame `n` of a voice, in generation 1.
+        Voice(u64),
+        /// This generation is over.
+        Silence(u32),
+    }
+    impl Rig {
+        /// Read the socket empty while `sent` waits in it, and call `between` before each one.
+        fn read(
+            &mut self,
+            sent: impl IntoIterator<Item = Sent>,
+            mut between: impl FnMut(&mut Playout),
+        ) {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+            let (studio, playout) = (&mut self.studio, &mut self.playout);
+            let mut sent = sent.into_iter();
+            self.receiving
+                .drain(|_, buffer| {
+                    between(playout);
+                    let sent = sent.next().ok_or(io::ErrorKind::WouldBlock)?;
+                    let packet = match sent {
+                        Sent::Voice(n) => sound(studio, LAN, n, &voice(1, n).samples).to_vec(),
+                        Sent::Silence(route_gen) => {
+                            let mut packet = vec![0; HEADER + TAG];
+                            let header = Header {
+                                flags: SILENCE,
+                                codec: CONTROL,
+                                path_id: LAN,
+                                session_id: 0,
+                                route_gen,
+                                seq: 0,
+                                timestamp_samples: 0,
+                            };
+                            studio.seal(header, &mut packet, now_ms()).unwrap();
+                            packet
+                        }
+                    };
+                    buffer[..packet.len()].copy_from_slice(&packet);
+                    Ok((packet.len(), address))
+                })
+                .unwrap();
+        }
+        /// The next 10 ms, in which `sent` arrives.
+        fn tick(&mut self, sent: impl IntoIterator<Item = Sent>) -> [f32; BLOCK] {
+            self.clock.advance_ns(10_000_000);
+            self.read(sent, |_| ());
+            self.pull()
+        }
+        /// Frames 0 to 9 of a voice are played, one every 10 ms, and nothing arrives for
+        /// `silent` ticks after that.
+        fn stalled(silent: u64) -> Self {
+            let mut rig = Self::new();
+            for n in 0..10 {
+                rig.tick([Sent::Voice(n)]);
+            }
+            for _ in 0..silent {
+                rig.tick([]);
+            }
+            rig
+        }
+        #[track_caller]
+        fn assert_silent_for_good(&mut self, case: &str) {
+            for _ in 0..250 {
+                assert!(self.tick([]).iter().all(|x| *x == 0.), "{case}");
+            }
+        }
+    }
+    /// The route was muted or moved during a stall. Then everything arrives together: first the
+    /// old audio, and the fence behind it. Callbacks that run while the receiver still reads
+    /// must not play any of it.
+    #[test]
+    fn a_fence_behind_a_burst_silences_all_of_it() {
+        // The sink was quiet after the second stall, but not yet after the first.
+        for stall in [30, 150] {
+            for generation in [1, 2] {
+                let case = format!("{stall} frames, silent generation {generation}");
+                let mut rig = Rig::stalled(stall);
+                let old = (10..10 + stall).map(Sent::Voice);
+                let burst = old.chain([Sent::Silence(generation)]);
+                rig.clock.advance_ns(10_000_000);
+                rig.read(burst, |playout| {
+                    let mut out = [0.; BLOCK];
+                    playout.pull_now(&mut out);
+                    assert_eq!(out, [0.; BLOCK], "{case}");
+                });
+                assert_eq!(rig.pull(), [0.; BLOCK], "{case}");
+                assert_eq!(rig.playout.buffer.depth_samples(), 0, "{case}");
+                rig.assert_silent_for_good(&case);
+            }
+        }
+        // Without the fence it is heard.
+        let mut rig = Rig::stalled(30);
+        assert!(rig.tick((10..41).map(Sent::Voice)).iter().any(|x| *x != 0.));
+    }
+    /// The callback had already looked for a fence when the receiver raised one and passed on
+    /// what it had read before it.
+    #[test]
+    fn a_fence_during_a_callback_silences_the_burst_before_it() {
+        let mut rig = Rig::stalled(30);
+        rig.playout.heed_fence();
+        rig.read((10..41).map(Sent::Voice).chain([Sent::Silence(1)]), |_| ());
+        assert_eq!(rig.playout.packets.slots(), 31);
+        let now = age_clock_us(&rig.clock);
+        rig.playout.take(now, EXPIRY_US);
+        assert_eq!(rig.playout.packets.slots(), 0);
+        assert_eq!(rig.playout.buffer.depth_samples(), 0);
+        rig.assert_silent_for_good("");
+    }
+    /// The sink got two seconds of speech at once, and was then cut off for 600 ms: frames 210
+    /// to 269 are still on their way. Returns it with the backlog that it holds.
+    fn cut_off_with_a_backlog() -> Rig {
+        let mut rig = Rig::stalled(199);
+        rig.tick((10..210).map(Sent::Voice));
+        assert!(rig.playout.buffer.depth_samples() > 195 * 480);
+        for tick in 1..=60 {
+            let heard = rig.tick([]);
+            let lease_over = tick * 10 >= crate::transport::SILENCE_LEASE_MS;
+            assert!(!lease_over || heard.iter().all(|x| *x == 0.), "{tick}");
+        }
+        assert!(rig.playout.buffer.depth_samples() > 130 * 480);
+        rig
+    }
+    /// Then the Studio gave the route to another Mac, without waiting for this one to confirm
+    /// silence. When its link returns, it delivers the old audio first, however slowly.
+    #[test]
+    fn a_sink_that_was_cut_off_stays_silent_when_the_route_moved() {
+        // Frames in each tick, and whether the fence follows.
+        for (pace, fenced) in [(60, true), (6, true), (1, true), (6, false)] {
+            let case = format!("{pace} frames at once, fenced {fenced}");
+            let mut rig = cut_off_with_a_backlog();
+            // The last audio was sent just before the route moved.
+            let mut old = (210..220).map(Sent::Voice).collect::<Vec<_>>().into_iter();
+            while old.len() > 0 {
+                let heard = rig.tick(old.by_ref().take(pace));
+                assert_eq!(heard, [0.; BLOCK], "{case}");
+            }
+            assert!(rig.playout.buffer.depth_samples() > 130 * 480);
+            if fenced {
+                rig.tick([Sent::Silence(2)]);
+                assert_eq!(rig.playout.buffer.depth_samples(), 0, "{case}");
+            }
+            rig.assert_silent_for_good(&case);
+            assert_eq!(rig.playout.buffer.depth_samples(), 0, "{case}");
+        }
+    }
+    /// If the route did not move, the first audio that is not too late proves it, and all that
+    /// waited is played.
+    #[test]
+    fn a_sink_that_was_cut_off_goes_on_with_its_backlog() {
+        let mut rig = cut_off_with_a_backlog();
+        // Frame 270 is sent now. The link delivers seven frames in the time of one.
+        let (mut next, mut sent) = (210, 270);
+        let held = rig.playout.buffer.depth_samples();
+        let mut heard = vec![];
+        while next < sent {
+            sent += 1;
+            let burst = next..sent.min(next + 7);
+            next = burst.end;
+            let sound = rig.tick(burst.map(Sent::Voice)).iter().any(|x| *x != 0.);
+            heard.push((sent - next, sound));
+        }
+        // 450 ms are 45 frames, and the clock of the receiver may be 10 ms behind.
+        for (late, sound) in heard {
+            assert_eq!(sound, late <= 43, "{late}");
+        }
+        // Only what is beyond two seconds is lost.
+        let arrived = held + (sent - 210) * 480;
+        let discarded = rig.playout.buffer.discarded_samples;
+        assert!(discarded <= arrived - EXPIRY_US * 48 / 1000, "{discarded}");
+        assert_eq!(rig.playout.expired_samples, 0);
+    }
+    /// The Studio stood still for a second and its count of samples with it. All that it sends
+    /// from then on looks late, but no longer than a fence could take.
+    #[test]
+    fn a_studio_that_stood_still_is_heard_again() {
+        let mut rig = Rig::stalled(100);
+        let mut silent = 0;
+        for n in 10..310 {
+            if rig.tick([Sent::Voice(n)]).iter().any(|x| *x != 0.) {
+                break;
+            }
+            silent += 1;
+        }
+        assert!((195..=201).contains(&silent), "{silent}");
+        assert_eq!(rig.playout.buffer.discarded_samples, 0);
     }
     const SHORT_NS: u64 = 230_000_000;
     /// Too short to expire anything by itself, but long enough for the route to move.

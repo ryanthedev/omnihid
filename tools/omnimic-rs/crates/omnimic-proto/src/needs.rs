@@ -82,6 +82,8 @@ pub struct Needs {
     /// By how much a packet came after newer ones.
     overtaken: Longest,
     now: u64,
+    /// How late the last packet was, in microseconds.
+    lateness: f64,
     /// See `target`.
     target: usize,
 }
@@ -101,6 +103,7 @@ impl Needs {
             short: Longest::default(),
             overtaken: Longest::default(),
             now: 0,
+            lateness: 0.,
             target: 0,
         }
     }
@@ -115,13 +118,15 @@ impl Needs {
         self.single = Longest::default();
         self.short = Longest::default();
         self.overtaken = Longest::default();
+        self.lateness = 0.;
         self.target = 0;
     }
     /// The packet for time `t` arrived at `us`, when the newest one was `overtaken` later.
     /// Returns whether it was so late that `target` has to deal with it.
     pub fn learn(&mut self, t: u64, us: u64, overtaken: usize) -> bool {
         self.now = self.now.max(us);
-        let late = self.transit.lateness(t, us) / FRAME_US;
+        self.lateness = self.transit.lateness(t, us);
+        let late = self.lateness / FRAME_US;
         let frames = (late.ceil() as usize).min(LATEST);
         let passed = us.saturating_sub(self.credit.1) as f64 / FRAME_US;
         self.credit = ((self.credit.0 + passed).min(BURST), us);
@@ -156,6 +161,10 @@ impl Needs {
         }
         self.target = self.find_target();
         late >= MARGIN as f64
+    }
+    /// How much longer the last packet took than the fastest one lately, in microseconds.
+    pub fn lateness_us(&self) -> u64 {
+        self.lateness as u64
     }
     /// Losses return, so a frame more may help.
     pub fn suffer(&mut self, target: usize) {

@@ -304,10 +304,14 @@ what the others need, up to 400 ms. A single stall is heard once and does not ra
 a stall of up to 150 ms returns within 16 s, the target rises, and the next one is bridged. Longer
 stalls do not raise it. The target falls again when the link has been better for 16 to 20 s.
 
-A route change, a mute, a reconnect and a sleep discard everything that waits, at once. If no audio
-arrives for 450 ms, the sink is silent. It keeps what it has for 2 s and goes on when more of the
-same route arrives. So when the sink cannot confirm that it is silent, the next Mac plays 500 ms
-after the last packet was sent.
+A route change, a mute, a reconnect and a sleep discard everything that waits, at once.
+
+When the Studio takes the route from a Mac that it cannot reach, so that nothing confirms the
+silence there, the next Mac plays 500 ms after the last packet was sent. It was 300 ms before. To
+keep to that, a sink that gets no audio for 450 ms is silent. It holds what it has for 2 s and goes
+on only when audio arrives that was sent less than 450 ms ago, because older audio may be from
+before the route moved. While it waits for that, more than 2 s can pile up, and the oldest is
+dropped.
 
 The Studio's own microphone has no link, but a queue between the processing and the driver. It
 holds 19.5 ms on average, the least that lasts in simulations: a microphone that delivers 512
