@@ -281,8 +281,10 @@ Measured links are in `crates/omnimic/tests/data`.
 | `never_played_ms` | Input that is not heard |
 | `inserted_ms`, `inserted_count` | Silence or concealment between the first and last input heard, and in how many places |
 | `above_target_s` | Time heard with more than 100 ms above the target latency, which is the buffer's target and the link's shortest delay |
+| `longest_above_target_s` | The longest part of that without a break |
 | `longest_latency_ms`, `mean_latency_ms` | From recording a sample to hearing it. `null` if nothing is heard |
 | `largest_join_step` | The largest step between two samples where audio stops, returns or skips. Full scale is 1 |
+| `largest_join_excess` | By how much a step there exceeds the largest one of the input within 10 ms. 0 is no click |
 
 ## Latency and bad links
 

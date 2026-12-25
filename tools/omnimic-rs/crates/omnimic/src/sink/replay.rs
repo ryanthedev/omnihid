@@ -31,6 +31,10 @@ const IDLE_NS: u64 = ACK_MS / 2 * 1_000_000;
 const START_NS: u64 = 1_000_000_000;
 /// Latency above the target that is reported, in samples.
 const EXCESS: u64 = RATE as u64 / 10;
+/// How far around a join the output and the input are compared, in samples.
+const NEARBY: usize = BLOCK;
+/// Rounding in the dither, the buffer and the resampler.
+const ROUNDING: f32 = 2. / 32_768.;
 const LONGEST_DELAY_MS: f64 = 60_000.;
 
 /// The delay of each packet in microseconds, or `None` if it never arrives. Repeats forever.
@@ -91,11 +95,16 @@ pub struct Report {
     pub inserted_count: u64,
     /// Time with more than 100 ms above the buffer's target and the link's shortest delay.
     pub above_target_s: f64,
+    /// The longest part of that without a break.
+    pub longest_above_target_s: f64,
     pub longest_latency_ms: Option<f64>,
     pub mean_latency_ms: Option<f64>,
     /// The largest difference of neighbouring samples where the output leaves the
     /// continuous recording or returns to it. Full scale is 1.
     pub largest_join_step: f64,
+    /// By how much a step in the output within 10 ms of a join, or during an insertion,
+    /// exceeds the largest one of the input within 10 ms of there. Full scale is 1.
+    pub largest_join_excess: f64,
 }
 
 #[derive(Clone)]
@@ -121,6 +130,13 @@ struct Hole {
     silent: u64,
     step: f64,
     cut: Option<u64>,
+    start: u64,
+}
+/// Where the output leaves the continuous recording and is back in it.
+struct Join {
+    output: (u64, u64),
+    /// The last input before it, and the first one after it.
+    input: (u64, u64),
 }
 /// Follows every sample of the recording to the output.
 #[derive(Default)]
@@ -145,7 +161,11 @@ struct Heard {
     step: f64,
     /// Outputs from which on rendered audio was dropped.
     cuts: Vec<u64>,
+    joins: Vec<Join>,
     above: u64,
+    /// The current and the longest time above the target.
+    above_run: u64,
+    above_longest: u64,
     longest: u64,
     total: u64,
 }
@@ -158,6 +178,7 @@ impl Heard {
             if self.last.is_some() {
                 let start = || Hole {
                     step,
+                    start: at,
                     ..Hole::default()
                 };
                 self.hole.get_or_insert_with(start).silent += 1;
@@ -171,6 +192,15 @@ impl Heard {
             return;
         };
         *played = true;
+        let hole_start = self.hole.as_ref().map(|hole| hole.start);
+        if let Some(last) = self.last
+            && (hole_start.is_some() || last + 1 != source)
+        {
+            self.joins.push(Join {
+                output: (hole_start.unwrap_or(at), at),
+                input: (last, source),
+            });
+        }
         if let Some(hole) = self.hole.take() {
             self.inserted += hole.silent;
             self.insertions += u64::from(hole.silent > 0);
@@ -181,11 +211,29 @@ impl Heard {
         }
         self.last = Some(source);
         let latency = at - source;
-        self.above += u64::from(latency > self.shortest + target + EXCESS);
+        if latency > self.shortest + target + EXCESS {
+            self.above += 1;
+            self.above_run += 1;
+            self.above_longest = self.above_longest.max(self.above_run);
+        } else {
+            self.above_run = 0;
+        }
         self.longest = self.longest.max(latency);
         self.total += latency;
     }
-    fn report(&self, output: &[f32]) -> Report {
+    /// The largest step at `join` beyond those of the input there.
+    fn excess(join: &Join, input: &[f32], output: &[f32]) -> f32 {
+        let steepest = |samples: &[f32], from: u64, to: u64| {
+            let from = (from as usize).saturating_sub(NEARBY);
+            let part = samples.get(from..samples.len().min(to as usize + NEARBY));
+            let steps = part.unwrap_or_default().windows(2);
+            steps.map(|w| (w[1] - w[0]).abs()).fold(0., f32::max)
+        };
+        let (before, after) = join.input;
+        let expected = steepest(input, before, before).max(steepest(input, after, after));
+        steepest(output, join.output.0, join.output.1) - expected - ROUNDING
+    }
+    fn report(&self, input: &[f32], output: &[f32]) -> Report {
         let ms = |samples: u64| samples as f64 * 1000. / f64::from(RATE);
         let heard = self.played.iter().filter(|x| **x).count() as u64;
         let cut = |at: &u64| {
@@ -198,9 +246,15 @@ impl Heard {
             inserted_ms: ms(self.inserted),
             inserted_count: self.insertions,
             above_target_s: ms(self.above) / 1000.,
+            longest_above_target_s: ms(self.above_longest) / 1000.,
             longest_latency_ms: any(ms(self.longest)),
             mean_latency_ms: any(ms(self.total) / heard as f64),
             largest_join_step: self.cuts.iter().map(cut).fold(self.step, f64::max),
+            largest_join_excess: self
+                .joins
+                .iter()
+                .map(|join| f64::from(Self::excess(join, input, output)))
+                .fold(0., f64::max),
         }
     }
 }
@@ -231,7 +285,11 @@ impl Observer for Tracker {
         heard.value = 0;
         if heard.last.is_some() {
             let now = heard.outputs;
-            let hole = heard.hole.get_or_insert_default();
+            let start = || Hole {
+                start: now,
+                ..Hole::default()
+            };
+            let hole = heard.hole.get_or_insert_with(start);
             hole.cut.get_or_insert(now);
         }
     }
@@ -354,7 +412,7 @@ pub fn render(input: &[f32], link: &Link) -> (Vec<f32>, Report) {
             Some(n) => Some(n - 1),
         };
     }
-    let report = tracker.get().report(&output);
+    let report = tracker.get().report(input, &output);
     (output, report)
 }
 
@@ -375,17 +433,19 @@ pub fn run_cli(input: &Path, link: &Path, output: &Path, as_json: bool) -> io::R
     Ok(format!(
         "never played    {:.1} ms\n\
          inserted        {:.1} ms in {} places\n\
-         above target    {:.1} s\n\
+         above target    {:.1} s, at most {:.1} s at once\n\
          longest latency {}\n\
          mean latency    {}\n\
-         largest step    {:.4}",
+         largest step    {:.4}, {:.4} more than in the input nearby",
         report.never_played_ms,
         report.inserted_ms,
         report.inserted_count,
         report.above_target_s,
+        report.longest_above_target_s,
         latency(report.longest_latency_ms),
         latency(report.mean_latency_ms),
         report.largest_join_step,
+        report.largest_join_excess,
     ))
 }
 
@@ -550,8 +610,13 @@ mod tests {
         assert!(heard.ended);
 
         // The steps are 0.5, which is no join, then 0.25, 0.375 and 0.25.
-        let output = [vec![0.; 1000], vec![-0.4375; 1000]].concat();
-        let report = heard.report(&output);
+        let mut output = [vec![0.; 1000], vec![-0.4375; 1000]].concat();
+        // In the silence there is a step of 0.5, but the input nearby has one of 0.375.
+        output.resize(7000, -0.4375);
+        output[3000] = 0.0625;
+        let mut input = [0.; 960];
+        input[500] = 0.375;
+        let report = heard.report(&input, &output);
         assert_eq!(
             report,
             Report {
@@ -559,14 +624,16 @@ mod tests {
                 inserted_ms: 100.,
                 inserted_count: 1,
                 above_target_s: 0.013,
+                longest_above_target_s: 0.013,
                 longest_latency_ms: Some(120.),
                 mean_latency_ms: Some((96. * 20. + 384. * 120. + 240. * 115.) / 720.),
                 largest_join_step: 0.375,
+                largest_join_excess: f64::from(0.125 - ROUNDING),
             }
         );
         // Dropped audio leaves a step in the output that nothing rendered shows.
         heard.cuts.push(1000);
-        assert_eq!(heard.report(&output).largest_join_step, 0.4375);
+        assert_eq!(heard.report(&input, &output).largest_join_step, 0.4375);
     }
     #[test]
     fn links_are_read_strictly() {
