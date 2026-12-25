@@ -95,17 +95,22 @@ enum Cmd {
         /// Print text instead of JSON.
         #[arg(long)]
         pretty: bool,
-        /// Print again every second until interrupted.
+        /// Print again after every change, and at least every 5 s, until interrupted.
         #[arg(long)]
         watch: bool,
     },
     Mute,
     Unmute,
     ToggleMute,
-    Lock {
+    /// Keep the microphone on one slot, wherever the keyboard is.
+    #[command(alias = "lock")]
+    Pin {
+        /// The slot's number or name.
         target: String,
     },
-    Unlock,
+    /// Let the microphone follow the keyboard again.
+    #[command(alias = "unlock")]
+    Follow,
     Logs,
     Config {
         #[command(subcommand)]
@@ -303,24 +308,24 @@ fn hal() -> io::Result<HalBackend> {
 fn status(socket: &Path, pretty: bool, watch: bool) -> io::Result<()> {
     let mut out = io::stdout();
     let redraw = watch && pretty && out.is_terminal();
-    loop {
-        let reply = control::request(socket, "status")?;
+    let mut show = |reply: &serde_json::Value| {
+        if let Some(error) = reply.get("error") {
+            return Err(io::Error::other(error.to_string()));
+        }
         if redraw {
             // Clear the screen and return to its top-left corner.
             write!(out, "\x1b[2J\x1b[H")?;
         }
-        if let Some(error) = reply.get("error") {
-            return Err(io::Error::other(error.to_string()));
-        }
         if pretty {
-            writeln!(out, "{}", control::pretty(&reply))?;
+            writeln!(out, "{}", control::pretty(reply))
         } else {
-            writeln!(out, "{reply}")?;
+            writeln!(out, "{reply}")
         }
-        if !watch {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_secs(1));
+    };
+    if watch {
+        control::watch(socket, show)
+    } else {
+        show(&control::request(socket, "status")?)
     }
 }
 fn run(dir: PathBuf, test_tone: Option<u32>) -> io::Result<()> {
@@ -664,8 +669,8 @@ fn execute(command: Cmd) -> io::Result<ExitCode> {
         Cmd::Mute => "mute".into(),
         Cmd::Unmute => "unmute".into(),
         Cmd::ToggleMute => "toggle-mute".into(),
-        Cmd::Unlock => "unlock".into(),
-        Cmd::Lock { target } => format!("lock {target}"),
+        Cmd::Follow => "follow".into(),
+        Cmd::Pin { target } => format!("pin {target}"),
         Cmd::Logs => {
             io::copy(&mut File::open(dir.join("omnimic.log"))?, &mut io::stdout())?;
             return Ok(ExitCode::SUCCESS);
@@ -746,6 +751,10 @@ mod tests {
             "omnimic run",
             "omnimic run --test-tone 440",
             "omnimic status --pretty --watch",
+            "omnimic pin vana",
+            "omnimic lock 2",
+            "omnimic follow",
+            "omnimic unlock",
             "omnimic devices",
             // The router runs exactly this over SSH.
             "omnimic sink --udp",
@@ -787,6 +796,8 @@ mod tests {
         }
         for args in [
             "omnimic run --test-tone 0",
+            "omnimic pin",
+            "omnimic follow vana",
             "omnimic sink",
             "omnimic sink --udp --probe-input 3",
             "omnimic sink --probe-input 0",

@@ -1,24 +1,30 @@
 use crate::{
     chords,
-    config::{Config, LocalMode},
+    config::{Config, LocalMode, Slot},
     log_tail::{Followed, Line},
+    logger::timestamp,
     router::Live,
     slot_fsm::{SlotFsm, SlotState},
-    state::{self, Routing},
+    state::{self, Routing, Snapshot},
     transport::{Log, lock},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use socket2::SockRef;
 use std::{
     fs::{self, Permissions},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Write},
+    mem::MaybeUninit,
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
@@ -30,9 +36,9 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 const PATIENCE: Duration = Duration::from_secs(3);
 /// The caller sets the timeout, and does so early: macOS refuses to set one with `EINVAL`
 /// once the peer has closed, even while its message still waits to be read.
-fn read_line(stream: &UnixStream) -> io::Result<String> {
+fn read_line(stream: impl BufRead) -> io::Result<String> {
     let mut line = String::new();
-    BufReader::new(stream.take(65536)).read_line(&mut line)?;
+    stream.take(65536).read_line(&mut line)?;
     if !line.ends_with('\n') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -41,13 +47,30 @@ fn read_line(stream: &UnixStream) -> io::Result<String> {
     }
     Ok(line)
 }
-pub fn request(path: &Path, cmd: &str) -> io::Result<Value> {
+fn connect(path: &Path, cmd: &str, patience: Duration) -> io::Result<BufReader<UnixStream>> {
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.set_read_timeout(Some(PATIENCE))?;
+    socket.set_read_timeout(Some(patience))?;
     socket.connect(&socket2::SockAddr::unix(path)?)?;
     let mut stream = UnixStream::from(std::os::fd::OwnedFd::from(socket));
     writeln!(stream, "{cmd}")?;
-    Ok(serde_json::from_str(&read_line(&stream)?)?)
+    Ok(BufReader::new(stream))
+}
+pub fn request(path: &Path, cmd: &str) -> io::Result<Value> {
+    let reply = read_line(connect(path, cmd, PATIENCE)?)?;
+    Ok(serde_json::from_str(&reply)?)
+}
+/// Pass every line of the `watch` command to `each`, until that fails or the router stops.
+pub fn watch(path: &Path, mut each: impl FnMut(&Value) -> io::Result<()>) -> io::Result<()> {
+    let mut stream = connect(path, "watch", 3 * WATCH_EVERY)?;
+    loop {
+        if stream.fill_buf()?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the router closed the connection",
+            ));
+        }
+        each(&serde_json::from_str(&read_line(&mut stream)?)?)?;
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,17 +121,25 @@ pub enum Action {
 /// Who caused a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
+    Start,
     Keyboard,
     Control,
 }
 impl Origin {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::Start => "start",
             Self::Keyboard => "keyboard",
             Self::Control => "control",
         }
     }
 }
+
+/// How often a watcher's thread looks for changes, like the thread that reads the slot log.
+const WATCH_POLL: Duration = Duration::from_millis(20);
+/// A watcher gets a line at least every 5 s, with a margin for a busy Mac.
+const WATCH_EVERY: Duration = Duration::from_secs(4);
+const MAX_WATCHERS: usize = 16;
 
 pub struct Control {
     config: Config,
@@ -121,6 +152,12 @@ pub struct Control {
     locked: Option<u8>,
     muted: bool,
     pub routing: Arc<Routing>,
+    /// Who changed the mode, the target or the mute last, and when.
+    changed: (Origin, SystemTime),
+    /// Whether the slot log was read once. Until then it only says how things already were.
+    started: bool,
+    /// Each watcher holds a clone.
+    watchers: Arc<()>,
     live: Option<Arc<Live>>,
     /// For the log, which must not be written while others wait for this.
     notes: Vec<String>,
@@ -142,6 +179,9 @@ impl Control {
             locked: None,
             muted,
             routing: Arc::new(Routing::new(muted)),
+            changed: (Origin::Start, SystemTime::now()),
+            started: false,
+            watchers: Arc::default(),
             live: None,
             notes: Vec::new(),
             changes: 0,
@@ -160,7 +200,7 @@ impl Control {
             text: line.into(),
             new: true,
         };
-        self.observe(&[line], now);
+        self.observe(&[line], now, Origin::Keyboard);
     }
     /// Route according to what the slot log said. While it cannot be followed, close the
     /// automatic route until a later line names the slot again. Returns a message whenever
@@ -168,14 +208,18 @@ impl Control {
     pub fn follow(&mut self, log: Followed, now: Instant) -> Option<String> {
         let changed = self.untracked != log.trouble;
         self.untracked = log.trouble;
-        self.observe(&log.lines, now);
+        let origin = match std::mem::replace(&mut self.started, true) {
+            true => Origin::Keyboard,
+            false => Origin::Start,
+        };
+        self.observe(&log.lines, now, origin);
         changed.then(|| match &self.untracked {
             Some(reason) => format!("cannot follow the slot log: {reason}"),
             None => "following the slot log".into(),
         })
     }
     /// Publish only the outcome of `lines`, never a slot that they already moved on from.
-    fn observe(&mut self, lines: &[Line], now: Instant) {
+    fn observe(&mut self, lines: &[Line], now: Instant, origin: Origin) {
         // Whether the slot changed while the route followed it, if only for a moment.
         let mut interrupted = false;
         for line in lines {
@@ -194,13 +238,13 @@ impl Control {
         if self.untracked.is_some() {
             self.fsm.lose_track();
         }
-        self.publish(interrupted);
+        self.publish(interrupted, origin);
     }
     /// Change the intended route. The caller publishes it, but a mute takes effect at once,
     /// because saving it may take a while.
     fn act(&mut self, action: Action, origin: Origin) -> Result<(), String> {
         let before = (self.locked, self.muted);
-        let result = self.intend(action);
+        let result = self.intend(action, origin);
         let by = origin.as_str();
         if self.locked != before.0 {
             let what = match self.locked {
@@ -215,7 +259,7 @@ impl Control {
         }
         result
     }
-    fn intend(&mut self, action: Action) -> Result<(), String> {
+    fn intend(&mut self, action: Action, origin: Origin) -> Result<(), String> {
         let muted = match action {
             Action::Pin(id) => {
                 if !self.config.slots.contains_key(&id.to_string()) {
@@ -234,7 +278,7 @@ impl Control {
         };
         if muted {
             self.muted = true;
-            self.publish(false);
+            self.publish(false, origin);
         }
         state::save(&self.state_path, &self.boot, muted).map_err(|e| e.to_string())?;
         self.muted = muted;
@@ -253,18 +297,63 @@ impl Control {
     }
     /// `interrupted` ends the generation of a route that follows the slot, even if it leads
     /// to the same slot again.
-    fn publish(&self, interrupted: bool) {
+    fn publish(&mut self, interrupted: bool, origin: Origin) {
         let slot = match self.fsm.state {
             SlotState::Active(id) => Some(id),
             _ => None,
         };
         let follows = self.locked.is_none() && slot.is_some() && !self.muted;
         // This microphone is heard whenever it is not muted, also without any target.
-        let local = self.config.privacy.local_mode == LocalMode::Always
-            && self.routing.load().muted != self.muted;
+        let before = self.routing.load();
+        let local =
+            self.config.privacy.local_mode == LocalMode::Always && before.muted != self.muted;
         let interrupted = (interrupted && follows) || local;
         self.routing
             .publish(slot, self.locked, self.muted, interrupted);
+        let route = |s: Snapshot| (s.locked_slot, s.effective_target, s.muted);
+        if route(before) != route(self.routing.load()) {
+            self.changed = (origin, SystemTime::now());
+        }
+    }
+    /// The route as other programs should read it.
+    fn route_json(&self) -> Value {
+        let s = self.routing.load();
+        let target = s.effective_target.and_then(|id| {
+            let slot = self.config.slots.get(&id.to_string())?;
+            Some(json!({"slot":id,"name":slot.name}))
+        });
+        let away = s
+            .locked_slot
+            .is_some_and(|pin| s.observed_slot.is_some_and(|slot| slot != pin));
+        json!({
+        "mode":if s.locked_slot.is_some() { "pinned" } else { "follow" },
+        "target":target,
+        "keyboard_slot":s.observed_slot,
+        "muted":s.muted,
+        "away":away,
+        "changed_by":self.changed.0.as_str(),
+        "changed_at":timestamp(self.changed.1).ok()
+        })
+    }
+    fn slots_json(&self) -> Value {
+        let one = |(id, slot): (&String, &Slot)| {
+            let live = self.live.as_ref();
+            let connected = slot
+                .ssh
+                .is_some()
+                .then(|| live.is_some_and(|l| l.connected(&slot.name)));
+            json!({"id":id.parse::<u8>().ok(),"name":slot.name,"connected":connected})
+        };
+        self.config.slots.iter().map(one).collect()
+    }
+    /// What a watcher is told of at once when it changes.
+    fn watched(&self) -> Value {
+        let capture = self.live.as_ref().map(|l| l.capture_state());
+        json!([self.route_json(), self.slots_json(), capture])
+    }
+    /// A place for one more watcher, to be held while it is served, unless all are taken.
+    fn seat(&self) -> Option<Arc<()>> {
+        (Arc::strong_count(&self.watchers) <= MAX_WATCHERS).then(|| Arc::clone(&self.watchers))
     }
     pub fn status(&self) -> Value {
         use SlotState::*;
@@ -308,6 +397,8 @@ impl Control {
             .map_or(self.config.privacy.local_mode, |l| l.local_mode);
         let local_active = local.as_ref().is_some_and(|l| l.local_active);
         json!({
+        "route":self.route_json(),
+        "slots":self.slots_json(),
         "slot":s.observed_slot,
         "locked":s.locked_slot,
         "active":s.locked_slot.or(s.observed_slot),
@@ -366,64 +457,165 @@ impl Control {
             _ => return Err("unknown command or invalid arguments".into()),
         };
         self.act(action, Origin::Control)?;
-        self.publish(false);
+        self.publish(false, Origin::Control);
         Ok(self.status())
     }
     pub fn serve_one(&mut self, server: &UnixListener) -> io::Result<()> {
         let (client, _) = server.accept()?;
-        exchange(client, |line| self.command(line))
+        let line = receive(&client)?;
+        reply(&client, line.and_then(|line| self.command(&line)))
     }
 }
-fn exchange(
-    mut client: UnixStream,
-    command: impl FnOnce(&str) -> Result<Value, String>,
-) -> io::Result<()> {
+/// The command that a client sends. The inner error is for the client.
+fn receive(client: &UnixStream) -> io::Result<Result<String, String>> {
     client.set_read_timeout(Some(PATIENCE))?;
     client.set_write_timeout(Some(PATIENCE))?;
-    let result = read_line(&client)
-        .map_err(|e| e.to_string())
-        .and_then(|line| command(&line));
+    Ok(read_line(BufReader::new(client)).map_err(|e| e.to_string()))
+}
+fn reply(mut client: &UnixStream, result: Result<Value, String>) -> io::Result<()> {
     let reply = result.unwrap_or_else(|error| json!({"error":error}));
-    writeln!(client, "{reply}")
+    // In one piece, so that the write timeout applies to all of it.
+    client.write_all(format!("{reply}\n").as_bytes())
 }
-/// Answer one connection. The lock is held only to run the command, so that neither a slow
-/// client nor the log delays others or slot switches.
-pub fn answer(control: &Mutex<Control>, client: UnixStream, log: &Log) -> io::Result<()> {
-    exchange(client, |line| {
-        let (reply, notes) = {
-            let mut control = lock(control);
-            (control.command(line), control.take_notes())
-        };
-        notes.iter().for_each(|note| log(note));
-        reply
-    })
-}
-
-/// A line with the counters that are not zero, if there are any.
-fn nonzero(label: &str, counters: &Value) -> String {
-    let some: Vec<_> = counters
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(_, n)| n.as_f64().is_some_and(|n| n > 0.))
-        .map(|(key, n)| format!("{key} {n}"))
-        .collect();
-    if some.is_empty() {
-        return String::new();
+/// Answer one connection on its own thread. The lock is held only to run the command, so
+/// that neither a slow client nor the log delays others or slot switches.
+pub fn answer(
+    control: &Mutex<Control>,
+    client: UnixStream,
+    log: &Log,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let line = match receive(&client)? {
+        Ok(line) => line,
+        Err(e) => return reply(&client, Err(e)),
+    };
+    if Command::parse(line.trim()).is_ok_and(|c| c.cmd == "watch" && c.target.is_none()) {
+        return serve_watcher(control, &client, stop);
     }
-    format!("\n  {label}: {}", some.join("  "))
+    let (result, notes) = {
+        let mut control = lock(control);
+        (control.command(&line), control.take_notes())
+    };
+    notes.iter().for_each(|note| log(note));
+    reply(&client, result)
+}
+/// Send the status now, after every change of what is watched, and otherwise from time to
+/// time. A watcher that does not read gets the latest status when it does, or is dropped
+/// when a line has not left within [`PATIENCE`].
+fn serve_watcher(
+    control: &Mutex<Control>,
+    client: &UnixStream,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let Some(_seat) = lock(control).seat() else {
+        let error = format!("there are already {MAX_WATCHERS} watchers");
+        return reply(client, Err(error));
+    };
+    let mut sent: Option<(Value, Instant)> = None;
+    let mut listening = true;
+    while !stop.load(Ordering::Relaxed) {
+        // A client may have closed only its own half. Writing to it tells.
+        let ended = listening && has_ended(client)?;
+        listening &= !ended;
+        let status = {
+            let control = lock(control);
+            let watched = control.watched();
+            let known = sent
+                .as_ref()
+                .is_some_and(|(last, at)| *last == watched && at.elapsed() < WATCH_EVERY);
+            (ended || !known).then(|| {
+                sent = Some((watched, Instant::now()));
+                control.status()
+            })
+        };
+        if let Some(status) = status {
+            reply(client, Ok(status))?;
+        }
+        std::thread::sleep(WATCH_POLL);
+    }
+    Ok(())
+}
+/// Whether the client will send no more. Whatever it did send is discarded.
+fn has_ended(client: &UnixStream) -> io::Result<bool> {
+    let mut discarded = [MaybeUninit::uninit(); 256];
+    match SockRef::from(client).recv_with_flags(&mut discarded, libc::MSG_DONTWAIT) {
+        Ok(n) => Ok(n == 0),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
-/// `status` as text for people.
-pub fn pretty(status: &Value) -> String {
-    let text = |v: &Value| match v {
+/// The counters that are not zero. Only what was lost is a dropout: a remote that is away
+/// misses frames without fault, and every healthy link has some longest delay.
+fn counters(prefix: &str, counters: &Value) -> String {
+    let (mut lost, mut delays, mut away) = (Vec::new(), Vec::new(), Vec::new());
+    for (key, n) in counters.as_object().into_iter().flatten() {
+        if n.as_f64().is_none_or(|n| n <= 0.) {
+            continue;
+        }
+        let group = match key.as_str() {
+            "offline_drops" => &mut away,
+            key if key.ends_with("_max_ms") => &mut delays,
+            _ => &mut lost,
+        };
+        group.push(format!("{key} {}", text(n)));
+    }
+    [
+        ("dropouts", lost),
+        ("longest delays", delays),
+        ("unheard while away", away),
+    ]
+    .into_iter()
+    .filter(|(_, group)| !group.is_empty())
+    .map(|(label, group)| format!("\n  {prefix}{label}: {}", group.join("  ")))
+    .collect()
+}
+fn text(v: &Value) -> String {
+    match v {
         Value::Null => "-".to_owned(),
         Value::String(s) => s.clone(),
         Value::Number(n) if n.is_f64() => format!("{:.1}", n.as_f64().unwrap_or(f64::NAN)),
         other => other.to_string(),
+    }
+}
+/// `route` and `slots`, the same as in the JSON.
+fn pretty_route(status: &Value) -> String {
+    let route = &status["route"];
+    if route.is_null() {
+        return String::new();
+    }
+    let target = match &route["target"] {
+        Value::Null => "-".into(),
+        t => format!("{} (slot {})", text(&t["name"]), text(&t["slot"])),
     };
+    let slot = |s: &Value| {
+        let state = match s["connected"] {
+            Value::Null => "local",
+            Value::Bool(true) => "up",
+            _ => "down",
+        };
+        format!("{} {} {state}", text(&s["id"]), text(&s["name"]))
+    };
+    let slots: Vec<_> = status["slots"].as_array().into_iter().flatten().collect();
+    let slots: Vec<_> = slots.into_iter().map(slot).collect();
+    format!(
+        "route {}  target {target}  keyboard slot {}  muted {}  away {}  changed by {} at {}\nslots {}\n",
+        text(&route["mode"]),
+        text(&route["keyboard_slot"]),
+        text(&route["muted"]),
+        text(&route["away"]),
+        text(&route["changed_by"]),
+        text(&route["changed_at"]),
+        slots.join("  "),
+    )
+}
+
+/// `status` as text for people.
+pub fn pretty(status: &Value) -> String {
     let capture = &status["capture"];
-    let mut out = format!(
+    let mut out = pretty_route(status);
+    out += &format!(
         "slot {}  locked {}  target {}  muted {}  route_gen {}\n",
         text(&status["slot"]),
         text(&status["locked"]),
@@ -468,7 +660,7 @@ pub fn pretty(status: &Value) -> String {
             text(&status["denoiser_fault"]),
         );
     }
-    out += &nonzero("local dropouts", &status["local_dropouts"]);
+    out += &counters("local ", &status["local_dropouts"]);
     for (name, r) in status["remotes"].as_object().into_iter().flatten() {
         let link = if r["connected"] == true { "up" } else { "down" };
         out += &format!("\n{name} (slot {}) {link}", text(&r["slot"]));
@@ -492,7 +684,7 @@ pub fn pretty(status: &Value) -> String {
         if !r["last_error"].is_null() {
             out += &format!("  last error: {}", text(&r["last_error"]));
         }
-        out += &nonzero("dropouts", &r["dropouts"]);
+        out += &counters("", &r["dropouts"]);
     }
     out
 }
@@ -507,6 +699,6 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         writeln!(server, "{{}}").unwrap();
         drop(server);
-        assert_eq!(read_line(&client).unwrap(), "{}\n");
+        assert_eq!(read_line(BufReader::new(client)).unwrap(), "{}\n");
     }
 }

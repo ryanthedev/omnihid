@@ -229,15 +229,27 @@ fn dbfs(level: f32) -> f64 {
     (20. * f64::from(level).log10()).max(-120.)
 }
 impl Live {
-    pub fn capture_json(&self) -> Value {
-        let capture = lock(&self.capture);
-        let (input, output) = (self.shared.meter().snapshot(), self.output.snapshot());
-        let state = match (self.test_tone, capture.state) {
+    pub fn capture_state(&self) -> String {
+        self.name_state(lock(&self.capture).state)
+    }
+    fn name_state(&self, state: Option<State>) -> String {
+        match (self.test_tone, state) {
             (Some(_), _) => "test_tone".into(),
             (None, None) => "starting".into(),
             (None, Some(State::Backoff { .. })) => "backoff".into(),
             (None, Some(state)) => format!("{state:?}").to_lowercase(),
-        };
+        }
+    }
+    /// Whether the sink on this remote is connected.
+    pub fn connected(&self, name: &str) -> bool {
+        self.remotes
+            .iter()
+            .any(|r| r.name == name && r.status().connected)
+    }
+    pub fn capture_json(&self) -> Value {
+        let capture = lock(&self.capture);
+        let (input, output) = (self.shared.meter().snapshot(), self.output.snapshot());
+        let state = self.name_state(capture.state);
         json!({
             "running": self.test_tone.is_some() || capture.state == Some(State::Running),
             "state": state,
@@ -605,9 +617,10 @@ impl Router {
                             continue;
                         }
                     };
-                    let (control, log) = (Arc::clone(&control), Arc::clone(&log));
+                    let (control, log, stop) =
+                        (Arc::clone(&control), Arc::clone(&log), Arc::clone(&stop));
                     // A client that hangs up early only loses its own reply.
-                    thread::spawn(move || answer(&control, client, &log));
+                    thread::spawn(move || answer(&control, client, &log, &stop));
                 }
             })?;
         }

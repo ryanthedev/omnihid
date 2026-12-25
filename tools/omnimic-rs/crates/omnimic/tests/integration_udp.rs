@@ -14,7 +14,7 @@ use omnimic::{
         rt::has_time_constraint,
     },
     config::Config,
-    control::request,
+    control::{request, watch},
     net::{Discover, Interface},
     ops::{Call, Layout, Ops, Reply, Runner, Timing, VERSION},
     proto::{
@@ -663,6 +663,50 @@ fn a_pinned_remote_misses_no_frame_while_the_keyboard_moves() {
     }
     rig.assert_no_bleed();
     rig.finish(0);
+}
+
+#[test]
+fn a_watcher_hears_when_a_remote_or_the_microphone_goes_away() {
+    let rig = Rig::start(REKEY_AFTER_MS);
+    rig.until_playing("ska");
+    let path = rig.dir.path().join("studio/control.sock");
+    let (tell, news) = std::sync::mpsc::channel();
+    // It ends with the router.
+    let watcher = thread::spawn(move || {
+        watch(&path, |status| {
+            let _ = tell.send((Instant::now(), status.clone()));
+            Ok(())
+        })
+    });
+    let until = |what: &str, done: &dyn Fn(&Value) -> bool| {
+        loop {
+            let (at, status) = news.recv_timeout(Duration::from_secs(10)).expect(what);
+            if done(&status) {
+                return at;
+            }
+        }
+    };
+    until("ska is up", &|s| s["slots"][0]["connected"] == true);
+
+    rig.offline.store(true, Ordering::SeqCst);
+    let ska = &rig.sinks["ska"];
+    ska.events.store(event::SERVICE_RESTARTED, Ordering::SeqCst);
+    let told = until("ska is down", &|s| s["slots"][0]["connected"] == false);
+    // Long before a line would have come anyway.
+    let known = rig.until("ska disconnects", |s| s["slots"][0]["connected"] == false);
+    assert_eq!(known["remotes"]["ska"]["connected"], false);
+    assert!(told.elapsed() < Duration::from_secs(1));
+    rig.offline.store(false, Ordering::SeqCst);
+    until("ska returns", &|s| s["slots"][0]["connected"] == true);
+
+    rig.mic
+        .events
+        .store(event::SERVICE_RESTARTED, Ordering::SeqCst);
+    until("capture stops", &|s| s["capture"]["state"] != "running");
+    until("capture returns", &|s| s["capture"]["state"] == "running");
+    rig.finish(1);
+    let end = watcher.join().unwrap().unwrap_err();
+    assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
 }
 
 /// Serve one connection that names the Studio's overlay address, and return every overlay

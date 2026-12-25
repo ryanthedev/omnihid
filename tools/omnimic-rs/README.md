@@ -33,9 +33,9 @@ If anything is wrong, `omnimic rollback-v1` returns to v1.
 
 | Command | What it does |
 | --- | --- |
-| `omnimic status [--pretty] [--watch]` | The router's state, as JSON or text |
+| `omnimic status [--pretty] [--watch]` | The router's state, as JSON or text. `--watch` goes on after every change. See [Control socket](#control-socket) |
 | `omnimic mute`, `unmute`, `toggle-mute` | Silence every remote, or stop doing so |
-| `omnimic lock <slot or name>`, `unlock` | Pin the route, or follow OmniHID again |
+| `omnimic pin <slot or name>`, `follow` | Pin the route, or follow OmniHID again. `lock` and `unlock` are the same. See [Pinned microphone](#pinned-microphone) |
 | `omnimic logs` | Print the router's log |
 | `omnimic devices` | Audio devices, by the names that `input_device` accepts |
 | `omnimic driver <build\|status\|install\|uninstall>` | The virtual microphone. See [OmniMic.driver](#omnimicdriver) |
@@ -54,7 +54,7 @@ If anything is wrong, `omnimic rollback-v1` returns to v1.
 
 ## Pinned microphone
 
-`omnimic lock ska` sends the microphone to `ska` until `omnimic unlock`, wherever the keyboard
+`omnimic pin ska` sends the microphone to `ska` until `omnimic follow`, wherever the keyboard
 and mouse are. While the route is pinned, a slot switch, a restart of the board and a missing
 serial log do not interrupt the audio. Without a pin the route follows OmniHID, and is silent
 while the board switches or restarts.
@@ -63,8 +63,8 @@ The keyboard can do the same. The firmware prints a line in the serial log for e
 
 | Chord | Line | Same as |
 | --- | --- | --- |
-| `LAlt+Shift+1` to `4` | `OMNIMIC cmd=pin slot=N` (`N` is `0` to `3`) | `omnimic lock N` |
-| `LAlt+Shift+0` | `OMNIMIC cmd=follow` | `omnimic unlock` |
+| `LAlt+Shift+1` to `4` | `OMNIMIC cmd=pin slot=N` (`N` is `0` to `3`) | `omnimic pin N` |
+| `LAlt+Shift+0` | `OMNIMIC cmd=follow` | `omnimic follow` |
 | `LAlt+Shift+M` | `OMNIMIC cmd=mute-toggle` | `omnimic toggle-mute` |
 
 A slot that is not in the config is refused, and the route stays. Pinning the slot without a
@@ -78,6 +78,50 @@ keyboard or a command made it.
   again.
 - Mute silences a pinned route too, and moving the pin silences the old Mac before the new one
   is heard.
+
+## Control socket
+
+Other programs on the Studio can read and change the route at `~/.config/omnimic/control.sock`,
+a Unix stream socket that only the router's user may open. Send one command as a line. The
+router answers with one line of JSON and closes the connection. If something is wrong, the
+answer is `{"error": "..."}`.
+
+| Command | What it does |
+| --- | --- |
+| `status` | The state |
+| `watch` | The state now and after each change. The connection stays open |
+| `pin <slot or name>` or `lock ...` | Pin the route |
+| `follow` or `unlock` | Follow the keyboard |
+| `mute`, `unmute`, `toggle-mute` | Silence everything, or stop doing so |
+| `diag` | The state with every recent round trip |
+
+A command may also be JSON: `{"cmd": "pin", "target": "ska"}`. Those that change something
+answer with the new state. Try it:
+
+```sh
+printf 'pin ska\n' | nc -U ~/.config/omnimic/control.sock
+```
+
+In the state, `route` says where the microphone goes:
+
+| Key | Meaning |
+| --- | --- |
+| `mode` | `pinned` or `follow` |
+| `target` | `{"slot": 0, "name": "ska"}`, or `null` when silent. The pinned slot is in `locked`, also while muted |
+| `keyboard_slot` | The slot that OmniHID controls, or `null` while it switches, restarts or is not known |
+| `muted` | Whether everything is muted |
+| `away` | `true` when pinned to another slot than the keyboard's. `false` while that is not known |
+| `changed_by` | What last changed the mode, pinned slot, target or mute: `keyboard` (a chord, a slot switch or the serial log), `control` (a command) or `start` |
+| `changed_at` | When, in UTC: `2026-12-24T20:15:00.123Z` |
+
+`slots` lists the configured slots as `{"id": 0, "name": "ska", "connected": true}`. `connected`
+is `null` for a slot without a remote, which is the Studio's own.
+
+`watch` sends the whole state as one line at once, again when `route`, `slots` or
+`capture.state` changes, and at least every 5 s. Read until the connection closes, which
+means that the router stopped. Changes in quick succession may arrive as one line, which has
+the latest state. A watcher that does not read is disconnected after some seconds. There can be
+16 watchers, and the next one gets an error.
 
 ## Deploy
 
@@ -247,7 +291,9 @@ More than one can apply. This is evidence and no proof: compare several lines, a
 those times, before you change anything. Route changes, stopped remotes and reconnects are not
 reported.
 
-`omnimic status` has the totals since the router started, and `omnimic diag` sums up the last
+`omnimic status` has the totals since the router started. With `--pretty`, `dropouts` shows only
+what was lost. The longest delays, and frames that nobody heard because the remote was away, are
+listed apart, since they are normal on a healthy remote. `omnimic diag` sums up the last
 hour by origin and says what to check next.
 
 ## Selftest

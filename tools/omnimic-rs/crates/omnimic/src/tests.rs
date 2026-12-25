@@ -8,8 +8,16 @@ use crate::{
 };
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{PermissionsExt, symlink},
+    io::{BufRead, BufReader, Write},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixStream,
+    },
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 use tempfile::tempdir;
@@ -887,4 +895,335 @@ fn dsp_config_parses_all_denoiser_options_and_status_exposes_telemetry() {
         text.contains("dsp denoiser dfn3  attenuation_limit_db -  mix 0.8  us p50/p95/max 0/0/0  overloads 0  missed 0  fault false"),
         "{text}"
     );
+}
+
+/// `route` without the time, which must be a UTC time.
+fn route_of(status: &serde_json::Value) -> serde_json::Value {
+    let mut route = status["route"].clone();
+    let at = route.as_object_mut().unwrap().remove("changed_at").unwrap();
+    let at = at.as_str().unwrap();
+    assert!(at.len() == 24 && at.ends_with('Z'), "{at}");
+    route
+}
+#[test]
+fn status_describes_the_route_in_one_place() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("latest");
+    fs::write(&path, "booting into slot 0\n").unwrap();
+    let mut control = Control::new(Config::default(), dir.path().join("state.json")).unwrap();
+    control.follow(LogTail::new(path).follow(), Instant::now());
+    let ska = serde_json::json!({"slot": 0, "name": "ska"});
+    let vana = serde_json::json!({"slot": 2, "name": "vana"});
+    let null = serde_json::Value::Null;
+    let none = || null.clone();
+    // Step, mode, target, slot of the keyboard, muted, away, and who changed it last.
+    for (step, mode, target, keyboard, muted, away, by) in [
+        // What the log said before the router started is nobody's change.
+        ("", "follow", ska.clone(), Some(0), false, false, "start"),
+        (
+            "pin vana",
+            "pinned",
+            vana.clone(),
+            Some(0),
+            false,
+            true,
+            "control",
+        ),
+        // This moves only the keyboard, not the route.
+        (
+            "> switching slot 0 -> 2",
+            "pinned",
+            vana.clone(),
+            None,
+            false,
+            false,
+            "control",
+        ),
+        (
+            "> slot 2 switch complete",
+            "pinned",
+            vana.clone(),
+            Some(2),
+            false,
+            false,
+            "control",
+        ),
+        (
+            "> OMNIMIC cmd=mute-toggle",
+            "pinned",
+            none(),
+            Some(2),
+            true,
+            false,
+            "keyboard",
+        ),
+        (
+            "unmute",
+            "pinned",
+            vana.clone(),
+            Some(2),
+            false,
+            false,
+            "control",
+        ),
+        (
+            "follow",
+            "follow",
+            vana.clone(),
+            Some(2),
+            false,
+            false,
+            "control",
+        ),
+        (
+            "> switching slot 2 -> 0",
+            "follow",
+            none(),
+            None,
+            false,
+            false,
+            "keyboard",
+        ),
+        (
+            "> slot 0 switch complete",
+            "follow",
+            ska.clone(),
+            Some(0),
+            false,
+            false,
+            "keyboard",
+        ),
+        ("follow", "follow", ska, Some(0), false, false, "keyboard"),
+        // Nobody can be heard on a slot that is not in the config.
+        (
+            "> slot 3 switch complete",
+            "follow",
+            none(),
+            Some(3),
+            false,
+            false,
+            "keyboard",
+        ),
+    ] {
+        match step.strip_prefix("> ") {
+            Some(line) => control.feed(line, Instant::now()),
+            None if step.is_empty() => {}
+            None => drop(control.command(step).unwrap()),
+        }
+        let expected = serde_json::json!({
+            "mode": mode, "target": target, "keyboard_slot": keyboard, "muted": muted,
+            "away": away, "changed_by": by,
+        });
+        assert_eq!(route_of(&control.status()), expected, "{step}");
+    }
+    assert_eq!(
+        control.status()["slots"],
+        serde_json::json!([
+            {"id": 0, "name": "ska", "connected": false},
+            // The Studio's own slot has no remote that could be connected.
+            {"id": 1, "name": "mac", "connected": null},
+            {"id": 2, "name": "vana", "connected": false},
+        ])
+    );
+}
+#[test]
+fn pretty_status_shows_the_route_and_the_slots() {
+    let dir = tempdir().unwrap();
+    let mut control = control_at(&dir, "booting into slot 0");
+    let mut status = control.command("pin vana").unwrap();
+    status["slots"][0]["connected"] = true.into();
+    let text = pretty(&status);
+    for part in [
+        "route pinned  target vana (slot 2)  keyboard slot 0  muted false  away true  changed by control at 20",
+        "slots 0 ska up  1 mac local  2 vana down",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    let text = pretty(&control.command("mute").unwrap());
+    assert!(text.contains("route pinned  target -  "), "{text}");
+}
+#[test]
+fn pretty_status_tells_losses_from_what_is_normal() {
+    let remote = |dropouts| {
+        pretty(&serde_json::json!({
+            "local_dropouts": {"mic_gaps": 0, "offline_drops": 7, "underruns": 0},
+            "remotes": {"ska": {"slot": 0, "connected": true, "dropouts": dropouts}},
+        }))
+    };
+    let healthy = remote(serde_json::json!({
+        "lost": 0, "offline_drops": 12, "late_max_ms": 0.0, "send_gap_max_ms": 11.5,
+        "arrival_gap_max_ms": 14.25, "sink_pause_max_ms": 10.0,
+    }));
+    assert!(!healthy.contains("dropouts"), "{healthy}");
+    let delays =
+        "\n  longest delays: arrival_gap_max_ms 14.2  send_gap_max_ms 11.5  sink_pause_max_ms 10.0";
+    assert!(healthy.contains(delays), "{healthy}");
+    assert!(
+        healthy.contains("\n  unheard while away: offline_drops 12"),
+        "{healthy}"
+    );
+    assert!(
+        healthy.contains("\n  local unheard while away: offline_drops 7"),
+        "{healthy}"
+    );
+
+    let lossy = remote(serde_json::json!({
+        "lost": 3, "underruns": 1, "offline_drops": 12, "send_gap_max_ms": 11.5,
+    }));
+    assert!(
+        lossy.contains("\n  dropouts: lost 3  underruns 1\n"),
+        "{lossy}"
+    );
+}
+
+/// A control socket whose clients are served as the router serves them.
+struct Server {
+    dir: tempfile::TempDir,
+    control: Arc<Mutex<Control>>,
+    stop: Arc<AtomicBool>,
+}
+impl Server {
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let control = Arc::new(Mutex::new(control_at(&dir, "booting into slot 0")));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = bind(&dir.path().join("sock")).unwrap();
+        let shared = (Arc::clone(&control), Arc::clone(&stop));
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let (control, stop) = shared.clone();
+                thread::spawn(move || answer(&control, client.unwrap(), &log_nowhere(), &stop));
+            }
+        });
+        Self { dir, control, stop }
+    }
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("sock")
+    }
+    fn watcher(&self) -> Watcher {
+        let mut stream = UnixStream::connect(self.path()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(b"watch\n").unwrap();
+        Watcher(BufReader::new(stream))
+    }
+    fn command(&self, command: &str) -> serde_json::Value {
+        request(&self.path(), command).unwrap()
+    }
+}
+fn log_nowhere() -> crate::transport::Log {
+    Arc::new(|_| {})
+}
+struct Watcher(BufReader<UnixStream>);
+impl Watcher {
+    /// The next line, or `None` once the router has closed the connection.
+    fn line(&mut self) -> Option<serde_json::Value> {
+        let mut line = String::new();
+        (self.0.read_line(&mut line).unwrap() > 0).then(|| serde_json::from_str(&line).unwrap())
+    }
+}
+#[test]
+fn a_watcher_hears_of_every_change_and_that_nothing_changes() {
+    let server = Server::new();
+    let mut watcher = server.watcher();
+    let first = watcher.line().unwrap();
+    assert_eq!(first["route"]["target"]["name"], "ska");
+    for (command, mode, target) in [
+        ("pin vana", "pinned", serde_json::json!("vana")),
+        ("mute", "pinned", serde_json::Value::Null),
+        ("unmute", "pinned", serde_json::json!("vana")),
+        ("follow", "follow", serde_json::json!("ska")),
+    ] {
+        let reply = server.command(command);
+        let status = watcher.line().unwrap();
+        assert_eq!(status["route"], reply["route"], "{command}");
+        assert_eq!(status["route"]["mode"], mode);
+        assert_eq!(status["route"]["target"]["name"], target);
+    }
+    // The keyboard moves without changing a pinned route.
+    server.command("pin vana");
+    watcher.line().unwrap();
+    crate::transport::lock(&server.control).feed("slot 2 switch complete", Instant::now());
+    assert_eq!(watcher.line().unwrap()["route"]["away"], false);
+    // A change of nothing that is watched is no reason for a line, but time is.
+    let quiet = Instant::now();
+    server.command("status");
+    watcher.line().unwrap();
+    let waited = quiet.elapsed();
+    assert!((3.0..5.0).contains(&waited.as_secs_f64()), "{waited:?}");
+    // The router ends it when it stops.
+    server.stop.store(true, Ordering::Relaxed);
+    assert!(watcher.line().is_none());
+}
+#[test]
+fn sixteen_watchers_at_most_and_none_of_them_holds_up_anyone() {
+    let server = Server::new();
+    // None of these reads anything beyond its first line.
+    let mut watchers: Vec<_> = (0..16).map(|_| server.watcher()).collect();
+    for watcher in &mut watchers {
+        assert!(watcher.line().unwrap()["route"].is_object());
+    }
+    let mut refused = server.watcher();
+    assert!(
+        refused.line().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("16")
+    );
+    assert!(refused.line().is_none());
+
+    // Enough changes to fill every socket buffer.
+    let mut slowest = Duration::ZERO;
+    for i in 0..60 {
+        let start = Instant::now();
+        let line = format!("slot {} switch complete", [0, 2][i % 2]);
+        crate::transport::lock(&server.control).feed(&line, start);
+        assert!(server.command("status")["error"].is_null());
+        slowest = slowest.max(start.elapsed());
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+    // Dead and stuck watchers make room for others.
+    drop(watchers);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while server.watcher().line().unwrap().get("error").is_some() {
+        assert!(Instant::now() < deadline, "the places are never freed");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+/// `printf 'watch\n' | nc -U control.sock` ends its own half of the connection.
+#[test]
+fn a_watcher_that_only_listens_stays() {
+    let server = Server::new();
+    let mut watcher = server.watcher();
+    watcher
+        .0
+        .get_ref()
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    watcher.line().unwrap();
+    server.command("pin vana");
+    while watcher.line().unwrap()["route"]["mode"] != "pinned" {}
+}
+#[test]
+fn the_watch_client_follows_until_told_to_stop() {
+    let server = Server::new();
+    let mut seen = Vec::new();
+    let end = watch(&server.path(), |status| {
+        seen.push(status["route"]["mode"].clone());
+        match seen.len() {
+            1 => drop(server.command("pin vana")),
+            _ => return Err(std::io::Error::other("enough")),
+        }
+        Ok(())
+    });
+    assert_eq!(end.unwrap_err().to_string(), "enough");
+    assert_eq!(seen, ["follow", "pinned"]);
+    // A router that stops is an error, and not the end of the news.
+    let end = watch(&server.path(), |_| {
+        server.stop.store(true, Ordering::Relaxed);
+        Ok(())
+    });
+    assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
 }
