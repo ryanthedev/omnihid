@@ -82,7 +82,7 @@ impl Resampler {
         self.phase = 1.;
     }
 }
-fn hermite([a, b, c, d]: [f64; 4], t: f64) -> f64 {
+pub fn hermite([a, b, c, d]: [f64; 4], t: f64) -> f64 {
     let c1 = (c - a) / 2.;
     let c2 = a - 2.5 * b + 2. * c - d / 2.;
     let c3 = (d - a) / 2. + 1.5 * (b - c);

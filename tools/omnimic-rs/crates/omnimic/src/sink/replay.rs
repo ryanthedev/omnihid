@@ -9,7 +9,11 @@ use crate::{
         backend::Clock,
         playback::{BufferMut, PlaybackIo},
     },
-    dsp::{BLOCK, RATE, dither::Dither, resample::Resampler},
+    dsp::{
+        BLOCK, RATE,
+        dither::Dither,
+        resample::{Resampler, hermite},
+    },
     process,
 };
 use rtrb::RingBuffer;
@@ -38,6 +42,9 @@ const EXCESS: u64 = RATE as u64 / 10;
 const NEARBY: usize = 3 * BLOCK;
 /// The input is compared a little further, because the resampler moves the output by a few samples.
 const SLACK: usize = 32;
+/// Positions between two samples at which the input is read as well. Drift correction reads it
+/// anywhere, and the same sound then has other steps, a few percent larger at times.
+const POSITIONS: u8 = 8;
 /// Rounding in the dither, the buffer and the resampler.
 const ROUNDING: f32 = 2. / 32_768.;
 const LONGEST_DELAY_MS: f64 = 60_000.;
@@ -113,6 +120,9 @@ pub struct Report {
     /// By how much a step in the output within 10 ms after a join, or during an insertion,
     /// exceeds the largest one of the input nearby. Full scale is 1.
     pub largest_join_excess: f64,
+    /// The same, but the input is also read between its samples, as drift correction does it
+    /// everywhere. What is left was made by the join.
+    pub largest_join_click: f64,
 }
 
 #[derive(Clone)]
@@ -242,17 +252,29 @@ impl Heard {
     }
     /// The largest step from the start of `join` on beyond those of the input that can be heard
     /// there. What a voice that stops goes on with is taken from up to 30 ms before.
-    fn excess(join: &Join, input: &[f32], output: &[f32]) -> f32 {
-        let steepest = |samples: &[f32], from: u64, before: usize, to: u64, after: usize| {
-            let from = (from as usize).saturating_sub(before);
-            let part = samples.get(from..samples.len().min(to as usize + after));
-            let steps = part.unwrap_or_default().windows(2);
-            steps.map(|w| (w[1] - w[0]).abs()).fold(0., f32::max)
+    /// The input is read at so many `positions` for each sample.
+    fn excess(join: &Join, input: &[f32], output: &[f32], positions: u8) -> f32 {
+        fn part(samples: &[f32], from: usize, to: usize) -> &[f32] {
+            samples.get(from..samples.len().min(to)).unwrap_or_default()
+        }
+        let expected = |at: u64| {
+            let (at, around) = (at as usize, NEARBY + SLACK);
+            let near = part(input, at.saturating_sub(around), at + around);
+            let steps = near.array_windows().flat_map(|w: &[f32; 5]| {
+                let [a, b, c, d, e] = w.map(f64::from);
+                (0..positions).map(move |n| {
+                    let position = f64::from(n) / f64::from(positions);
+                    let step = hermite([b, c, d, e], position) - hermite([a, b, c, d], position);
+                    step.abs() as f32
+                })
+            });
+            steps.fold(0., f32::max)
         };
-        let expected = |at| steepest(input, at, NEARBY + SLACK, at, NEARBY + SLACK);
         let expected = expected(join.input.0).max(expected(join.input.1));
-        let (start, end) = join.output;
-        steepest(output, start, 1, end, BLOCK - SLACK) - expected - ROUNDING
+        let (start, end) = (join.output.0 as usize, join.output.1 as usize);
+        let heard = part(output, start - 1, end + BLOCK - SLACK);
+        let steps = heard.windows(2).map(|w| (w[1] - w[0]).abs());
+        steps.fold(0., f32::max) - expected - ROUNDING
     }
     fn report(&self, input: &[f32], output: &[f32]) -> Report {
         let ms = |samples: u64| samples as f64 * 1000. / f64::from(RATE);
@@ -263,6 +285,10 @@ impl Heard {
             f64::from((output[at] - output[at - 1]).abs())
         };
         let any = |x: f64| (heard > 0).then_some(x);
+        let excess = |positions| {
+            let excess = |join| f64::from(Self::excess(join, input, output, positions));
+            self.joins.iter().map(excess).fold(0., f64::max)
+        };
         Report {
             never_played_ms: ms(self.played.len() as u64 - heard),
             caught_up_ms: ms(self.merged),
@@ -273,11 +299,8 @@ impl Heard {
             longest_latency_ms: any(ms(self.longest)),
             mean_latency_ms: any(ms(self.total) / timed.max(1) as f64),
             largest_join_step: self.cuts.iter().map(cut).fold(self.step, f64::max),
-            largest_join_excess: self
-                .joins
-                .iter()
-                .map(|join| f64::from(Self::excess(join, input, output)))
-                .fold(0., f64::max),
+            largest_join_excess: excess(1),
+            largest_join_click: excess(POSITIONS),
         }
     }
 }
@@ -460,7 +483,7 @@ pub fn run_cli(input: &Path, link: &Path, output: &Path, as_json: bool) -> io::R
          above target    {:.1} s, at most {:.1} s at once\n\
          longest latency {}\n\
          mean latency    {}\n\
-         largest step    {:.4}, {:.4} more than in the input nearby",
+         largest step    {:.4}, {:.4} more than in the input nearby, {:.4} of it a click",
         report.never_played_ms,
         report.caught_up_ms,
         report.inserted_ms,
@@ -471,6 +494,7 @@ pub fn run_cli(input: &Path, link: &Path, output: &Path, as_json: bool) -> io::R
         latency(report.mean_latency_ms),
         report.largest_join_step,
         report.largest_join_excess,
+        report.largest_join_click,
     ))
 }
 
@@ -665,8 +689,11 @@ mod tests {
                 mean_latency_ms: Some((96. * 20. + 384. * 120. + 240. * 115.) / 720.),
                 largest_join_step: 0.375,
                 largest_join_excess: f64::from(0.125 - ROUNDING),
+                // Between its samples, the largest step of the input is a little larger.
+                largest_join_click: report.largest_join_click,
             }
         );
+        assert!((0.12..0.122).contains(&report.largest_join_click));
         // Dropped audio leaves a step in the output that nothing rendered shows.
         heard.cuts.push(1000);
         assert_eq!(heard.report(&input, &output).largest_join_step, 0.4375);
