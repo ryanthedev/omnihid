@@ -3,10 +3,12 @@
  *
  * The bridge is the central routing module. Adapters call hid_bridge_on_keyboard()
  * and hid_bridge_on_mouse() directly from their receive callbacks. The bridge
- * checks each keyboard report against the target switcher: switch combos
- * (LAlt+1-4) are consumed and trigger a zero-report release to the old target;
- * all other reports are forwarded to the currently active target. Mouse events
- * always pass through without interception.
+ * offers each keyboard report to settings mode, which consumes it while active,
+ * then to the mic chords (LAlt+Shift+1-4/0/M), which remove their own keys from
+ * it, then to the target switcher: switch combos (LAlt+1-4) are consumed and
+ * trigger a zero-report release to the old target. What is left is forwarded to
+ * the currently active target. Mouse events always pass through without
+ * interception.
  *
  * No ESP-IDF includes -- compiles with plain gcc for host-based testing.
  *
@@ -37,12 +39,14 @@ void hid_bridge_init(const hid_output_port_t *output, uint8_t initial_target);
 /*
  * Process a keyboard report received from the input adapter.
  *
- * If the report is a LAlt+1-4 combo:
+ * While settings mode is active the report is consumed by it.
+ * Keys of a mic chord (see mic_chords.h) are removed from the report first.
+ * If the report is a LAlt+1-4 combo (without Shift):
  *   - The combo is consumed (not forwarded)
  *   - A zero keyboard report and zero mouse report are sent to the old target
  *   - The active target is updated
  * Otherwise:
- *   - The report is forwarded to the active target via the output port
+ *   - The rest of the report is forwarded to the active target via the output port
  */
 void hid_bridge_on_keyboard(const hid_keyboard_report_t *report);
 

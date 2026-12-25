@@ -3,9 +3,10 @@
  *
  * Detection logic:
  *   1. If Left Alt modifier bit is NOT set, forward (return false)
- *   2. Scan all 6 key slots for keys 1-4 (0x1E-0x21)
- *   3. If found: compute target index, update state, invoke callback, consume
- *   4. If not found: forward (LAlt held for other combos)
+ *   2. If a Shift is held too, forward: LAlt+Shift+1-4 belongs to mic_chords
+ *   3. Scan all 6 key slots for keys 1-4 (0x1E-0x21)
+ *   4. If found: compute target index, update state, invoke callback, consume
+ *   5. If not found: forward (LAlt held for other combos)
  */
 #include "core/target_switcher.h"
 
@@ -24,7 +25,8 @@ void target_switcher_init(uint8_t initial_target, target_switch_cb_t on_switch,
 
 bool target_switcher_check_and_consume(const hid_keyboard_report_t *report)
 {
-    if ((report->modifiers & HID_MOD_LEFT_ALT) == 0) {
+    if ((report->modifiers & HID_MOD_LEFT_ALT) == 0 ||
+        (report->modifiers & HID_MOD_ANY_SHIFT) != 0) {
         return false;
     }
 

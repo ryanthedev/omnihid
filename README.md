@@ -11,7 +11,30 @@ These chords are handled by the device and never reach the computer.
 | Chord | Action |
 |---|---|
 | `LAlt` + `1` … `4` | Switch to target 1-4 (restarts BLE while USB Host stays connected) |
+| `LAlt` + `Shift` + `1` … `4` | Pin the OmniMic microphone to slot 0-3; the keyboard target stays where it is |
+| `LAlt` + `Shift` + `0` | Microphone follows the keyboard target again |
+| `LAlt` + `Shift` + `M` | Toggle microphone mute |
 | `LAlt` + `S` | Enter / leave settings mode |
+
+### Microphone chords
+
+Either `Shift` works. OmniHID does not touch the microphone itself: it announces
+the request on the serial log, and the OmniMic router on the Mac, which tails
+that log, acts on it. Each press prints exactly one line, at INFO level whether
+or not diagnostic logging is on. These payloads are a stable interface:
+
+| Chord | Log payload |
+|---|---|
+| `LAlt+Shift+1` … `4` | `OMNIMIC cmd=pin slot=N` (`N` = 0-3) |
+| `LAlt+Shift+0` | `OMNIMIC cmd=follow` |
+| `LAlt+Shift+M` | `OMNIMIC cmd=mute-toggle` |
+
+As with every log line, the ESP-IDF prefix comes first:
+`I (12345) omnihid: OMNIMIC cmd=follow`.
+
+Holding a chord does not repeat it. The digit or `M` stays hidden from the
+computer until it is released, even if the modifiers go up first; other keys and
+the modifiers are forwarded as usual. In settings mode these chords do nothing.
 
 ### Settings mode
 

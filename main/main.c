@@ -12,6 +12,9 @@
  *
  * Target switching (LAlt+1-4) keeps USB Host running. A worker saves bonds,
  * persists the new slot and restarts BLE with its MAC, bonds and name.
+ *
+ * Microphone chords (LAlt+Shift+1-4, 0, M) only print a line for the OmniMic
+ * router on the Mac; they leave the keyboard target alone.
  */
 #include <stdio.h>
 
@@ -29,6 +32,7 @@
 #include "adapters/usb_hid_adapter.h"
 #include "adapters/vial_rgb_adapter.h"
 #include "core/hid_bridge.h"
+#include "core/mic_chords.h"
 #include "core/mouse_settings.h"
 #include "core/settings_mode.h"
 #include "core/scroll_filter.h"
@@ -134,6 +138,15 @@ static void on_forget(bool confirmed, void *ctx)
     ble_hid_adapter_forget_current_target();
 }
 
+/* Announce a microphone chord to the OmniMic router, which tails this log. The
+ * line is a stable interface (see mic_chords.h): always INFO, never gated on
+ * diag_enabled(). */
+static void on_mic_command(const char *payload, void *ctx)
+{
+    (void)ctx;
+    ESP_LOGI(TAG, "%s", payload);
+}
+
 static void on_diag_changed(bool enabled, void *ctx)
 {
     (void)ctx;
@@ -222,6 +235,7 @@ void app_main(void)
     diag_init(on_diag_changed, NULL);
     settings_mode_set_key_cb(on_key_report, NULL);
     settings_mode_set_forget_cb(on_forget, NULL);
+    mic_chords_init(on_mic_command, NULL);
     ESP_LOGI(TAG, "mouse sensitivity %u.%ux (LAlt+S to adjust)",
              SENS_WHOLE(mouse_settings_get_level()),
              SENS_TENTHS(mouse_settings_get_level()));
