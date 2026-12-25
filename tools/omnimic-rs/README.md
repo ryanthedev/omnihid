@@ -2,17 +2,19 @@
 
 `omnimic` sends the Mac Studio's microphone to whichever Mac OmniHID is controlling. The
 router runs on the Studio as a LaunchAgent. It starts `omnimic sink` on each remote over SSH,
-sends encrypted audio over UDP, and the sink plays it into `BlackHole 2ch`, which apps there
-use as their microphone.
+sends encrypted audio over UDP, and the sink plays it into a virtual microphone, which apps
+there use as their input: `OmniMic` if its [driver](#omnimicdriver) is installed and live, and
+otherwise `BlackHole 2ch`. With the driver on the Studio, apps there get the same audio.
 
-Router and remotes run the same binary, and must run the same build.
+Router and remotes run the same binary, and must run the same build. A sink of a build with
+another protocol is refused, and the log says to run `omnimic deploy`.
 
 ## Requirements
 
 - **Studio:** Rust (edition 2024), a *Developer ID Application* certificate with its private
   key in the keychain, and `tools/serial_log.py` maintaining `latest.log`.
-- **Each remote:** `BlackHole 2ch`, and SSH that works without a prompt from the Studio.
-  Check with `ssh -oBatchMode=yes ska true`.
+- **Each remote:** OmniMic.driver or `BlackHole 2ch`, and SSH that works without a prompt from
+  the Studio. Check with `ssh -oBatchMode=yes ska true`.
 
 ## Cutover from v1
 
@@ -36,6 +38,8 @@ If anything is wrong, `omnimic rollback-v1` returns to v1.
 | `omnimic lock <slot or name>`, `unlock` | Pin the route, or follow OmniHID again |
 | `omnimic logs` | Print the router's log |
 | `omnimic devices` | Audio devices, by the names that `input_device` accepts |
+| `omnimic driver <build\|status\|install\|uninstall>` | The virtual microphone. See [OmniMic.driver](#omnimicdriver) |
+| `omnimic process <in.wav> [out.wav]` | Run a recording through the DSP chain. See [Process](#process) |
 | `omnimic denoiser <off\|rnnoise\|dfn3>` | Choose the live noise suppression. See [Denoiser](#denoiser) |
 | `omnimic config migrate` | Rewrite the config with every v2 key |
 | `omnimic deploy [--allow-adhoc]` | Replace the binary on every remote |
@@ -52,8 +56,8 @@ If anything is wrong, `omnimic rollback-v1` returns to v1.
 
 `deploy` builds a release when it runs from this workspace, and otherwise ships itself. On
 each remote it uploads to a temporary file next to `remote_bin`. It replaces the old binary
-only if the new one arrived complete, reports the Studio's `--version`, and can use
-`BlackHole 2ch`. Otherwise the old binary stays. One failing remote does not hold up the
+only if the new one arrived complete, reports the Studio's `--version`, and can use `OmniMic`
+or `BlackHole 2ch`. Otherwise the old binary stays. One failing remote does not hold up the
 others, but the command then exits with 1.
 
 A wrong sample rate of `BlackHole 2ch` is only a warning, because the sink corrects it. A wrong
@@ -66,6 +70,33 @@ another name, such as a link.
 A running router keeps using the old sinks. Restart it with `omnimic stop && omnimic start`.
 
 `--version` ends in a hash of the sources, so two different builds never look alike.
+
+## OmniMic.driver
+
+A CoreAudio plug-in that adds a microphone named `OmniMic`. Unlike BlackHole it has no output,
+so no app can play into it by mistake. Sinks prefer it when it is live.
+
+| Command | What it does |
+| --- | --- |
+| `omnimic driver install` | Build, sign and install it on this Mac |
+| `omnimic driver install --remote <alias or all>` | The same on remotes. The alias is the slot's `ssh` value |
+| `omnimic driver status [--json] [--remote ...]` | Whether it is installed and live, its version and its clients |
+| `omnimic driver uninstall [--remote ...]` | Remove it |
+| `omnimic driver build [--out DIR] [--producer-uid UID]` | Only build and sign it |
+
+Installing and uninstalling need `sudo` on the Mac in question, which asks for the password in
+a terminal. They restart `coreaudiod`, so **all audio on that Mac is interrupted**. Afterwards
+the command checks that the driver is live, or gone. If a new driver does not come up, the
+previous one is restored. Nothing happens if the same driver is already live, unless you add
+`--force`.
+
+The driver accepts audio from one user only, whose id is built in: the user who installs it,
+or on a remote the SSH user. `install --bundle PATH` installs a driver that was built earlier,
+if it has the right id. For `--allow-adhoc`, see [Signing](#signing).
+
+Sinks choose their device when they start, so restart the router after a change on a remote:
+`omnimic stop && omnimic start`. Then select `OmniMic` as the microphone in your apps.
+On the Studio, `privacy.local_mode` decides when its own `OmniMic` carries audio.
 
 ## Signing
 
@@ -138,20 +169,72 @@ A config that already names `"overload_policy": "silence"` keeps it. Earlier ver
 `omnimic denoiser` and `omnimic config migrate` wrote that value. To change it, run
 `omnimic denoiser dfn3 --overload-policy delayed-dry`.
 
-DFN3's thread has a real-time policy while it processes audio, so that other programs do not
-delay it. If macOS refuses the policy, the log says so once, and audio goes on without it.
+## Process
+
+`omnimic process in.wav out.wav` runs a recording through the same DSP chain as live audio,
+without any device or router. The input is 48 kHz, mono or stereo, as 16-bit, 24-bit or float.
+The output is mono float.
+
+The settings come from the config. `--denoiser`, `--attenuation-limit-db`, `--mix`, `--gain-db`,
+`--hpf-hz` and `--ceiling-dbfs` override them for this run. `--json` prints the levels and
+processing times as JSON.
+
+`omnimic process in.wav --ab-dir DIR` compares the denoisers: it writes `off.wav`,
+`rnnoise.wav`, `dfn3.wav` and `report.json` to `DIR`, aligned in time.
+
+## Latency and bad links
+
+The sink buffers audio to bridge delays. It starts with 30 ms on LAN and 50 ms on the overlay,
+and a link without delays stays there. When packets come later than that, there is a gap, and
+the buffer then grows to what would have bridged it, up to 160 ms. So a stall that returns every
+few seconds is heard once or a few times, and not each time.
+
+It returns by at most 10 ms every 10 s, and in practice more slowly, because it plays
+imperceptibly faster instead of cutting audio. After a high target this takes several minutes.
+At a low target, latency above 120 ms is cut; at the highest, above 230 ms.
+
+A stall longer than that is always heard. Afterwards the sink skips what piled up and goes on with
+a short buffer. It never plays audio from before a route change, mute or reconnect, and after
+250 ms without audio it drops what it has.
+
+`omnimic status` shows the current `depth_ms` and `target_ms` of each remote.
+
+The threads that process, send, receive and play audio have a real-time policy, so that other
+programs on a busy Mac delay them less. If macOS refuses it, the log says so once and audio goes
+on without it. Model loading, discovery, logging and SSH never run with it.
+
+## Dropouts
+
+When audio dropped out, the log has a line for each affected remote, at most one every 10 s. The
+Studio's own microphone has its own line. Each has the start of the interval, the load average,
+the counters, and where they point to:
+
+| Origin | Evidence |
+| --- | --- |
+| `sender` | On the Studio: the denoiser or the microphone missed frames, or packets left late |
+| `link` | Packets were lost, or arrived late although they left on time |
+| `sink` | On the remote: the sink itself was held up |
+| `unclear` | No counter explains the gap |
+
+More than one can apply. This is evidence and no proof: compare several lines, and the load at
+those times, before you change anything. Route changes, stopped remotes and reconnects are not
+reported.
+
+`omnimic status` has the totals since the router started, and `omnimic diag` sums up the last
+hour by origin and says what to check next.
 
 ## Selftest
 
 The router must be stopped, and cannot start during the test: `omnimic stop`.
 
 It first checks the DSP chain without any device. Then it sends a 440 Hz tone to each remote
-in turn, and measures every remote each time:
+in turn, and measures every remote each time. If OmniMic.driver is installed on the Studio, its
+microphone is tested like a remote's:
 
-- **Tier 1** is what the sink writes to BlackHole. It needs no permission. The RMS must be
-  0.14 to 0.21 on the active remote, and below 0.001 on the others.
-- **Tier 2** records BlackHole on the remote, as a meeting app does. It has the same limits,
-  but macOS returns silence unless SSH sessions there have microphone access.
+- **Tier 1** is what the sink writes to the virtual microphone. It needs no permission. The RMS
+  must be 0.14 to 0.21 on the active remote, and below 0.001 on the others.
+- **Tier 2** records that microphone on the remote, as a meeting app does. It has the same
+  limits, but macOS returns silence unless SSH sessions there have microphone access.
 
 | Exit code | Meaning | What to do |
 | --- | --- | --- |
@@ -169,15 +252,16 @@ on that Mac. Normal use does not need it, so you may leave it off and accept exi
 `omnimic diag` prints `ok`, `WARN` or `FAIL` for each check, with the next step for the last
 two. It exits with 1 if any check failed. It covers the config, the embedded `Info.plist`, the
 signature, microphone access, the serial log, the control socket, and for each remote the
-version, `BlackHole 2ch`, and round trips over LAN and overlay. The router must run for the
-microphone and round-trip checks.
+version, `OmniMic` or `BlackHole 2ch`, round trips over LAN and overlay, and recent
+[dropouts](#dropouts). The router must run for the microphone, round-trip and dropout checks.
 
 `omnimic bench` watches the running router for 10 s, or `--duration N` seconds. It prints
 percentiles of round trip, jitter and loss for each remote, and exits with 1 if one never
 answered.
 
 `omnimic bench --offline` needs no router. It prints the time to process a 10 ms frame and the
-number of heap calls while doing so, and exits with 1 unless that is 0. Use a release build.
+number of heap calls while doing so, and exits with 1 unless that is 0. `--denoiser` chooses
+another denoiser than the config's. Use a release build.
 
 ## Config
 
@@ -201,6 +285,7 @@ unknown keys are errors.
 | `network.prefer_lan` | `true` | `false` uses only the overlay, when there is one |
 | `network.overlay_ips` | `{}` | Slot name to its overlay IPv4 address, such as Tailscale's. Include the Studio's own slot, or the overlay is never used |
 | `privacy.reboot_mute_policy` | `reset` | Mute after a reboot: `reset`, `preserve` or `always_muted` |
+| `privacy.local_mode` | `follow` | When the Studio's own `OmniMic` carries audio: `follow` while OmniHID controls the Studio, `always` unless muted, or `off` |
 | `logging.level` | `info` | Checked but not used yet: everything is logged |
 | `logging.max_bytes` | `5242880` | Size at which the log rotates |
 | `logging.max_files` | `3` | Log files to keep, including the current one |
