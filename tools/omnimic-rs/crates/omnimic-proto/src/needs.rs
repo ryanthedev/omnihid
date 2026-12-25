@@ -6,8 +6,8 @@ use crate::jitter::MAX_TARGET;
 const FRAME_US: f64 = 10_000.;
 /// Frames beyond the longest delay: a callback takes one at once, and may be late itself.
 pub const MARGIN: usize = 2;
-/// The longest delay, in frames, that is bridged as soon as it was seen once.
-const SHORT: f64 = 14.;
+/// The longest delay, in frames, that is bridged when it returns within 16 to 20 s.
+const SHORT: f64 = 15.;
 /// Packets that are looked back at to find a delay that is constant: 40 s.
 const PACKETS: usize = 4000;
 /// No more packets than this count at once. What piled up in a stall arrives together, and
@@ -75,7 +75,9 @@ pub struct Needs {
     latest: Longest,
     /// The longest delay since the last punctual packet.
     delay: f64,
-    /// Targets that would have bridged what a larger one can bridge at once.
+    /// The short stalls, each of which may be the only one.
+    single: Longest,
+    /// Targets that would have bridged the short stalls that returned.
     short: Longest,
     /// By how much a packet came after newer ones.
     overtaken: Longest,
@@ -93,6 +95,7 @@ impl Needs {
             counts,
             latest: Longest::default(),
             delay: 0.,
+            single: Longest::default(),
             short: Longest::default(),
             overtaken: Longest::default(),
             now: 0,
@@ -106,11 +109,13 @@ impl Needs {
         self.transit = Transit::default();
         self.latest = Longest::default();
         self.delay = 0.;
+        self.single = Longest::default();
         self.short = Longest::default();
         self.overtaken = Longest::default();
     }
     /// The packet for time `t` arrived at `us`, when the newest one was `overtaken` later.
-    pub fn learn(&mut self, t: u64, us: u64, overtaken: usize) {
+    /// Returns whether it was so late that `target` has to deal with it.
+    pub fn learn(&mut self, t: u64, us: u64, overtaken: usize) -> bool {
         self.now = self.now.max(us);
         let late = self.transit.lateness(t, us) / FRAME_US;
         let frames = (late.ceil() as usize).min(LATEST);
@@ -127,15 +132,25 @@ impl Needs {
         self.overtaken.record(overtaken, us);
         // A stall shows its length only when it is over: its first packets are not the latest
         // if the link starts to crawl.
+        self.single.record(0, us);
         self.short.record(0, us);
         if late >= MARGIN as f64 {
             self.delay = self.delay.max(late);
         } else {
             let delay = std::mem::take(&mut self.delay);
             if delay > 0. && delay <= SHORT {
-                self.short.record(delay.ceil() as usize + MARGIN, us);
+                // One stall is no reason for more latency, but two are, by what both need.
+                let delay = delay.ceil() as usize;
+                let before = self.single.get();
+                if before > 0 {
+                    // How a stall falls on the packets makes a frame of difference.
+                    let both = (delay.min(before) + 1).min(delay.max(before));
+                    self.short.record(both + MARGIN, us);
+                }
+                self.single.record(delay, us);
             }
         }
+        late >= MARGIN as f64
     }
     /// Losses return, so a frame more may help.
     pub fn suffer(&mut self, target: usize) {
@@ -202,10 +217,21 @@ mod tests {
         assert!(targets.iter().all(|t| *t == 0));
     }
     #[test]
-    fn a_short_stall_is_bridged_the_next_time() {
-        let targets = targets((0..5000).map(|n| stall(n, 1000, 100)));
-        assert_eq!((targets[999], targets[1010]), (0, 12));
-        assert_eq!((targets[2500], targets[3011]), (12, 0));
+    fn a_short_stall_is_bridged_only_when_it_returns() {
+        for ms in [40, 100, 140] {
+            let single = targets((0..5000).map(|n| stall(n, 1000, ms)));
+            assert!(single.iter().all(|t| *t == 0), "{ms}");
+        }
+        // Once a minute is a single one each time.
+        let rare = targets((0..24_000).map(|n| stall(n % 6000, 1000, 100)));
+        assert!(rare.iter().all(|t| *t == 0));
+        // The second of two stalls teaches what both need.
+        let two = targets((0..6000).map(|n| match n {
+            0..2000 => stall(n, 1000, 100),
+            _ => stall(n, 2000, 60),
+        }));
+        assert_eq!((two[1999], two[2010], two[3000]), (0, 9, 9));
+        assert_eq!(two[4011], 0);
     }
     #[test]
     fn constant_lateness_raises_the_target_to_what_nearly_all_need() {

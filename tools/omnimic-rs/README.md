@@ -300,9 +300,9 @@ played late, and then a little faster, until the latency is back at the target:
   is silence. Shortly before the buffer runs dry, it plays a little slower.
 
 The target follows the link. If more than 4 % of the packets are later than the target, it rises to
-what the others need, up to 400 ms. A stall of up to 140 ms is bridged from the second time on. A
-longer one is heard, and does not raise the target. The target falls again when the link has been
-better for 16 to 20 s.
+what the others need, up to 400 ms. A single stall is heard once and does not raise the target. If
+a stall of up to 150 ms returns within 16 s, the target rises, and the next one is bridged. Longer
+stalls do not raise it. The target falls again when the link has been better for 16 to 20 s.
 
 A route change, a mute, a reconnect and a sleep discard everything that waits, at once. If no audio
 arrives for 450 ms, the sink is silent. It keeps what it has for 2 s and goes on when more of the

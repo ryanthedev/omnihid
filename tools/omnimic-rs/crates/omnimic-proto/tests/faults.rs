@@ -317,7 +317,7 @@ fn overflow_and_target() {
     // One packet that comes much too late is no reason for more latency.
     b.push(1, 1002 * 480, &[1; FRAME], 10020000 + 320000);
     assert_eq!(b.jitter_us, 20000.);
-    assert_eq!(b.target_frames(), 3);
+    assert_eq!(b.target_frames(), 2);
 }
 #[test]
 fn ack_health() {
@@ -796,6 +796,25 @@ fn a_hanging_callback_leaves_no_lasting_latency() {
     assert!(b.caught_up_samples >= 18 * 480);
     assert!(b.latency_samples() <= 5 * 480);
     assert_eq!(b.target_frames(), 3);
+}
+#[test]
+fn a_single_stall_does_not_raise_the_target() {
+    for stall in [40_000, 60_000, 100_000, 140_000, 200_000, S] {
+        let mut b = JitterBuffer::new(LAN);
+        let history = stream(&mut b, 3000, |at| {
+            if (10 * S..10 * S + stall).contains(&at) {
+                10 * S + stall
+            } else {
+                at
+            }
+        });
+        assert_eq!(b.discarded_samples, 0);
+        let highest = history.iter().map(|h| h.2).max();
+        assert_eq!(highest, Some(3), "{stall}");
+        // Late once, and then back.
+        let (_, depth, target) = history[1900];
+        assert!(depth <= (target as u64 + 2) * 480, "{stall}: {depth}");
+    }
 }
 #[test]
 fn a_rare_stall_is_remembered_long_enough() {

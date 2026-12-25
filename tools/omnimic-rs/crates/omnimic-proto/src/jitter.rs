@@ -408,14 +408,17 @@ impl JitterBuffer {
         ((2. + self.steady_us / 2500.).ceil() as usize).clamp(2, MAX_JITTER_TARGET)
     }
     fn observe(&mut self, t: u64, us: u64, overtaken: usize) {
+        let late = self.needs.learn(t, us, overtaken);
         if let Some((prev, at)) = self.last_arrival {
             let d = (i128::from(us) - i128::from(at)) as f64
                 - (i128::from(t) - i128::from(prev)) as f64 / 0.048;
             self.jitter_us += (d.abs() - self.jitter_us) / 16.;
-            self.steady_us += (d.abs().min(MAX_JITTER_US) - self.steady_us) / 16.;
+            // A stall and what piled up in it are no jitter. `needs` knows whether they return.
+            if !late || overtaken > 0 {
+                self.steady_us += (d.abs().min(MAX_JITTER_US) - self.steady_us) / 16.;
+            }
         }
         self.last_arrival = Some((t, us));
-        self.needs.learn(t, us, overtaken);
         self.want(self.desired());
         // A target of 0 asks for nothing.
         let needed = self.needs.target();
