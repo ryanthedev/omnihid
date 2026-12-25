@@ -230,12 +230,19 @@ control socket. If v1 does not, see `~/.config/omnimic/router.log`.
 | --- | --- |
 | `--attenuation-limit-db <0..60 or unlimited>` | How far DFN3 may lower noise |
 | `--mix <0..1>` | Share of the filtered signal |
-| `--overload-policy <delayed-dry or silence>` | What to send while DFN3 is late |
+| `--overload-policy <delayed-dry or silence>` | What to send while DFN3 is late or starts anew |
 
 DFN3 runs on its own thread and has 10 ms for each frame. When it misses that, `delayed-dry`
 sends the unfiltered voice of the same moment, so noise may be heard briefly. `silence` sends
 nothing, which is a hole in the audio. `delayed-dry` is the default. Either way the sound changes
 over 2 ms and not at once, so a late frame does not click. This adds no latency.
+
+After three late frames in a row a new DFN3 model takes over. It has no voice to give for its
+first 40 ms, and only weakened voice for 20 ms more, because it looks ahead and back in time.
+`delayed-dry` sends the unfiltered voice until then. `silence` sends nothing for the 40 ms, and
+then what the model gives. A new model also starts with every route, so with `delayed-dry` the
+first 20 ms of voice are unfiltered, which keeps the first syllable whole. Audio from before the
+route change is never sent. With `--mix 0` there is nothing to wait for.
 
 A config that already names `"overload_policy": "silence"` keeps it. Earlier versions of
 `omnimic denoiser` and `omnimic config migrate` wrote that value. To change it, run
@@ -367,7 +374,7 @@ unknown keys are errors.
 | `dsp.denoiser` | `off` | `off`, `rnnoise` or `dfn3` |
 | `dsp.attenuation_limit_db` | `15` | DFN3 only: 0 to 60, or `null` for no limit |
 | `dsp.mix` | `1` | Share of the filtered signal: 0 to 1 |
-| `dsp.overload_policy` | `delayed_dry` | While DFN3 is late: `delayed_dry` sends unfiltered voice, `silence` sends nothing |
+| `dsp.overload_policy` | `delayed_dry` | While DFN3 is late or a new model starts: `delayed_dry` sends unfiltered voice, `silence` sends nothing |
 | `network.prefer_lan` | `true` | `false` uses only the overlay, when there is one |
 | `network.overlay_ips` | `{}` | Slot name to its overlay IPv4 address, such as Tailscale's. Include the Studio's own slot, or the overlay is never used |
 | `privacy.reboot_mute_policy` | `reset` | Mute after a reboot: `reset`, `preserve` or `always_muted` |
