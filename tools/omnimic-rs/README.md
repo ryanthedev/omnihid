@@ -279,6 +279,7 @@ Measured links are in `crates/omnimic/tests/data`.
 | Key | Meaning |
 | --- | --- |
 | `never_played_ms` | Input that is not heard |
+| `caught_up_ms` | Input that was merged with its neighbours, to play faster. It counts as heard |
 | `inserted_ms`, `inserted_count` | Silence or concealment between the first and last input heard, and in how many places |
 | `above_target_s` | Time heard with more than 100 ms above the target latency, which is the buffer's target and the link's shortest delay |
 | `longest_above_target_s` | The longest part of that without a break |
@@ -289,17 +290,24 @@ Measured links are in `crates/omnimic/tests/data`.
 ## Latency and bad links
 
 The sink buffers audio to bridge delays. It starts with 30 ms on LAN and 50 ms on the overlay,
-and a link without delays stays there. When packets come later than that, there is a gap, and
-the buffer then grows to what would have bridged it, up to 160 ms. So a stall that returns every
-few seconds is heard once or a few times, and not each time.
+and a link without delays stays there. Audio that comes later than that is not thrown away. It is
+played late, and then a little faster, until the latency is back at the target:
 
-It returns by at most 10 ms every 10 s, and in practice more slowly, because it plays
-imperceptibly faster instead of cutting audio. After a high target this takes several minutes.
-At a low target, latency above 120 ms is cut; at the highest, above 230 ms.
+- Speech is at most 1.25 times as fast. The sink leaves out whole periods of the voice, so the
+  pitch stays. Pauses are shortened more. After a stall of 1.5 s this takes less than 8 s.
+- It holds up to 2 s. Beyond that it drops the oldest audio, but pauses first.
+- When audio is missing, the voice goes on for at most 100 ms while it fades out, and then there
+  is silence. Shortly before the buffer runs dry, it plays a little slower.
 
-A stall longer than that is always heard. Afterwards the sink skips what piled up and goes on with
-a short buffer. It never plays audio from before a route change, mute or reconnect, and after
-250 ms without audio it drops what it has.
+The target follows the link. If more than 4 % of the packets are later than the target, it rises to
+what the others need, up to 400 ms. A stall of up to 140 ms is bridged from the second time on. A
+longer one is heard, and does not raise the target. The target falls again when the link has been
+better for 16 to 20 s.
+
+A route change, a mute, a reconnect and a sleep discard everything that waits, at once. If no audio
+arrives for 450 ms, the sink is silent. It keeps what it has for 2 s and goes on when more of the
+same route arrives. So when the sink cannot confirm that it is silent, the next Mac plays 500 ms
+after the last packet was sent.
 
 The Studio's own microphone has no link, but a queue between the processing and the driver. It
 holds 19.5 ms on average, the least that lasts in simulations: a microphone that delivers 512
@@ -308,7 +316,8 @@ of scheduling delay and a microphone clock that is 50 ppm slow.
 After a route change the queue starts with at least 26 ms, partly silence, and then returns to
 its average within minutes. It never holds audio from before a route change or mute either.
 
-`omnimic status` shows the current `depth_ms` and `target_ms` of each remote.
+`omnimic status` shows the latency of each remote's buffer now as `latency_ms`, next to its
+`target_ms`. `depth_ms` is the part of it that has arrived.
 
 Both ends mark their UDP packets as voice in two ways. macOS's service type sets the priority on
 the way out of the sending Mac. DSCP EF is part of the packet, and an access point chooses its
@@ -332,14 +341,22 @@ the counters, and where they point to:
 | `sink` | On the remote: the sink itself was held up |
 | `unclear` | No counter explains the gap |
 
+Three numbers say what the listener heard. They are counted apart:
+
+| Counter | Meaning |
+| --- | --- |
+| `concealed_ms` | Nothing was there to play: the end of the voice was continued, or it was silent |
+| `discarded_ms` | Audio arrived but was not played, because it was too late or there was too much |
+| `caught_up_ms` | By how much playing faster has lowered the latency. Nothing is lost, so this alone is no dropout |
+
 More than one can apply. This is evidence and no proof: compare several lines, and the load at
 those times, before you change anything. Route changes, stopped remotes and reconnects are not
 reported.
 
 `omnimic status` has the totals since the router started. With `--pretty`, `dropouts` shows only
-what was lost. The longest delays, and frames that nobody heard because the remote was away, are
-listed apart, since they are normal on a healthy remote. `omnimic diag` sums up the last
-hour by origin and says what to check next.
+what was lost. What was played faster, the longest delays, and frames that nobody heard because
+the remote was away, are listed apart, since they are normal on a healthy remote. `omnimic diag`
+sums up the last hour by origin and says what to check next.
 
 ## Selftest
 

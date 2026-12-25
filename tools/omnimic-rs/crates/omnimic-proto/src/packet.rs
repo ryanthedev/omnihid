@@ -3,7 +3,7 @@ pub const HEADER: usize = 32;
 pub const TAG: usize = 16;
 pub const AUDIO_SIZE: usize = 1008;
 /// Content of an acknowledgement. Whoever changes it must raise `handshake::VERSION`.
-pub const ACK_SIZE: usize = 80;
+pub const ACK_SIZE: usize = 92;
 pub const AUDIO: u8 = 1;
 pub const SILENCE: u8 = 2;
 pub const HEARTBEAT: u8 = 4;
@@ -133,6 +133,12 @@ ack!(
     underruns: u32,
     overflows: u32,
     concealed_samples: u32,
+    // By how much playing faster has lowered the latency.
+    caught_up_samples: u32,
+    // Audio that arrived, but too late or too much of it.
+    discarded_samples: u32,
+    // How long new audio waits in the sink now, as far as it is not played faster.
+    latency_samples: u32,
     callback_age_us: u32,
     // The longest within the last one to two seconds, so that losing a few
     // acknowledgements hides nothing.

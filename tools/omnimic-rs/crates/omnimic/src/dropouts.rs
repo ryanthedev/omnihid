@@ -52,6 +52,7 @@ impl Origin {
         let heard = any(&[
             Count::Underruns,
             Count::ConcealedSamples,
+            Count::DiscardedSamples,
             Count::Overflows,
             Count::Late,
             Count::Lost,
@@ -89,10 +90,11 @@ impl Origin {
 
 struct Record {
     at: SystemTime,
+    /// Empty if nothing dropped out.
     origins: Vec<Origin>,
-    concealed_ms: u64,
+    totals: Totals,
 }
-/// The dropouts of one receiver during the last hour.
+/// The dropouts of one receiver during the last hour, and intervals in which it caught up.
 #[derive(Default)]
 pub struct Recent(Mutex<VecDeque<Record>>);
 impl Recent {
@@ -109,10 +111,14 @@ impl Recent {
         let records = lock(&self.0);
         let age = |r: &Record| now.duration_since(r.at).unwrap_or_default();
         let recent: Vec<_> = records.iter().filter(|r| age(r) <= RECENT).collect();
+        let sum = |ms: fn(&Totals) -> u64| recent.iter().map(|r| ms(&r.totals)).sum::<u64>();
+        let dropouts = || recent.iter().filter(|r| !r.origins.is_empty());
         let mut json = json!({
-            "intervals": recent.len(),
-            "concealed_ms": recent.iter().map(|r| r.concealed_ms).sum::<u64>(),
-            "last_s_ago": recent.last().map(|r| age(r).as_secs()),
+            "intervals": dropouts().count(),
+            "concealed_ms": sum(Totals::concealed_ms),
+            "discarded_ms": sum(Totals::discarded_ms),
+            "caught_up_ms": sum(Totals::caught_up_ms),
+            "last_s_ago": dropouts().next_back().map(|r| age(r).as_secs()),
         });
         for origin in Origin::ALL {
             let count = recent.iter().filter(|r| r.origins.contains(&origin));
@@ -161,6 +167,14 @@ impl Monitor {
             let before = std::mem::replace(&mut w.before, interval);
             // A microphone that stays away is reported once. The capture log says why.
             let gone = |t: &Totals| t.count(Count::MicGaps) >= MIC_GONE;
+            let record = |origins| Record {
+                at: now,
+                origins,
+                totals: interval,
+            };
+            if interval.is_quiet() && interval.caught_up_ms() > 0 {
+                w.losses.recent.push(record(Vec::new()));
+            }
             if interval.is_quiet() || gone(&interval) && gone(&before) {
                 continue;
             }
@@ -180,11 +194,7 @@ impl Monitor {
                 },
                 load.map_or("unknown".into(), |l| format!("{l:.2}")),
             ));
-            w.losses.recent.push(Record {
-                at: now,
-                origins,
-                concealed_ms: interval.concealed_ms(),
-            });
+            w.losses.recent.push(record(origins));
         }
         Ok(())
     }
@@ -269,18 +279,29 @@ mod tests {
         vana.ring_full();
         ska.peak(Peak::ArrivalGap, 25_000);
         assert!(lines().is_empty());
+        // Nor is audio that was only played faster, but it is remembered.
+        ska.add(Count::CaughtUpSamples, 48 * 30);
+        assert!(lines().is_empty());
+        let caught_up = ska.recent.json(start + INTERVAL * 2);
+        assert_eq!(
+            [&caught_up["caught_up_ms"], &caught_up["intervals"]],
+            [&json!(30), &json!(0)]
+        );
+        assert!(caught_up["last_s_ago"].is_null());
 
         // The same trouble again is a new line, although the logger drops repeats.
         for n in 0..3 {
             ska.add(Count::Underruns, 2);
             ska.add(Count::ConcealedSamples, 4800);
+            ska.add(Count::DiscardedSamples, 960);
+            ska.add(Count::CaughtUpSamples, 480);
             ska.peak(Peak::ArrivalGap, 130_000);
             let lines = lines();
             assert_eq!(lines.len(), 1, "round {n}: {lines:?}");
             for part in [
                 "dropouts ska from 2027-01-15T08:0",
                 " for 10.0 s, points to link: ",
-                "underruns 2, concealed 100 ms",
+                "underruns 2, concealed 100 ms, discarded 20 ms, caught up 10 ms",
                 "longest arrival gap 130.0 ms",
                 "load 52.10",
             ] {
@@ -300,13 +321,15 @@ mod tests {
         };
         assert_eq!([gone(), gone(), gone()], [1, 0, 0]);
 
-        let now = start + INTERVAL * 8;
+        let now = start + INTERVAL * 9;
         let recent = ska.recent.json(now);
         assert_eq!(
             (&recent["intervals"], &recent["link"]),
             (&4.into(), &3.into())
         );
         assert_eq!(recent["concealed_ms"], 300);
+        assert_eq!(recent["discarded_ms"], 60);
+        assert_eq!(recent["caught_up_ms"], 60);
         assert_eq!(vana.recent.json(now)["intervals"], 0);
         assert_eq!(ska.recent.json(now + RECENT)["intervals"], 0);
     }

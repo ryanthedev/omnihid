@@ -118,7 +118,11 @@ pub struct RemoteStatus {
     pub late: u32,
     pub reordered: u32,
     pub concealed_samples: u32,
+    pub caught_up_samples: u32,
+    pub discarded_samples: u32,
     pub depth_ms: f64,
+    /// How long audio waits in the sink, including what is still missing.
+    pub latency_ms: f64,
     pub target_ms: f64,
     pub playout_alive: bool,
     pub render_alive: bool,
@@ -1146,6 +1150,16 @@ impl<'a> Media<'a> {
                 ack.concealed_samples,
                 old.concealed_samples,
             ),
+            (
+                Count::CaughtUpSamples,
+                ack.caught_up_samples,
+                old.caught_up_samples,
+            ),
+            (
+                Count::DiscardedSamples,
+                ack.discarded_samples,
+                old.discarded_samples,
+            ),
             (Count::Overflows, ack.overflows, old.overflows),
             (Count::Late, ack.late, old.late),
         ] {
@@ -1211,7 +1225,10 @@ impl<'a> Media<'a> {
             late: last.late,
             reordered: last.reordered,
             concealed_samples: last.concealed_samples,
+            caught_up_samples: last.caught_up_samples,
+            discarded_samples: last.discarded_samples,
             depth_ms: ms(last.depth_samples),
+            latency_ms: ms(last.latency_samples),
             target_ms: ms(last.target_samples),
             playout_alive: self.phase == Phase::Active
                 && ack.is_some_and(|(_, _, a)| playout_alive(&a, self.generation.unwrap_or(0))),
@@ -1435,6 +1452,21 @@ mod tests {
         assert_eq!(report(generation, 8, 7), (2, 1));
         assert_eq!(report(generation, 9, 7), (3, 1));
         assert_eq!(report(generation + 1, 50, 7), (3, 1));
+
+        for n in [100, 100 + 48 * 7] {
+            media.count(AckPayload {
+                rendered_gen: generation,
+                concealed_samples: n,
+                caught_up_samples: 2 * n,
+                discarded_samples: 3 * n,
+                ..AckPayload::default()
+            });
+        }
+        let json = losses.totals().remote_json();
+        assert_eq!(
+            ["concealed_ms", "caught_up_ms", "discarded_ms"].map(|key| json[key].clone()),
+            [7, 14, 21]
+        );
     }
     #[test]
     fn silence_is_confirmed_or_certain() {

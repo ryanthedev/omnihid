@@ -408,20 +408,29 @@ fn path_check(config: &Config, name: &str, status: Option<&Value>) -> Check {
         Check::ok(title, detail)
     }
 }
-/// What the last hour's dropouts of one receiver point to. `recent` comes from `status`.
-fn dropout_check(name: &str, recent: &Value) -> Option<Check> {
+/// What the last hour's dropouts of one receiver point to. `recent` comes from `status`, and
+/// so does the latency of a remote.
+fn dropout_check(name: &str, recent: &Value, latency_ms: Option<f64>) -> Option<Check> {
     let title = format!("{name} dropouts");
     let n = |key: &str| recent[key].as_u64().unwrap_or(0);
     // Absent if the router is of an older build, which the version check reports.
     let intervals = recent["intervals"].as_u64()?;
+    let latency = latency_ms.map_or(String::new(), |ms| {
+        format!(
+            ". {} ms were played faster to catch up. The latency in the sink is {ms:.0} ms now",
+            n("caught_up_ms")
+        )
+    });
     if intervals == 0 {
-        return Some(Check::ok(title, "none in the last hour"));
+        return Some(Check::ok(title, format!("none in the last hour{latency}")));
     }
     let detail = format!(
         "in {intervals} intervals of 10 s during the last hour, the last one {} s ago, {} ms \
-         concealed. They point to: sender {}, link {}, sink {}, unclear {}",
+         concealed, {} ms discarded. They point to: sender {}, link {}, sink {}, unclear \
+         {}{latency}",
         n("last_s_ago"),
         n("concealed_ms"),
+        n("discarded_ms"),
         n("sender"),
         n("link"),
         n("sink"),
@@ -519,7 +528,7 @@ pub fn diagnose(ops: &Ops<'_>, running: &Path, own: MicAuthorization) -> Vec<Che
     checks.extend(
         status
             .as_ref()
-            .and_then(|s| dropout_check("studio virtual mic", &s["local_recent_dropouts"])),
+            .and_then(|s| dropout_check("studio virtual mic", &s["local_recent_dropouts"], None)),
     );
     checks.push(serial_log_check(Path::new(&config.log_path)));
     if let Some(error) = status.as_ref().and_then(|s| s["slot_log_error"].as_str()) {
@@ -550,7 +559,10 @@ pub fn diagnose(ops: &Ops<'_>, running: &Path, own: MicAuthorization) -> Vec<Che
                     let mut checks = remote_checks(ops, config, alias, version);
                     checks.push(path_check(config, name, status));
                     checks.extend(status.and_then(|s| {
-                        dropout_check(name, &s["remotes"][name.as_str()]["recent_dropouts"])
+                        let remote = &s["remotes"][name.as_str()];
+                        let latency = remote["latency_ms"].as_f64();
+                        let latency = latency.filter(|_| remote["connected"] == true);
+                        dropout_check(name, &remote["recent_dropouts"], latency)
                     }));
                     checks
                 })
@@ -580,12 +592,25 @@ mod tests {
 
     #[test]
     fn dropouts_are_reported_by_origin_with_advice() {
-        assert!(dropout_check("ska", &Value::Null).is_none());
+        assert!(dropout_check("ska", &Value::Null, None).is_none());
         let quiet = json!({"intervals": 0, "last_s_ago": null});
-        assert_eq!(dropout_check("ska", &quiet).unwrap().verdict, Verdict::Ok);
-        let recent = json!({"intervals": 5, "concealed_ms": 700, "last_s_ago": 42,
+        assert_eq!(
+            dropout_check("ska", &quiet, None).unwrap().verdict,
+            Verdict::Ok
+        );
+        let caught_up = json!({"intervals": 0, "last_s_ago": null, "caught_up_ms": 1500});
+        let check = dropout_check("ska", &caught_up, Some(31.2)).unwrap();
+        assert_eq!(check.verdict, Verdict::Ok);
+        for part in ["1500 ms were played faster", "is 31 ms now"] {
+            assert!(check.detail.contains(part), "{check}");
+        }
+        let recent = json!({"intervals": 5, "concealed_ms": 700, "discarded_ms": 90, "last_s_ago": 42,
             "sender": 1, "link": 4, "sink": 0, "unclear": 0});
-        let check = dropout_check("ska", &recent).unwrap();
+        let check = dropout_check("ska", &recent, None).unwrap();
+        assert!(
+            check.detail.contains("700 ms concealed, 90 ms discarded"),
+            "{check}"
+        );
         assert_eq!(check.verdict, Verdict::Warn);
         assert!(check.detail.contains("sender 1, link 4"), "{check}");
         let next = check.next.unwrap();

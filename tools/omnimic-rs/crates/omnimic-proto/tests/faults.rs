@@ -32,8 +32,8 @@ fn wire() {
     };
     assert_eq!(AckPayload::decode(&a.encode()), Ok(a));
     assert!(AckPayload::decode(&[0; ACK_SIZE - 1]).is_err());
-    // Two 64-bit fields and sixteen 32-bit ones.
-    assert_eq!(ACK_SIZE, 2 * 8 + 16 * 4);
+    // Two 64-bit fields and nineteen 32-bit ones.
+    assert_eq!(ACK_SIZE, 2 * 8 + 19 * 4);
 }
 #[test]
 fn authenticated() {

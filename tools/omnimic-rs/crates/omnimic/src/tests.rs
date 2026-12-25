@@ -1052,12 +1052,16 @@ fn pretty_status_tells_losses_from_what_is_normal() {
     };
     let healthy = remote(serde_json::json!({
         "lost": 0, "offline_drops": 12, "late_max_ms": 0.0, "send_gap_max_ms": 11.5,
-        "arrival_gap_max_ms": 14.25, "sink_pause_max_ms": 10.0,
+        "arrival_gap_max_ms": 14.25, "sink_pause_max_ms": 10.0, "caught_up_ms": 340,
     }));
     assert!(!healthy.contains("dropouts"), "{healthy}");
     let delays =
         "\n  longest delays: arrival_gap_max_ms 14.2  send_gap_max_ms 11.5  sink_pause_max_ms 10.0";
     assert!(healthy.contains(delays), "{healthy}");
+    assert!(
+        healthy.contains("\n  played faster: caught_up_ms 340"),
+        "{healthy}"
+    );
     assert!(
         healthy.contains("\n  unheard while away: offline_drops 12"),
         "{healthy}"

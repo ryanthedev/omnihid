@@ -550,12 +550,14 @@ fn has_ended(client: &UnixStream) -> io::Result<bool> {
 /// misses frames without fault, and every healthy link has some longest delay.
 fn counters(prefix: &str, counters: &Value) -> String {
     let (mut lost, mut delays, mut away) = (Vec::new(), Vec::new(), Vec::new());
+    let mut faster = Vec::new();
     for (key, n) in counters.as_object().into_iter().flatten() {
         if n.as_f64().is_none_or(|n| n <= 0.) {
             continue;
         }
         let group = match key.as_str() {
             "offline_drops" => &mut away,
+            "caught_up_ms" => &mut faster,
             key if key.ends_with("_max_ms") => &mut delays,
             _ => &mut lost,
         };
@@ -563,6 +565,7 @@ fn counters(prefix: &str, counters: &Value) -> String {
     }
     [
         ("dropouts", lost),
+        ("played faster", faster),
         ("longest delays", delays),
         ("unheard while away", away),
     ]
@@ -669,6 +672,8 @@ pub fn pretty(status: &Value) -> String {
             ("ip", "route_ip"),
             ("rtt_ms", "rtt_ms"),
             ("jitter_ms", "jitter_ms"),
+            ("latency_ms", "latency_ms"),
+            ("target_ms", "target_ms"),
             ("loss_pct", "loss_pct"),
             ("underruns", "underruns"),
             ("overflows", "overflows"),

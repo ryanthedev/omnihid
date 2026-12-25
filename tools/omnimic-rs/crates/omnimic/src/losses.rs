@@ -29,6 +29,10 @@ pub enum Count {
     /// Counted by the sink, like the rest of the remote ones.
     Underruns,
     ConcealedSamples,
+    /// Audio that was played faster, so nothing of it was lost.
+    CaughtUpSamples,
+    /// Audio that reached the sink but was not played.
+    DiscardedSamples,
     Overflows,
     Late,
     Lost,
@@ -78,12 +82,22 @@ impl Totals {
     pub fn concealed_ms(&self) -> u64 {
         self.count(Count::ConcealedSamples) / 48
     }
+    pub fn caught_up_ms(&self) -> u64 {
+        self.count(Count::CaughtUpSamples) / 48
+    }
+    pub fn discarded_ms(&self) -> u64 {
+        self.count(Count::DiscardedSamples) / 48
+    }
     /// Whether no receiver lost anything that it should have heard.
     pub fn is_quiet(&self) -> bool {
+        const HARMLESS: [usize; 2] = [
+            Count::OfflineDrops as usize,
+            Count::CaughtUpSamples as usize,
+        ];
         self.counts
             .iter()
             .enumerate()
-            .all(|(i, n)| *n == 0 || i == Count::OfflineDrops as usize)
+            .all(|(i, n)| *n == 0 || HARMLESS.contains(&i))
     }
     fn sender_text(&self) -> String {
         format!(
@@ -107,7 +121,7 @@ impl Totals {
         format!(
             "{}, late sends {} (max {:.1} ms), longest send pause {:.1} ms, send errors {}, \
              unsent {}, stale {}, held back {}; sink underruns {}, concealed {} ms, \
-             overflows {}, late {}, lost {}, longest arrival gap {:.1} ms, \
+             discarded {} ms, caught up {} ms, overflows {}, late {}, lost {}, longest arrival gap {:.1} ms, \
              longest sink pause {:.1} ms",
             self.sender_text(),
             n(Count::LateSends),
@@ -119,6 +133,8 @@ impl Totals {
             n(Count::RouteDrops),
             n(Count::Underruns),
             self.concealed_ms(),
+            self.discarded_ms(),
+            self.caught_up_ms(),
             n(Count::Overflows),
             n(Count::Late),
             n(Count::Lost),
@@ -143,6 +159,8 @@ impl Totals {
             "route_drops": n(Count::RouteDrops),
             "underruns": n(Count::Underruns),
             "concealed_ms": self.concealed_ms(),
+            "discarded_ms": self.discarded_ms(),
+            "caught_up_ms": self.caught_up_ms(),
             "overflows": n(Count::Overflows),
             "late": n(Count::Late),
             "lost": n(Count::Lost),

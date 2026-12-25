@@ -453,6 +453,9 @@ struct Shared {
     late: AtomicU64,
     reordered: AtomicU64,
     concealed: AtomicU64,
+    caught_up: AtomicU64,
+    discarded: AtomicU64,
+    latency: AtomicU64,
 }
 impl Shared {
     /// Called by the receiver thread only. Older fences lose, and silence is final.
@@ -494,6 +497,8 @@ struct Playout<C, O = ()> {
     heard_us: u64,
     /// Whether that was too long ago at the last callback.
     expired: bool,
+    /// Audio that became too old here without being played.
+    expired_samples: u64,
     /// The last callback.
     called: Moment,
     /// Audio that arrived before this may be from before the system slept.
@@ -533,6 +538,7 @@ impl<C: Clock, O: Observer> Playout<C, O> {
             playing_samples: 0,
             heard_us: 0,
             expired: true,
+            expired_samples: 0,
             called,
             woke_us: 0,
             discards: 0,
@@ -574,6 +580,9 @@ impl<C: Clock, O: Observer> Playout<C, O> {
         set(&s.late, b.late);
         set(&s.reordered, b.reordered);
         set(&s.concealed, b.concealed_samples);
+        set(&s.caught_up, b.caught_up_samples);
+        set(&s.discarded, b.discarded_samples + self.expired_samples);
+        set(&s.latency, b.latency_samples());
         s.rendered.store(pack(generation, flags), Ordering::Release);
     }
     /// Drop audio that was taken out of the buffer but not played yet. It is not reported
@@ -611,6 +620,10 @@ impl<C: Clock, O: Observer> Playout<C, O> {
         let expired = slept || hung || now.saturating_sub(self.heard_us) >= EXPIRY_US;
         let was_expired = std::mem::replace(&mut self.expired, expired);
         if expired {
+            // What a sleep makes stale was not meant to be heard any more.
+            if !slept {
+                self.expired_samples += self.buffer.depth_samples();
+            }
             self.buffer.expire();
         }
         let fence = self.shared.fence.load(Ordering::Acquire);
@@ -620,11 +633,18 @@ impl<C: Clock, O: Observer> Playout<C, O> {
         }
         while let Ok(p) = self.packets.pop() {
             // A new generation fences the buffer here, even if its fence message was lost.
-            if p.arrival_us >= self.woke_us
-                && now.saturating_sub(p.arrival_us) < oldest
-                && self
-                    .buffer
-                    .push(p.route_gen, p.timestamp, &p.samples, p.read_us)
+            if p.arrival_us < self.woke_us {
+                continue;
+            }
+            if now.saturating_sub(p.arrival_us) >= oldest {
+                if self.buffer.generation() == Some(p.route_gen) {
+                    self.expired_samples += BLOCK as u64;
+                }
+                continue;
+            }
+            if self
+                .buffer
+                .push(p.route_gen, p.timestamp, &p.samples, p.read_us)
             {
                 self.heard_us = self.heard_us.max(p.arrival_us);
             }
@@ -1089,6 +1109,11 @@ impl<C: Clock> Receiving<C> {
             underruns: get(&s.underruns),
             overflows: wire32(s.overflows.load(Ordering::Relaxed) + self.intake.dropped),
             concealed_samples: get(&s.concealed),
+            caught_up_samples: get(&s.caught_up),
+            discarded_samples: wire32(
+                s.discarded.load(Ordering::Relaxed) + self.intake.dropped * BLOCK as u64,
+            ),
+            latency_samples: get(&s.latency),
             callback_age_us: wire32(now_us.saturating_sub(callback)),
             arrival_gap_us: wire32(self.intake.gap.get(now_us)),
             sink_pause_us: wire32(self.pause.get(now_us)),
@@ -1967,7 +1992,26 @@ mod tests {
             // Not even the last level is repeated.
             playout.emitted = 0.;
             assert_discarded(&mut playout, &format!("{backlog:?}"));
+            assert_eq!(playout.expired_samples, 0);
         }
+    }
+    /// What the sink holds when the link stalls again is a loss only once it is too old.
+    #[test]
+    fn a_backlog_that_expires_is_counted() {
+        let (_ring, mut playout, shared) = Backlog::Held.playout();
+        let depth = playout.buffer.depth_samples();
+        let until = playout.heard_us + EXPIRY_US;
+        while age_clock_us(&playout.clock) + 10_000 < until {
+            assert_eq!(playout.expired_samples, 0);
+            pull(&mut playout);
+        }
+        assert_eq!(shared.latency.load(Ordering::Relaxed), depth);
+        assert_discarded(&mut playout, "too old");
+        assert_eq!(playout.expired_samples, depth);
+        // Two frames were too many when the backlog arrived.
+        let all = playout.buffer.overflows * BLOCK as u64 + depth;
+        assert_eq!(shared.discarded.load(Ordering::Relaxed), all);
+        assert_eq!(shared.latency.load(Ordering::Relaxed), 0);
     }
     /// A new route plays only its own audio, whether or not its fence arrives.
     #[test]
