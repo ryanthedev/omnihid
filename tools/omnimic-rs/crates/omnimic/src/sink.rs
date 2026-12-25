@@ -1767,6 +1767,49 @@ mod tests {
         let silent = heard.iter().filter(|x| !**x).count() as u64 * callback_us;
         assert!((1_900_000..2_400_000).contains(&silent), "{silent}");
     }
+    /// A new route starts from the target, so jitter does not empty the buffer afterwards.
+    #[test]
+    fn a_new_route_starts_without_gaps_despite_jitter() {
+        let callback_us = 512 * 1_000_000 / 48_000;
+        for phase in (0..10_000).step_by(700) {
+            for jitter in [0, 3_000, 6_000] {
+                let (mut ring, mut playout, shared) = playout();
+                let mut random = 0x9e37_79b9_7f4a_7c15_u64 ^ phase;
+                let (mut next, mut arrival) = (1, 10_000);
+                let mut now = phase + 1;
+                for route_gen in [2, 4, 6] {
+                    shared.raise(route_gen, true);
+                    let (from, end) = (now, now + 30_000_000);
+                    let mut onset = None;
+                    while now < end {
+                        while arrival <= now {
+                            let mut p = packet(route_gen, next, 8192);
+                            (p.arrival_us, p.read_us) = (arrival, arrival);
+                            ring.push(p).ok().unwrap();
+                            random ^= random << 13;
+                            random ^= random >> 7;
+                            random ^= random << 17;
+                            next += 1;
+                            arrival = next * 10_000 + random % (jitter + 1);
+                        }
+                        let mut out = [0.; 512];
+                        playout.pull_at(now, false, &mut out);
+                        now += callback_us;
+                        if out.iter().any(|x| *x > 0.2) {
+                            onset.get_or_insert(now - from);
+                        }
+                    }
+                    let case = format!("phase {phase}, jitter {jitter}, route {route_gen}");
+                    assert_eq!(playout.buffer.underruns, 0, "{case}");
+                    assert!(onset.unwrap() <= 70_000, "{case}: {onset:?}");
+                    shared.raise(route_gen + 1, false);
+                    let mut out = [0.; 512];
+                    playout.pull_at(now, false, &mut out);
+                    now += callback_us;
+                }
+            }
+        }
+    }
     #[test]
     fn fences_only_advance() {
         let shared = Shared::default();

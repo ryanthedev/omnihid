@@ -67,6 +67,11 @@ const LOCAL_BLOCK: usize = 240;
 const LOCAL_PERIOD_NS: u64 = 5_000_000;
 /// Target FIFO depth for Studio's local Resampler (12.5 ms, within 10-15 ms).
 const LOCAL_TARGET_SAMPLES: usize = 600;
+/// What the FIFO holds at least when it starts to play, made up with silence. Drift correction
+/// needs about a minute to raise a low level, and until then any jitter would empty the FIFO.
+/// In the steady state a block brings the level to the target plus half of `LOCAL_BLOCK`. The
+/// other half is for a first block that was more punctual than those after it.
+const LOCAL_START_SAMPLES: usize = LOCAL_TARGET_SAMPLES + LOCAL_BLOCK;
 const LOCAL_FIFO_CAP: usize = 4096;
 const LOCAL_MAX_FILL: usize = 1920;
 /// Fixed-capacity capture-timestamp FIFO (supports >= 10 hops / 100 ms, zero-alloc).
@@ -1157,6 +1162,7 @@ impl LocalPumpCore {
         let mut out = [0.0_f32; LOCAL_BLOCK];
         if active {
             if !self.primed && self.fifo_len >= BLOCK {
+                self.pad_to_start();
                 self.primed = true;
             }
             if self.primed {
@@ -1206,6 +1212,13 @@ impl LocalPumpCore {
             energy.record(&out);
         }
         active
+    }
+    /// Put silence before the first audio, so that playback starts from a level that lasts.
+    fn pad_to_start(&mut self) {
+        let silence = LOCAL_START_SAMPLES.saturating_sub(self.fifo_len);
+        self.fifo.copy_within(..self.fifo_len, silence);
+        self.fifo[..silence].fill(0.0);
+        self.fifo_len += silence;
     }
     /// Temporary driver detach (e.g. `coreaudiod` restart or driver reload): fence ONLY the
     /// actual generation so subsequent reattach still participates in local-to-remote handoff.
@@ -2224,6 +2237,239 @@ mod tests {
         assert_eq!(reader.fence(), (newer.route_gen, false));
         assert!(handoff.silenced(newer.route_gen, 5_000));
         assert_eq!(writer.write_pos(), pos_before);
+    }
+
+    /// The Studio's own microphone with 10 ms blocks that arrive up to `jitter_us` late, and
+    /// a pump that steps every 5 ms.
+    struct LocalBench {
+        core: LocalPumpCore,
+        writer: RingWriter,
+        producer: Producer<LocalFrame>,
+        consumer: Consumer<LocalFrame>,
+        routing: Routing,
+        handoff: LocalHandoff,
+        energy: LocalEnergy,
+        random: u64,
+        jitter_us: u64,
+        /// Of the pump's steps.
+        now_us: u64,
+        /// The next block, when it arrives, and the route on which it was recorded.
+        block: u64,
+        arrival_us: u64,
+        recorded: Snapshot,
+        /// Blocks do not arrive at all.
+        lost: bool,
+        amplitude: f32,
+    }
+    /// How a stretch of `LocalBench` went.
+    #[derive(Default)]
+    struct Stretch {
+        /// From the arrival of the first block for this route to the end of the first step
+        /// that played some of it.
+        onset_us: Option<u64>,
+        loudest: f64,
+        fullest: usize,
+        /// The queue before each step that played, summed up.
+        levels: usize,
+        steps: usize,
+    }
+    impl Stretch {
+        fn mean_level(&self) -> usize {
+            self.levels / self.steps
+        }
+    }
+    impl LocalBench {
+        const LOCAL: Option<u8> = Some(1);
+        const REMOTE: Option<u8> = Some(0);
+        fn new(phase_us: u64, jitter_us: u64) -> Self {
+            let (producer, consumer) = RingBuffer::new(RING);
+            let routing = Routing::new(false);
+            let recorded = routing.load();
+            Self {
+                core: LocalPumpCore::new(LocalMode::Follow, Self::LOCAL, recorded.route_gen),
+                writer: omnimic_ring::heap_ring_for_test(17).0,
+                producer,
+                consumer,
+                routing,
+                handoff: LocalHandoff::new(true),
+                energy: LocalEnergy::default(),
+                random: 0x9e37_79b9_7f4a_7c15 ^ phase_us,
+                jitter_us,
+                now_us: phase_us,
+                block: 0,
+                arrival_us: 0,
+                recorded,
+                lost: false,
+                amplitude: 0.1,
+            }
+        }
+        fn next_block(&mut self) {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            self.block += 1;
+            let late = self.random % (self.jitter_us + 1);
+            self.arrival_us = self.block * 10_000 + late;
+            self.recorded = self.routing.load();
+        }
+        fn route(&mut self, target: Option<u8>, muted: bool) {
+            self.routing.publish(target, None, muted, !muted);
+        }
+        fn run(&mut self, us: u64) -> Stretch {
+            let route = self.routing.load();
+            let mut stretch = Stretch::default();
+            let mut first = None;
+            let end = self.now_us + us;
+            while self.now_us < end {
+                while self.arrival_us <= self.now_us {
+                    if !self.lost && local_is_active(LocalMode::Follow, Self::LOCAL, self.recorded)
+                    {
+                        if self.recorded.route_gen == route.route_gen {
+                            first.get_or_insert(self.arrival_us);
+                        }
+                        let frame = LocalFrame {
+                            route_gen: self.recorded.route_gen,
+                            samples: [self.amplitude; BLOCK],
+                        };
+                        self.producer.push(frame).ok().unwrap();
+                    }
+                    self.next_block();
+                }
+                let before = self.energy.snapshot().0;
+                self.core.step(
+                    &mut self.consumer,
+                    &mut self.writer,
+                    route,
+                    &self.routing,
+                    &[],
+                    &self.handoff,
+                    self.now_us / 1000,
+                    self.now_us * 1000,
+                    Some(&self.energy),
+                );
+                self.now_us += LOCAL_PERIOD_NS / 1000;
+                let power = self.energy.snapshot().0 - before;
+                stretch.loudest = stretch.loudest.max(power);
+                if power > 0.
+                    && let Some(first) = first
+                {
+                    stretch.onset_us.get_or_insert(self.now_us - first);
+                }
+                if self.core.primed {
+                    let level = self.core.fifo_len + LOCAL_BLOCK;
+                    stretch.fullest = stretch.fullest.max(level);
+                    stretch.levels += level;
+                    stretch.steps += 1;
+                }
+            }
+            stretch
+        }
+        /// Trims and underruns so far.
+        fn losses(&self) -> (u64, u64) {
+            let totals = self.handoff.losses.totals();
+            let n = |count| totals.count(count);
+            (n(Count::LocalTrims), n(Count::LocalUnderruns))
+        }
+        /// More than one step can have of audio at `amplitude`, but less than at its double.
+        fn power_limit(amplitude: f32) -> f64 {
+            2. * LOCAL_BLOCK as f64 * f64::from(amplitude).powi(2)
+        }
+    }
+
+    /// Where the pump's steps fall between two blocks, and how late blocks may be.
+    fn local_patterns() -> impl Iterator<Item = (u64, u64)> {
+        let phases = (0..10_000).step_by(700);
+        phases.flat_map(|phase| [0, 3_000, 5_000].map(|jitter| (phase, jitter)))
+    }
+
+    #[test]
+    fn a_new_route_starts_the_local_microphone_without_gaps() {
+        for (phase, jitter) in local_patterns() {
+            let mut bench = LocalBench::new(phase, jitter);
+            // The first route, a change to a remote and back, and a mute.
+            for (away, muted) in [(None, false), (LocalBench::REMOTE, false), (None, true)] {
+                bench.route(away, muted);
+                assert_eq!(bench.run(500_000).loudest, 0.);
+                bench.route(LocalBench::LOCAL, false);
+                let start = bench.run(30_000_000);
+                let case = format!("phase {phase}, jitter {jitter}, {away:?}, muted {muted}");
+                assert_eq!(bench.losses(), (0, 0), "{case}");
+                let onset = start.onset_us.unwrap();
+                assert!(onset <= 15_000, "{case}: {onset} us");
+                assert!(start.fullest <= 3 * BLOCK, "{case}: {}", start.fullest);
+            }
+        }
+    }
+
+    /// A start that needs no gaps must not be paid for with latency that stays.
+    #[test]
+    fn the_local_queue_settles_at_its_target() {
+        for (phase, jitter) in [(0, 0), (2_100, 3_000), (4_900, 5_000)] {
+            let mut bench = LocalBench::new(phase, jitter);
+            bench.route(LocalBench::LOCAL, false);
+            let early = bench.run(1_000_000).mean_level();
+            assert!(early.abs_diff(LOCAL_TARGET_SAMPLES) <= 360, "{early}");
+            bench.run(180_000_000);
+            let settled = bench.run(10_000_000).mean_level();
+            assert!(settled.abs_diff(LOCAL_TARGET_SAMPLES) <= 48, "{settled}");
+            assert_eq!(bench.losses(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn lost_blocks_cost_the_local_microphone_one_counted_gap() {
+        for (phase, jitter) in local_patterns() {
+            let mut bench = LocalBench::new(phase, jitter);
+            bench.route(LocalBench::LOCAL, false);
+            bench.run(2_000_000);
+            bench.lost = true;
+            bench.run(40_000);
+            bench.lost = false;
+            let after = bench.run(30_000_000);
+            let case = format!("phase {phase}, jitter {jitter}");
+            assert_eq!(bench.losses(), (0, 1), "{case}");
+            assert!(after.fullest <= 3 * BLOCK, "{case}: {}", after.fullest);
+        }
+    }
+
+    #[test]
+    fn the_local_microphone_starts_without_audio_from_before() {
+        const LOUD: f32 = 0.8;
+        const QUIET: f32 = 0.1;
+        for (phase, jitter) in local_patterns() {
+            let changes: [fn(&mut LocalBench); 3] = [
+                // The slot stays, but it is another route.
+                |b| {
+                    b.route(LocalBench::REMOTE, false);
+                    b.route(LocalBench::LOCAL, false);
+                },
+                |b| {
+                    b.route(LocalBench::LOCAL, true);
+                    assert_eq!(b.run(5_000).loudest, 0.);
+                    b.route(LocalBench::LOCAL, false);
+                },
+                |b| {
+                    let generation = b.routing.load().route_gen;
+                    b.core.detach(&mut b.writer, &b.handoff, generation);
+                    // As `run_local_shm` does before it attaches again.
+                    while b.consumer.pop().is_ok() {}
+                },
+            ];
+            for change in changes {
+                let mut bench = LocalBench::new(phase, jitter);
+                bench.route(LocalBench::LOCAL, false);
+                bench.amplitude = LOUD;
+                let loud = bench.run(500_000).loudest;
+                assert!(loud > LocalBench::power_limit(QUIET));
+                assert!(bench.core.fifo_len > 0);
+                change(&mut bench);
+                bench.amplitude = QUIET;
+                let quiet = bench.run(500_000);
+                assert!(quiet.onset_us.is_some());
+                assert!(quiet.loudest < LocalBench::power_limit(QUIET));
+                assert_eq!(bench.losses(), (0, 0));
+            }
+        }
     }
 
     #[test]
