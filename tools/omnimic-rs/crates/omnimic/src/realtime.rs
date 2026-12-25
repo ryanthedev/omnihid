@@ -49,6 +49,11 @@ impl Schedule {
     pub fn driver_feed(log: &Log) -> Self {
         Self::new("virtual microphone", 5, 1, 4, log)
     }
+    /// Seals and sends audio packets, or receives and opens them. Either takes far less than
+    /// a millisecond, but several may be waiting.
+    pub fn media(log: &Log) -> Self {
+        Self::new("UDP audio", 10, 2, 5, log)
+    }
     fn report(&self, result: io::Result<()>) {
         let Err(e) = result else { return };
         if self.reported.swap(true, Ordering::Relaxed) {
@@ -93,7 +98,12 @@ mod tests {
     #[test]
     fn every_schedule_is_accepted_and_can_be_left() {
         let (log, lines) = logging();
-        for schedule in [Schedule::dsp, Schedule::denoiser, Schedule::driver_feed] {
+        for schedule in [
+            Schedule::dsp,
+            Schedule::denoiser,
+            Schedule::driver_feed,
+            Schedule::media,
+        ] {
             let schedule = schedule(&log);
             thread::spawn(move || {
                 for _ in 0..2 {

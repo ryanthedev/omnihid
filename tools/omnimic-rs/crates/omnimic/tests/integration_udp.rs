@@ -11,6 +11,7 @@ use omnimic::{
         capture::{BufferRef, CaptureIo},
         hal::MachClock,
         playback::{BufferMut, PlaybackIo},
+        rt::has_time_constraint,
     },
     config::Config,
     control::request,
@@ -206,6 +207,7 @@ fn loopback(lan: Arc<AtomicBool>) -> Discover {
     let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
     assert_ne!(index, 0);
     Arc::new(move |overlay| {
+        assert!(!has_time_constraint().unwrap(), "discovery may block");
         let interface = |class| Interface {
             index,
             ip: Ipv4Addr::LOCALHOST,
@@ -223,12 +225,22 @@ fn loopback(lan: Arc<AtomicBool>) -> Discover {
     })
 }
 
+/// Discovery that blocks for as long as `slow` says, in milliseconds.
+fn slowly(discover: Discover, slow: Arc<AtomicU32>) -> Discover {
+    Arc::new(move |overlay| {
+        thread::sleep(Duration::from_millis(slow.load(Ordering::SeqCst).into()));
+        discover(overlay)
+    })
+}
+
 struct Rig {
     router: Option<Router>,
     dir: tempfile::TempDir,
     sinks: BTreeMap<&'static str, Arc<Device>>,
     mic: Arc<Device>,
     lan: Arc<AtomicBool>,
+    /// How long discovery blocks on every Mac, in milliseconds.
+    slow: Arc<AtomicU32>,
     /// While set, new SSH connections hang.
     offline: Arc<AtomicBool>,
     results: Results,
@@ -241,6 +253,7 @@ impl Rig {
         let mic = Arc::<Device>::default();
         let lan = Arc::new(AtomicBool::new(true));
         let offline = Arc::new(AtomicBool::new(false));
+        let slow = Arc::new(AtomicU32::new(0));
         let results = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::new(Mutex::new(Vec::new()));
 
@@ -258,9 +271,10 @@ impl Rig {
                 dir.path().into(),
                 sinks.clone(),
                 Arc::clone(&offline),
+                Arc::clone(&slow),
                 Arc::clone(&results),
             ),
-            discover: loopback(Arc::clone(&lan)),
+            discover: slowly(loopback(Arc::clone(&lan)), Arc::clone(&slow)),
             rekey_after_ms,
         };
         let backend = Backend {
@@ -269,7 +283,10 @@ impl Rig {
         };
         let log: Log = {
             let logs = Arc::clone(&logs);
-            Arc::new(move |line| logs.lock().unwrap().push(line.into()))
+            Arc::new(move |line| {
+                assert!(!has_time_constraint().unwrap(), "logging may block");
+                logs.lock().unwrap().push(line.into());
+            })
         };
         std::fs::write(dir.path().join("slots.log"), "booting into slot 0\n").unwrap();
         let router = Router::start(options, move || Ok(backend), log).unwrap();
@@ -279,6 +296,7 @@ impl Rig {
             sinks,
             mic,
             lan,
+            slow,
             offline,
             results,
             logs,
@@ -373,6 +391,7 @@ fn fake_ssh(
     dir: PathBuf,
     sinks: BTreeMap<&'static str, Arc<Device>>,
     offline: Arc<AtomicBool>,
+    slow: Arc<AtomicU32>,
     results: Results,
 ) -> Launch {
     Arc::new(move |alias| {
@@ -387,7 +406,7 @@ fn fake_ssh(
         let options = sink::Options {
             lock_path: dir.join(format!("{alias}.lock")),
             device: sink::DEVICE.into(),
-            discover: loopback(Arc::new(AtomicBool::new(true))),
+            discover: slowly(loopback(Arc::new(AtomicBool::new(true))), Arc::clone(&slow)),
             overlay: Vec::new(),
         };
         let (input, output) = (remote.try_clone()?, remote.try_clone()?);
@@ -675,6 +694,22 @@ fn audio_survives_rekeying_and_the_loss_of_the_lan() {
     rig.finish(0);
 }
 
+/// Both ends look at their interfaces every two seconds, which may take long on a busy Mac.
+#[test]
+fn slow_discovery_does_not_interrupt_audio() {
+    let rig = Rig::start(REKEY_AFTER_MS);
+    rig.until_playing("ska");
+    thread::sleep(Duration::from_millis(500));
+    rig.slow.store(1000, Ordering::SeqCst);
+    let slow = Instant::now();
+    thread::sleep(Duration::from_millis(4500));
+    rig.slow.store(0, Ordering::SeqCst);
+    let heard = rig.sinks["ska"].heard_since(slow);
+    let quiet = heard.iter().filter(|h| h.max < AUDIBLE).count();
+    assert!(quiet * 20 < heard.len(), "{quiet} of {}", heard.len());
+    rig.finish(0);
+}
+
 /// Answers for the remotes' binaries. The loopback records what the device last played.
 struct Remotes {
     sinks: BTreeMap<&'static str, Arc<Device>>,
@@ -728,6 +763,7 @@ fn run_selftest(vana_access: &'static str) -> (Outcome, String) {
         launch: fake_ssh(
             dir.path().into(),
             sinks.clone(),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         ),

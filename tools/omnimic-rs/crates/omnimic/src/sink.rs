@@ -8,7 +8,6 @@ use crate::{
         capture::capture_channel,
         hal::{HalBackend, MachClock},
         playback::{BufferMut, PlaybackIo, PlaybackShared, open_sink},
-        rt::{Qos, set_qos},
         supervisor::{
             CaptureConfig, DeviceSelector, ResolveError, State, Supervisor, resolve_input_by_uid,
             resolve_output,
@@ -42,7 +41,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -682,12 +681,31 @@ struct Peer {
     acked: u64,
 }
 
-/// The dedicated UDP thread. It is the only producer for the render callback.
-struct Receiving<W, C> {
+/// What the Studio sent over SSH.
+enum Order {
+    Message(Message),
+    /// A `Rekey`, with the session already derived from its secret.
+    Key(Session),
+}
+impl From<Message> for Order {
+    fn from(message: Message) -> Self {
+        match message {
+            Message::Rekey {
+                session_id,
+                secret_b64,
+            } => Self::Key(Session::new(&secret_b64, session_id, false, now_ms())),
+            other => Self::Message(other),
+        }
+    }
+}
+
+/// The dedicated UDP thread. It is the only producer for the render callback. It is
+/// real-time, so discovery and everything to do with SSH happen on other threads.
+struct Receiving<C> {
     clock: C,
-    endpoints: Vec<Endpoint>,
-    discover: Discover,
-    overlay: Vec<Ipv4Addr>,
+    endpoints: Vec<Arc<Endpoint>>,
+    /// Replacements for `endpoints`.
+    moved: Receiver<Vec<Arc<Endpoint>>>,
     sessions: Sessions,
     packets: Producer<Packet>,
     shared: Arc<Shared>,
@@ -698,22 +716,23 @@ struct Receiving<W, C> {
     heard: u64,
     /// Whatever is unread in the sockets arrived after this.
     drained: Moment,
-    refreshed: u64,
-    control: W,
+    control: Sender<Message>,
 }
-impl<W: Write, C: Clock> Receiving<W, C> {
+impl<C: Clock> Receiving<C> {
     fn run(
         mut self,
-        inbox: &Receiver<Message>,
+        inbox: &Receiver<Order>,
         wakeup: &Wakeup,
         stop: &AtomicBool,
     ) -> io::Result<()> {
-        set_qos(Qos::UserInitiated)?;
+        // The Studio logs what a sink prints.
+        let log: Log = Arc::new(|line| eprintln!("{line}"));
+        Schedule::media(&log).enter();
         while !stop.load(Ordering::Relaxed) {
             wait(&self.endpoints, wakeup, Duration::from_millis(ACK_MS / 2))?;
             loop {
                 match inbox.try_recv() {
-                    Ok(message) => self.command(message)?,
+                    Ok(order) => self.command(order)?,
                     Err(mpsc::TryRecvError::Empty) => break,
                     // SSH closed: the Studio is gone.
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
@@ -733,42 +752,39 @@ impl<W: Write, C: Clock> Receiving<W, C> {
                     "no authenticated UDP packets from the Studio",
                 ));
             }
-            if now - self.refreshed >= REFRESH_MS {
-                self.refreshed = now;
-                if refresh(&mut self.endpoints, &self.discover, &self.overlay)? {
-                    // Socket positions may have moved. The next packet restores its path.
-                    self.peers = [None; 2];
-                    let candidates = candidates(&self.endpoints);
-                    write_frame(&mut self.control, &Message::CandidatesUpdate { candidates })?;
-                }
+            while let Ok(endpoints) = self.moved.try_recv() {
+                self.endpoints = endpoints;
+                // Socket positions may have moved. The next packet restores its path.
+                self.peers = [None; 2];
             }
         }
         Ok(())
     }
-    fn command(&mut self, message: Message) -> io::Result<()> {
-        match message {
-            Message::RouteFence { route_gen, active } => self.shared.raise(route_gen, active),
-            Message::Rekey {
-                session_id,
-                secret_b64,
-            } => {
-                let now = now_ms();
-                let session = Session::new(&secret_b64, session_id, false, now);
+    fn command(&mut self, order: Order) -> io::Result<()> {
+        let message = match order {
+            Order::Message(message) => message,
+            Order::Key(session) => {
                 self.sessions
-                    .rotate(session, now)
+                    .rotate(session, now_ms())
                     .map_err(|_| invalid("Rekey reused a session"))?;
                 // Echoes name sequence numbers of the old session.
                 for peer in self.peers.iter_mut().flatten() {
                     peer.echo_seq = NO_ECHO;
                     peer.echo_challenge = 0;
                 }
+                return Ok(());
             }
+        };
+        match message {
+            Message::RouteFence { route_gen, active } => self.shared.raise(route_gen, active),
             // Replies go to the authenticated source address. Where the Studio can be
             // reached says nothing about which of our own tunnels may be used.
             Message::CandidatesUpdate { .. } => {}
             Message::MeterRequest { id } => {
                 let (power, samples) = self.playback.energy();
-                write_frame(&mut self.control, &Message::Meter { id, power, samples })?;
+                self.control
+                    .send(Message::Meter { id, power, samples })
+                    .map_err(|_| invalid("SSH stopped accepting control messages"))?;
             }
             _ => return Err(invalid("unexpected control message")),
         }
@@ -1014,7 +1030,7 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
     // Not joined: it ends with the input, and may still be reading when we fail.
     thread::spawn(move || {
         while let Ok(message) = read_frame(&mut input) {
-            if incoming.send(message).is_err() {
+            if incoming.send(Order::from(message)).is_err() {
                 break;
             }
             waker.wake();
@@ -1024,7 +1040,7 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
     });
     let (session_id, secret, route_gen, studio, authorized) = match inbox.recv_timeout(CONFIG_WAIT)
     {
-        Ok(Message::Config {
+        Ok(Order::Message(Message::Config {
             session_id,
             secret_b64,
             codec: PCM,
@@ -1033,7 +1049,7 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
             active: false,
             candidates,
             sink_overlay,
-        }) => (session_id, secret_b64, route_gen, candidates, sink_overlay),
+        })) => (session_id, secret_b64, route_gen, candidates, sink_overlay),
         Ok(_) => return Err(invalid("expected an inactive PCM Config")),
         Err(RecvTimeoutError::Disconnected) => return Ok(()),
         Err(RecvTimeoutError::Timeout) => {
@@ -1122,12 +1138,21 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
             render_callbacks: playback.callbacks(),
         };
         let drained = announce(&clock, &mut output, &ready)?;
+        // SSH can stall. Not joined, because it may still be writing when we stop.
+        let (control, outgoing) = mpsc::channel::<Message>();
+        thread::spawn(move || {
+            for message in outgoing {
+                if write_frame(&mut output, &message).is_err() {
+                    break;
+                }
+            }
+        });
         let now = now_ms();
+        let (relocate, moved) = mpsc::channel();
         let receiving = Receiving {
             clock,
-            endpoints,
-            discover,
-            overlay,
+            endpoints: endpoints.clone(),
+            moved,
             sessions: Sessions::new(session),
             packets,
             shared,
@@ -1137,8 +1162,7 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
             dropped: 0,
             heard: now,
             drained,
-            refreshed: now,
-            control: output,
+            control: control.clone(),
         };
         let stop = AtomicBool::new(false);
         thread::scope(|scope| {
@@ -1147,6 +1171,7 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
             let mut health = Ok(());
             let mut watch = (playback.callbacks(), Instant::now());
             let bridge = explicit_bridge.or_else(|| hal_bridge(&backend));
+            let mut refreshed = now;
             while !receiver.is_finished() {
                 health = healthy(
                     &backend,
@@ -1160,6 +1185,22 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
                 );
                 if health.is_err() {
                     break;
+                }
+                if now_ms() - refreshed >= REFRESH_MS {
+                    refreshed = now_ms();
+                    match refresh(&mut endpoints, &discover, &overlay) {
+                        Ok(true) => {
+                            let candidates = candidates(&endpoints);
+                            // Without its reader, the receiver has ended and says why.
+                            let _ = relocate.send(endpoints.clone());
+                            let _ = control.send(Message::CandidatesUpdate { candidates });
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            health = Err(e);
+                            break;
+                        }
+                    }
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1621,7 +1662,7 @@ mod tests {
     }
     const SLEEP_NS: u64 = 300_000_000;
     /// A receiver with a loopback socket for each of `classes`, and the Studio's end.
-    fn receiving(classes: &[Class]) -> (Receiving<Vec<u8>, FakeClock>, Consumer<Packet>, Session) {
+    fn receiving(classes: &[Class]) -> (Receiving<FakeClock>, Consumer<Packet>, Session) {
         // SAFETY: the name is NUL-terminated.
         let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
         let bind = |class: &Class| {
@@ -1639,9 +1680,8 @@ mod tests {
         let receiving = Receiving {
             drained: Moment::now(&clock),
             clock,
-            endpoints: classes.iter().map(bind).collect(),
-            discover: Arc::new(|_| Ok(vec![])),
-            overlay: vec![],
+            endpoints: classes.iter().map(bind).map(Arc::new).collect(),
+            moved: mpsc::channel().1,
             sessions: Sessions::new(Session::new(&secret, 9, false, now_ms())),
             packets,
             shared: Arc::new(Shared::default()),
@@ -1650,8 +1690,7 @@ mod tests {
             peers: [None; 2],
             dropped: 0,
             heard: now_ms(),
-            refreshed: now_ms(),
-            control: vec![],
+            control: mpsc::channel().0,
         };
         (receiving, ring, Session::new(&secret, 9, true, now_ms()))
     }
@@ -1679,7 +1718,7 @@ mod tests {
         let address = (Ipv4Addr::LOCALHOST, receiving.endpoints[0].candidate().port);
         let (_waker, wakeup) = waker().unwrap();
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut send = |receiving: &Receiving<_, _>, n| {
+        let mut send = |receiving: &Receiving<_>, n| {
             let packet = datagram(&mut studio, LAN, n, 0);
             socket.send_to(&packet, address).unwrap();
             wait(&receiving.endpoints, &wakeup, Duration::from_secs(1)).unwrap();
@@ -1712,7 +1751,7 @@ mod tests {
         let studio_address = studio_socket.local_addr().unwrap();
         // Reads `queued` in order. `None` is a socket that has been read empty, and each
         // datagram says whether the system sleeps just before it is read.
-        let mut drain = |receiving: &mut Receiving<_, _>, queued: &[Option<(u8, u64, bool)>]| {
+        let mut drain = |receiving: &mut Receiving<_>, queued: &[Option<(u8, u64, bool)>]| {
             let mut queued = queued.iter();
             receiving
                 .drain(|_, buffer| {
@@ -1757,7 +1796,7 @@ mod tests {
     /// Both halves of a sink on one clock, driven step by step without sockets or threads.
     struct Rig {
         clock: FakeClock,
-        receiving: Receiving<Vec<u8>, FakeClock>,
+        receiving: Receiving<FakeClock>,
         playout: Playout,
         studio: Session,
     }

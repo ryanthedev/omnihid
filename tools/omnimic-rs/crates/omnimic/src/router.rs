@@ -522,6 +522,7 @@ impl Router {
             })?;
         }
         let mut outputs = Vec::new();
+        let schedule = Arc::new(Schedule::media(&log));
         for (alias, remote) in remotes {
             let (producer, consumer) = RingBuffer::new(RING);
             let (waker, wakeup) = waker()?;
@@ -544,6 +545,7 @@ impl Router {
                 overlay: overlay.clone(),
                 prefer_lan,
                 rekey_after_ms,
+                schedule: Arc::clone(&schedule),
                 log: Arc::clone(&log),
                 stop: Arc::clone(&stop),
             };
@@ -1297,93 +1299,114 @@ fn run_local_shm(
             }
         };
         log("Studio local virtual mic attached to OmniMic");
-        schedule.enter();
-        let mut core = LocalPumpCore::new(mode, local_slot, initial_gen);
         let Some(c) = consumer.as_mut() else {
+            let mut core = LocalPumpCore::new(mode, local_slot, initial_gen);
             core.shutdown(&mut writer, &local_handoff);
             break;
         };
-        let mut next_ns = clock.now_ns();
-        let mut last_poll = Instant::now();
+        let session = writer.session_id();
+        // Whether audio flows, and for which generation.
+        let pumping = AtomicU64::new(u64::from(initial_gen) << 1);
+        let detach = AtomicBool::new(false);
         let mut driver_clients = clients;
-        while !stop.load(Ordering::Relaxed) {
-            let now = clock.now_ns();
-            if now < next_ns {
-                thread::sleep(Duration::from_nanos(next_ns - now));
-            }
-            let now = clock.now_ns();
-            if now > next_ns + LOCAL_PERIOD_NS * 4 {
-                next_ns = now + LOCAL_PERIOD_NS;
-            } else {
-                next_ns += LOCAL_PERIOD_NS;
-            }
-            let route = routing.load();
-            let active = core.step(
-                c,
-                &mut writer,
-                route,
-                &routing,
-                &remotes,
-                &local_handoff,
-                now_ms(),
-                clock.continuous_ns(),
-                Some(&live.local_energy),
-            );
-            let ev = hal.take_events();
-            if ev != 0 || last_poll.elapsed() >= Duration::from_millis(200) {
-                last_poll = Instant::now();
-                let mut detached = ev & event::SERVICE_RESTARTED != 0;
-                if !detached {
-                    match hal.device_by_uid(OMNIMIC_UID) {
-                        Ok(Some(id)) if id == dev.id => {}
-                        _ => detached = true,
+        // CoreAudio may take long to answer, so only this thread asks it, while another one
+        // that is real-time moves the audio.
+        let restarted = thread::scope(|scope| {
+            let (routing, remotes, local_handoff) = (&routing, &remotes, &local_handoff);
+            let (schedule, live, stop) = (&schedule, &live, &stop);
+            let (pumping, detach) = (&pumping, &detach);
+            let pump = thread::Builder::new()
+                .name("local-pump".into())
+                .spawn_scoped(scope, move || {
+                    schedule.enter();
+                    let mut core = LocalPumpCore::new(mode, local_slot, initial_gen);
+                    let mut next_ns = clock.now_ns();
+                    while !stop.load(Ordering::Relaxed) && !detach.load(Ordering::Relaxed) {
+                        let now = clock.now_ns();
+                        if now < next_ns {
+                            thread::sleep(Duration::from_nanos(next_ns - now));
+                        }
+                        let now = clock.now_ns();
+                        if now > next_ns + LOCAL_PERIOD_NS * 4 {
+                            next_ns = now + LOCAL_PERIOD_NS;
+                        } else {
+                            next_ns += LOCAL_PERIOD_NS;
+                        }
+                        let route = routing.load();
+                        let active = core.step(
+                            c,
+                            &mut writer,
+                            route,
+                            routing,
+                            remotes,
+                            local_handoff,
+                            now_ms(),
+                            clock.continuous_ns(),
+                            Some(&live.local_energy),
+                        );
+                        let word = u64::from(route.route_gen) << 1 | u64::from(active);
+                        pumping.store(word, Ordering::Relaxed);
                     }
+                    if stop.load(Ordering::Relaxed) {
+                        core.shutdown(&mut writer, local_handoff);
+                    } else {
+                        core.detach(&mut writer, local_handoff, routing.load().route_gen);
+                    }
+                });
+            let pump = match pump {
+                Ok(pump) => pump,
+                Err(e) => {
+                    log(&format!("cannot start the local virtual mic: {e}"));
+                    sleep_interruptible(Duration::from_millis(500), stop);
+                    return false;
                 }
-                if !detached {
+            };
+            let mut last_poll = Instant::now();
+            while !pump.is_finished() {
+                let ev = hal.take_events();
+                if ev != 0 || last_poll.elapsed() >= Duration::from_millis(200) {
+                    last_poll = Instant::now();
+                    let same = ev & event::SERVICE_RESTARTED == 0
+                        && matches!(hal.device_by_uid(OMNIMIC_UID), Ok(Some(id)) if id == dev.id);
                     match hal.driver_status(dev.id) {
                         Ok(status)
-                            if !status.poisoned
+                            if same
+                                && !status.poisoned
                                 && status.attached
-                                && status.session_id == writer.session_id() =>
+                                && status.session_id == session =>
                         {
                             driver_clients = status.client_count;
                         }
-                        _ => detached = true,
+                        _ => {
+                            detach.store(true, Ordering::Relaxed);
+                            return ev & event::SERVICE_RESTARTED != 0;
+                        }
                     }
                 }
-                if detached {
-                    // Finding the driver again may block and take long.
-                    schedule.leave();
-                    log("Studio local virtual mic detached (driver unloaded or restarted)");
-                    core.detach(&mut writer, &local_handoff, route.route_gen);
-                    if ev & event::SERVICE_RESTARTED != 0 {
-                        let _ = hal.rebuild_listeners();
-                    }
-                    *lock(&live.local) = LocalStatus {
-                        driver_installed: false,
-                        driver_clients: 0,
-                        local_mode: mode,
-                        local_active: false,
-                        local_route_gen: route.route_gen,
-                    };
-                    break;
-                }
+                let word = pumping.load(Ordering::Relaxed);
                 *lock(&live.local) = LocalStatus {
                     driver_installed: true,
                     driver_clients,
                     local_mode: mode,
-                    local_active: active,
-                    local_route_gen: route.route_gen,
+                    local_active: word & 1 != 0,
+                    local_route_gen: u32::try_from(word >> 1).unwrap_or(u32::MAX),
                 };
-            } else {
-                let mut st = lock(&live.local);
-                st.driver_installed = true;
-                st.local_active = active;
-                st.local_route_gen = route.route_gen;
+                thread::sleep(SUPERVISE);
             }
-        }
-        if stop.load(Ordering::Relaxed) {
-            core.shutdown(&mut writer, &local_handoff);
+            false
+        });
+        if detach.load(Ordering::Relaxed) {
+            log("Studio local virtual mic detached (driver unloaded or restarted)");
+            if restarted {
+                let _ = hal.rebuild_listeners();
+            }
+            *lock(&live.local) = LocalStatus {
+                driver_installed: false,
+                driver_clients: 0,
+                local_mode: mode,
+                local_active: false,
+                local_route_gen: routing.load().route_gen,
+            };
         }
     }
 }

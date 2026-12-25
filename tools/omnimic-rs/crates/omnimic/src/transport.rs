@@ -1,6 +1,6 @@
 //! Studio end of one remote: the SSH control channel and its UDP media path.
 use crate::{
-    audio::rt::{Qos, set_qos},
+    denoise::Realtime,
     net::{Discover, Endpoint, Wakeup, candidates, now_ms, now_ns, now_us, refresh, wait},
     proto::{
         crypto::{REKEY_MS, REKEY_SEQ, Secret, Session, Sessions},
@@ -8,6 +8,7 @@ use crate::{
         packet::*,
         telemetry::{PLAYING, Send as Flow, Telemetry, playout_alive},
     },
+    realtime::Schedule,
     state::Routing,
 };
 use rtrb::Consumer;
@@ -17,7 +18,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -36,6 +37,8 @@ const STANDBY_PROBE_MS: u64 = 250;
 const RECOVERY_PROBE_MS: u64 = 200;
 const BURST: u32 = 3;
 const REFRESH_MS: u64 = 2000;
+/// Instead, after a packet could not be sent.
+const HURRY_MS: u64 = 200;
 /// Older audio is not live any more. The sink cannot tell, as it only knows arrival times.
 const MAX_AGE_NS: u64 = 250_000_000;
 const REKEY_CONFIRM_MS: u64 = 10_000;
@@ -47,6 +50,15 @@ pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// For real-time threads, which must not wait for a reader that the scheduler has paused.
+fn lock_now<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Per-slot standing readiness floor shared between remote transports and the RT DSP thread.
@@ -306,6 +318,8 @@ pub struct Transport {
     pub remote_overlay: Option<Ipv4Addr>,
     pub prefer_lan: bool,
     pub rekey_after_ms: u64,
+    /// For the thread that sends and receives audio.
+    pub schedule: Arc<Schedule>,
     pub log: Log,
     pub stop: Arc<AtomicBool>,
 }
@@ -468,22 +482,24 @@ impl Transport {
             self.remote.name
         ));
 
-        let (forward, updates) = mpsc::channel();
-        let ended = AtomicBool::new(false);
+        let (forward, orders) = mpsc::channel();
+        let (ended, wishes) = (AtomicBool::new(false), Wishes::default());
         let (asking, mut asked) = (outbox.clone(), 0);
         let mut media = Media::new(
             self,
-            endpoints,
+            &wishes,
+            endpoints.clone(),
             theirs,
             (session_id, session),
             outbox,
             ready_ns,
             sink_backend,
         );
+        let mut refreshed = now_ms();
         thread::scope(|scope| {
-            let ended = &ended;
+            let (ended, wishes) = (&ended, &wishes);
             let media = scope.spawn(move || {
-                let result = media.run(audio, wakeup, &updates, ended);
+                let result = media.run(audio, wakeup, &orders, ended);
                 ended.store(true, Ordering::Relaxed);
                 result
             });
@@ -498,10 +514,47 @@ impl Transport {
                         break Err(protocol("SSH stopped accepting control messages"));
                     }
                 }
+                // The media thread only disappears after setting `ended`.
+                let order = |order| drop(forward.send(order));
+                let now = now_ms();
+                let hurry = wishes.refresh.load(Ordering::Relaxed);
+                if now - refreshed >= if hurry { HURRY_MS } else { REFRESH_MS } {
+                    refreshed = now;
+                    wishes.refresh.store(false, Ordering::Relaxed);
+                    match refresh(&mut endpoints, &self.discover, &self.overlay) {
+                        Ok(true) => {
+                            order(Order::Endpoints(endpoints.clone()));
+                            let candidates = candidates(&endpoints);
+                            if asking
+                                .send(Message::CandidatesUpdate { candidates })
+                                .is_err()
+                            {
+                                break Err(protocol("SSH stopped accepting control messages"));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => break Err(e),
+                    }
+                }
+                if wishes.key.swap(false, Ordering::Relaxed) {
+                    let (session_id, secret_b64) = match new_secret() {
+                        Ok(new) => new,
+                        Err(e) => break Err(e),
+                    };
+                    // First to the media thread, which must recognize the sink's answers.
+                    let session = Session::new(&secret_b64, session_id, true, now);
+                    order(Order::Key(session_id, session));
+                    let rekey = Message::Rekey {
+                        session_id,
+                        secret_b64,
+                    };
+                    if asking.send(rekey).is_err() {
+                        break Err(protocol("SSH stopped accepting control messages"));
+                    }
+                }
                 match inbox.recv_timeout(Duration::from_millis(50)) {
                     Ok(Message::CandidatesUpdate { candidates }) => {
-                        // The media thread only disappears after setting `ended`.
-                        let _ = forward.send(candidates);
+                        order(Order::Candidates(candidates));
                     }
                     Ok(Message::Meter { id, power, samples }) => {
                         *lock(&self.remote.energy) = Some(Energy { id, power, samples });
@@ -517,6 +570,23 @@ impl Transport {
     }
 }
 
+/// What the control thread hands to the media thread.
+enum Order {
+    /// Where the sink can be reached.
+    Candidates(Vec<CandidateAddr>),
+    /// Our own sockets.
+    Endpoints(Vec<Arc<Endpoint>>),
+    Key(u64, Session),
+}
+/// What the media thread leaves to the control thread, because it may block or take long.
+#[derive(Default)]
+struct Wishes {
+    /// Look at the interfaces again soon.
+    refresh: AtomicBool,
+    /// Make a new key.
+    key: AtomicBool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Pair {
     endpoint: usize,
@@ -525,7 +595,7 @@ struct Pair {
 /// Usable (local socket, remote address) pairs. LAN peers must share a subnet with one of
 /// our LAN interfaces. The only overlay peer is the configured one.
 fn pair(
-    endpoints: &[Endpoint],
+    endpoints: &[Arc<Endpoint>],
     theirs: &[CandidateAddr],
     remote_overlay: Option<Ipv4Addr>,
     prefer_lan: bool,
@@ -587,11 +657,13 @@ enum Phase {
     Active,
 }
 
-/// The dedicated UDP media and probe loop.
+/// The dedicated UDP media and probe loop. It is real-time, so it never does anything that
+/// may block.
 struct Media<'a> {
     shared: &'a Transport,
+    wishes: &'a Wishes,
     control: Sender<Message>,
-    endpoints: Vec<Endpoint>,
+    endpoints: Vec<Arc<Endpoint>>,
     theirs: Vec<CandidateAddr>,
     lan: Vec<Pair>,
     lan_index: usize,
@@ -602,6 +674,11 @@ struct Media<'a> {
     next_seq: u32,
     /// Offered to the sink, which confirms by using it.
     pending: Option<(u64, Session, u64)>,
+    key_wanted: bool,
+    /// Keys changed since the status was last published.
+    rekeys: u64,
+    /// Round trips by path that are not in `Remote::round_trips` yet.
+    trips: Vec<(usize, u64)>,
     paths: Telemetry,
     flow: Flow,
     sent: Box<[Sent]>,
@@ -613,7 +690,6 @@ struct Media<'a> {
     burst: (u32, u32, u64),
     probed: [u64; 2],
     heartbeat: u64,
-    refreshed: u64,
     ack: Option<(u64, u32, AckPayload)>,
     srtt_us: [Option<f64>; 2],
     /// When each path last answered.
@@ -625,9 +701,11 @@ fn slot(path: u8) -> usize {
     usize::from(path == OVERLAY)
 }
 impl<'a> Media<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         shared: &'a Transport,
-        endpoints: Vec<Endpoint>,
+        wishes: &'a Wishes,
+        endpoints: Vec<Arc<Endpoint>>,
         theirs: Vec<CandidateAddr>,
         (session_id, session): (u64, Session),
         control: Sender<Message>,
@@ -637,6 +715,7 @@ impl<'a> Media<'a> {
         let now = now_ms();
         let mut media = Self {
             shared,
+            wishes,
             control,
             endpoints,
             theirs,
@@ -648,6 +727,9 @@ impl<'a> Media<'a> {
             session_since: now,
             next_seq: 0,
             pending: None,
+            key_wanted: false,
+            rekeys: 0,
+            trips: Vec::with_capacity(64),
             paths: Telemetry::new(now),
             flow: Flow::Lan,
             sent: vec![Sent::default(); OUTSTANDING].into(),
@@ -658,7 +740,6 @@ impl<'a> Media<'a> {
             burst: (0, 0, 0),
             probed: [0; 2],
             heartbeat: 0,
-            refreshed: now,
             ack: None,
             srtt_us: [None; 2],
             answered: [0; 2],
@@ -689,15 +770,14 @@ impl<'a> Media<'a> {
         &mut self,
         audio: &mut Consumer<Pcm>,
         wakeup: &Wakeup,
-        updates: &Receiver<Vec<CandidateAddr>>,
+        orders: &Receiver<Order>,
         ended: &AtomicBool,
     ) -> io::Result<()> {
-        set_qos(Qos::UserInitiated)?;
+        self.shared.schedule.enter();
         while !ended.load(Ordering::Relaxed) {
             wait(&self.endpoints, wakeup, TICK)?;
-            while let Ok(theirs) = updates.try_recv() {
-                self.theirs = theirs;
-                self.pair();
+            while let Ok(order) = orders.try_recv() {
+                self.obey(order);
             }
             self.receive()?;
             let now = now_ms();
@@ -709,22 +789,25 @@ impl<'a> Media<'a> {
             }
             self.probe(now)?;
             self.rekey(now)?;
-            if now - self.refreshed >= REFRESH_MS {
-                self.refreshed = now;
-                if refresh(
-                    &mut self.endpoints,
-                    &self.shared.discover,
-                    &self.shared.overlay,
-                )? {
-                    self.pair();
-                    self.tell(Message::CandidatesUpdate {
-                        candidates: candidates(&self.endpoints),
-                    })?;
-                }
-            }
             self.publish(now);
         }
         Ok(())
+    }
+    fn obey(&mut self, order: Order) {
+        match order {
+            Order::Candidates(theirs) => {
+                self.theirs = theirs;
+                self.pair();
+            }
+            Order::Endpoints(endpoints) => {
+                self.endpoints = endpoints;
+                self.pair();
+            }
+            Order::Key(id, session) => {
+                self.key_wanted = false;
+                self.pending = Some((id, session, now_ms()));
+            }
+        }
     }
     fn tell(&self, message: Message) -> io::Result<()> {
         let closed = |_| protocol("SSH stopped accepting control messages");
@@ -775,10 +858,8 @@ impl<'a> Media<'a> {
         };
         let endpoint = &self.endpoints[route.endpoint];
         if endpoint.socket.send_to(packet, route.peer).is_err() {
-            // The interface may have changed, so look again soon.
-            self.refreshed = self
-                .refreshed
-                .min(now_ms().saturating_sub(REFRESH_MS - 200));
+            // The interface may have changed.
+            self.wishes.refresh.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -874,16 +955,12 @@ impl<'a> Media<'a> {
             if now - since > REKEY_CONFIRM_MS {
                 return Err(protocol("sink did not confirm the new key"));
             }
-        } else if now - self.session_since >= self.shared.rekey_after_ms
-            || self.next_seq >= REKEY_AFTER_SEQ
+        } else if !self.key_wanted
+            && (now - self.session_since >= self.shared.rekey_after_ms
+                || self.next_seq >= REKEY_AFTER_SEQ)
         {
-            let (session_id, secret_b64) = new_secret()?;
-            let session = Session::new(&secret_b64, session_id, true, now);
-            self.pending = Some((session_id, session, now));
-            self.tell(Message::Rekey {
-                session_id,
-                secret_b64,
-            })?;
+            self.key_wanted = true;
+            self.wishes.key.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -918,7 +995,7 @@ impl<'a> Media<'a> {
                     self.next_seq = 0;
                     self.sent.fill(Sent::default());
                     self.ack = None;
-                    lock(&self.shared.remote.status).rekeys += 1;
+                    self.rekeys += 1;
                 }
                 let class = self.endpoints[index].interface.class;
                 let path = if class == Class::Lan { LAN } else { OVERLAY };
@@ -956,7 +1033,7 @@ impl<'a> Media<'a> {
             let average = self.srtt_us[slot(path)].get_or_insert(sample);
             *average += (sample - *average) / 8.;
             self.answered[slot(path)] = now;
-            lock(&self.shared.remote.round_trips)[slot(path)].push(rtt_us);
+            self.trips.push((slot(path), rtt_us));
         }
         // Both paths carry acknowledgements, and older ones may arrive last.
         if self.ack.is_some_and(|(_, last, _)| seq <= last) {
@@ -979,7 +1056,14 @@ impl<'a> Media<'a> {
             self.loss_base = (now, ack.received, ack.lost);
         }
     }
-    fn publish(&self, now: u64) {
+    /// Whoever reads these holds the locks only briefly, but this thread never waits: the
+    /// next round publishes what this one could not.
+    fn publish(&mut self, now: u64) {
+        if let Some(mut trips) = lock_now(&self.shared.remote.round_trips) {
+            for (path, us) in self.trips.drain(..) {
+                trips[path].push(us);
+            }
+        }
         let live = |path| self.route(path);
         let (path_kind, route) = match self.flow {
             Flow::Lan => ("lan", live(LAN)),
@@ -1007,7 +1091,9 @@ impl<'a> Media<'a> {
                 .filter(|_| now - self.answered[slot(path)] < 1000)
                 .map(|us| us / 1000.)
         };
-        let mut status = lock(&self.shared.remote.status);
+        let Some(mut status) = lock_now(&self.shared.remote.status) else {
+            return;
+        };
         *status = RemoteStatus {
             connected: true,
             sink_backend: Some(self.sink_backend),
@@ -1030,7 +1116,7 @@ impl<'a> Media<'a> {
             render_alive: ack.is_some_and(|(_, _, a)| a.callback_age_us < 60_000),
             remote_route_gen: last.rendered_gen,
             reconnects: status.reconnects,
-            rekeys: status.rekeys,
+            rekeys: status.rekeys + std::mem::take(&mut self.rekeys),
             last_error: status.last_error.take(),
         };
     }
@@ -1066,7 +1152,7 @@ mod tests {
         .unwrap();
         let mut tunnel = Endpoint::bind(ours.interface.clone()).unwrap();
         tunnel.interface.class = Class::Overlay;
-        let endpoints = [ours, tunnel];
+        let endpoints = [ours, tunnel].map(Arc::new);
         let their = |ip, class| CandidateAddr {
             ip: IpAddr::V4(ip),
             prefix_len: 24,

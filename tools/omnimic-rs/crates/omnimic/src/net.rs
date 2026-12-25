@@ -186,13 +186,14 @@ impl Endpoint {
         self.interface.candidate(self.port)
     }
 }
-pub fn candidates(endpoints: &[Endpoint]) -> Vec<CandidateAddr> {
-    endpoints.iter().map(Endpoint::candidate).collect()
+pub fn candidates(endpoints: &[Arc<Endpoint>]) -> Vec<CandidateAddr> {
+    endpoints.iter().map(|e| e.candidate()).collect()
 }
 /// Match sockets to the current interfaces, keeping those that did not change. Returns
-/// whether the set changed. An interface that cannot be bound is retried next time.
+/// whether the set changed. An interface that cannot be bound is retried next time. This may
+/// block, so the threads that carry audio only ever receive the result.
 pub fn refresh(
-    endpoints: &mut Vec<Endpoint>,
+    endpoints: &mut Vec<Arc<Endpoint>>,
     discover: &Discover,
     overlay: &[Ipv4Addr],
 ) -> io::Result<bool> {
@@ -204,7 +205,7 @@ pub fn refresh(
         if !endpoints.iter().any(|e| e.interface == interface)
             && let Ok(endpoint) = Endpoint::bind(interface)
         {
-            endpoints.push(endpoint);
+            endpoints.push(Arc::new(endpoint));
             changed = true;
         }
     }
@@ -233,7 +234,7 @@ impl Wakeup {
     }
 }
 /// Sleep until a datagram, a wake-up or the timeout.
-pub fn wait(endpoints: &[Endpoint], wakeup: &Wakeup, timeout: Duration) -> io::Result<()> {
+pub fn wait(endpoints: &[Arc<Endpoint>], wakeup: &Wakeup, timeout: Duration) -> io::Result<()> {
     let poll = |fd: RawFd| libc::pollfd {
         fd,
         events: libc::POLLIN,
