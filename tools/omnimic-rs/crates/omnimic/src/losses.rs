@@ -187,6 +187,16 @@ impl Losses {
     pub fn set_open(&self, open: bool) {
         self.open.store(open, Relaxed);
     }
+    /// What went wrong before a frame reached the receiver's queue. Nobody hears it while the
+    /// receiver is away. The DSP's own telemetry has the denoiser's part in any case.
+    pub fn processed(&self, mic_gaps: u64, denoiser_misses: u64, denoiser_restarts: u64) {
+        if !self.open.load(Relaxed) {
+            return;
+        }
+        self.add(Count::MicGaps, mic_gaps);
+        self.add(Count::DenoiserMisses, denoiser_misses);
+        self.add(Count::DenoiserRestarts, denoiser_restarts);
+    }
     /// A frame found the receiver's queue full.
     pub fn ring_full(&self) {
         let away = !self.open.load(Relaxed);
@@ -235,6 +245,24 @@ mod tests {
         assert_eq!(second.peak_us(Peak::Lateness), 1000);
         assert_eq!(losses.totals().peak_us(Peak::Lateness), 9000);
         assert_eq!(losses.totals().remote_json()["late_max_ms"], 9.);
+    }
+    #[test]
+    fn trouble_in_processing_is_a_loss_only_while_the_receiver_is_there() {
+        const COUNTS: [Count; 3] = [
+            Count::MicGaps,
+            Count::DenoiserMisses,
+            Count::DenoiserRestarts,
+        ];
+        let losses = Losses::default();
+        let counted = || COUNTS.map(|c| losses.totals().count(c));
+        losses.processed(1, 2, 3);
+        assert_eq!(counted(), [0; 3]);
+        losses.set_open(true);
+        losses.processed(1, 2, 3);
+        assert_eq!(counted(), [1, 2, 3]);
+        losses.set_open(false);
+        losses.processed(1, 2, 3);
+        assert_eq!(counted(), [1, 2, 3]);
     }
     #[test]
     fn a_full_ring_is_a_loss_only_while_the_receiver_is_there() {

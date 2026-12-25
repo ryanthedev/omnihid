@@ -1582,11 +1582,7 @@ impl Dsp {
         self.live.output.update(&frame.pcm, limiting);
         let mic_gap = u64::from(frame.flags.contains(FrameFlags::SUBSTITUTED_SILENCE));
         let trouble = self.denoiser_trouble(frame.route_gen, health);
-        let count = |losses: &Losses| {
-            losses.add(Count::MicGaps, mic_gap);
-            losses.add(Count::DenoiserMisses, trouble.0);
-            losses.add(Count::DenoiserRestarts, trouble.1);
-        };
+        let count = |losses: &Losses| losses.processed(mic_gap, trouble.0, trouble.1);
         let route = self.routing.load();
         if route.route_gen == frame.route_gen {
             if let Some(local) = &mut self.local_output
@@ -1739,6 +1735,32 @@ mod tests {
         remote.losses.set_open(true);
         assert_eq!(capture(2), (3, 2));
         drop(consumers);
+    }
+    #[test]
+    fn a_silent_microphone_is_a_dropout_only_of_a_connected_remote() {
+        let (_io, mut dsp, routing, _consumers) = dsp();
+        let clock = FakeClock::default();
+        clock.advance_ns(1000 * MS);
+        routing.publish(Some(0), None, false, false, true);
+        let losses = Arc::clone(&dsp.outputs[0].remote.losses);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&lines);
+        let mut monitor = Monitor::new(Arc::new(move |line| lock(&log).push(line.to_owned())));
+        monitor.watch("ska", false, Arc::clone(&losses));
+        // Away, connected, and away again. The microphone delivers nothing at all.
+        for (open, reported) in [(false, 0), (true, 1), (false, 1)] {
+            losses.set_open(open);
+            for _ in 0..50 {
+                clock.advance_ns(10 * MS);
+                while dsp.step(&clock) {}
+            }
+            let now = SystemTime::now();
+            monitor.tick(now, dropouts::INTERVAL, None).unwrap();
+            let written = lock(&lines).clone();
+            assert_eq!(written.len(), reported, "{written:?}");
+            assert_eq!(losses.recent.json(now)["intervals"], reported);
+        }
+        assert!(losses.totals().count(Count::MicGaps) > 0);
     }
     #[test]
     fn the_denoiser_is_blamed_only_after_the_route_has_settled() {
