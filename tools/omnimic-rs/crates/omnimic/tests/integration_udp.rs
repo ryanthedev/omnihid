@@ -28,12 +28,13 @@ use omnimic::{
     transport::{Launch, Link, Log, REKEY_AFTER_MS},
 };
 use serde_json::Value;
+use socket2::{SockRef, Type};
 use std::{
     collections::BTreeMap,
     fs::OpenOptions,
-    io::{self, Write},
-    net::{Ipv4Addr, Shutdown},
-    os::unix::net::UnixStream,
+    io::{self, Read, Write},
+    net::{Ipv4Addr, Shutdown, SocketAddrV4},
+    os::{fd::BorrowedFd, unix::net::UnixStream},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -237,6 +238,52 @@ fn slowly(discover: Discover, slow: Arc<AtomicU32>) -> Discover {
     })
 }
 
+/// What the Studio and a sink wrote to each other over one SSH connection.
+#[derive(Clone, Default)]
+struct Wire {
+    studio: Arc<Mutex<Vec<u8>>>,
+    sink: Arc<Mutex<Vec<u8>>>,
+}
+impl Wire {
+    /// The addresses of the sockets that the writer of these messages offered last.
+    fn offered(messages: &Mutex<Vec<u8>>) -> Vec<CandidateAddr> {
+        let messages = messages.lock().unwrap().clone();
+        let mut reader = &messages[..];
+        let mut offered = Vec::new();
+        while let Ok(message) = read_frame(&mut reader) {
+            if let Message::Hello { candidates, .. }
+            | Message::Config { candidates, .. }
+            | Message::CandidatesUpdate { candidates } = message
+            {
+                offered = candidates;
+            }
+        }
+        offered
+    }
+}
+/// Copies everything that passes through.
+struct Tap<T> {
+    inner: T,
+    copy: Arc<Mutex<Vec<u8>>>,
+}
+impl<T: Read> Read for Tap<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        self.copy.lock().unwrap().extend(&buffer[..n]);
+        Ok(n)
+    }
+}
+impl<T: Write> Write for Tap<T> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buffer)?;
+        self.copy.lock().unwrap().extend(&buffer[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 struct Rig {
     router: Option<Router>,
     dir: tempfile::TempDir,
@@ -249,6 +296,7 @@ struct Rig {
     offline: Arc<AtomicBool>,
     results: Results,
     logs: Arc<Mutex<Vec<String>>>,
+    wires: Arc<Mutex<Vec<Wire>>>,
 }
 impl Rig {
     fn start(rekey_after_ms: u64) -> Self {
@@ -260,6 +308,7 @@ impl Rig {
         let slow = Arc::new(AtomicU32::new(0));
         let results = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::new(Mutex::new(Vec::new()));
+        let wires = Arc::new(Mutex::new(Vec::new()));
 
         let localhost = Ipv4Addr::LOCALHOST.into();
         let mut config = Config {
@@ -277,6 +326,7 @@ impl Rig {
                 Arc::clone(&offline),
                 Arc::clone(&slow),
                 Arc::clone(&results),
+                Arc::clone(&wires),
             ),
             discover: slowly(loopback(Arc::clone(&lan)), Arc::clone(&slow)),
             rekey_after_ms,
@@ -304,6 +354,7 @@ impl Rig {
             offline,
             results,
             logs,
+            wires,
         }
     }
     fn command(&self, command: &str) -> Value {
@@ -397,6 +448,7 @@ fn fake_ssh(
     offline: Arc<AtomicBool>,
     slow: Arc<AtomicU32>,
     results: Results,
+    wires: Arc<Mutex<Vec<Wire>>>,
 ) -> Launch {
     Arc::new(move |alias| {
         while offline.load(Ordering::SeqCst) {
@@ -421,9 +473,17 @@ fn fake_ssh(
             // The process exits here, which closes its pipes.
             let _ = remote.shutdown(Shutdown::Both);
         });
+        let wire = Wire::default();
+        wires.lock().unwrap().push(wire.clone());
         Ok(Link {
-            reader: Box::new(studio.try_clone()?),
-            writer: Box::new(studio.try_clone()?),
+            reader: Box::new(Tap {
+                inner: studio.try_clone()?,
+                copy: wire.sink,
+            }),
+            writer: Box::new(Tap {
+                inner: studio.try_clone()?,
+                copy: wire.studio,
+            }),
             close: Box::new(move || {
                 let _ = studio.shutdown(Shutdown::Both);
             }),
@@ -784,6 +844,53 @@ fn a_sink_binds_only_an_authorized_overlay() {
     assert!(used[1..].iter().all(|ips| *ips == [named]));
 }
 
+/// `IP_TOS` of this process's UDP socket at `port` on the loopback interface.
+fn tos(port: u16) -> Option<u32> {
+    // SAFETY: takes no arguments.
+    let limit = unsafe { libc::getdtablesize() };
+    (0..limit).find_map(|fd| {
+        // SAFETY: this only asks the kernel about a number that need not be open. The socket
+        // that is looked for stays open for as long as the caller's rig.
+        let socket = unsafe {
+            if libc::fcntl(fd, libc::F_GETFD) < 0 {
+                return None;
+            }
+            BorrowedFd::borrow_raw(fd)
+        };
+        let socket = SockRef::from(&socket);
+        let address = socket.local_addr().ok()?.as_socket_ipv4()?;
+        let ours = address == SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        (ours && socket.r#type().ok()? == Type::DGRAM).then(|| socket.tos_v4().unwrap())
+    })
+}
+#[test]
+fn both_ends_mark_their_lan_and_overlay_packets_with_dscp_ef() {
+    let rig = Rig::start(REKEY_AFTER_MS);
+    let connected = || {
+        let wires = rig.wires.lock().unwrap();
+        let both = |messages| Wire::offered(messages).len() == 2;
+        wires.len() == 2 && wires.iter().all(|w| both(&w.studio) && both(&w.sink))
+    };
+    rig.until("both ends offer a LAN and an overlay socket", |_| {
+        connected()
+    });
+    let wires = rig.wires.lock().unwrap().clone();
+    for (side, messages) in wires
+        .iter()
+        .flat_map(|w| [("Studio", &w.studio), ("sink", &w.sink)])
+    {
+        let offered = Wire::offered(messages);
+        for class in [Class::Lan, Class::Overlay] {
+            let candidate = offered.iter().find(|c| c.class == class);
+            let port = candidate.expect("a socket for each network").port;
+            assert_eq!(tos(port), Some(0xb8), "{side}, {class:?}");
+        }
+    }
+    let logs = rig.logs.lock().unwrap().clone();
+    assert!(!logs.iter().any(|l| l.contains("DSCP")), "{logs:#?}");
+    rig.finish(0);
+}
+
 #[test]
 fn audio_survives_rekeying_and_the_loss_of_the_lan() {
     let rig = Rig::start(400);
@@ -905,6 +1012,7 @@ fn run_selftest(vana_access: &'static str) -> (Outcome, String) {
         launch: fake_ssh(
             dir.path().into(),
             sinks.clone(),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),

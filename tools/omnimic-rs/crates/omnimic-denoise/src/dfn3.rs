@@ -3,6 +3,7 @@
 use super::*;
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
+use omnimic_dsp::fade::{FADE, crossfade};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     sync::{
@@ -213,6 +214,10 @@ pub struct AsyncDfn3Processor {
     seq: u64,
     awaiting_seq: Option<u64>,
     streak: u8,
+    /// Whether the last hop was filtered. Otherwise its stand-in was heard.
+    filtered: bool,
+    /// How the last filtered hop differed from its stand-in at the end, newest sample first.
+    difference: Box<[f32; FADE]>,
     metrics: DenoiserMetrics,
 }
 impl Drop for AsyncDfn3Processor {
@@ -252,6 +257,8 @@ impl AsyncDfn3Processor {
             seq: 0,
             awaiting_seq: None,
             streak: 0,
+            filtered: false,
+            difference: Box::new([0.; FADE]),
             metrics: Default::default(),
         };
         let (a, ar) = mpsc::channel();
@@ -288,11 +295,35 @@ impl AsyncDfn3Processor {
             chunk.commit_all()
         }
     }
-    fn unavailable(&self, pcm: &mut [f32], dry: &Hop) {
+    /// What is heard at the moment of `dry` when there is no filtered audio.
+    fn stand_in(&self, dry: &Hop) -> Hop {
         match self.config.overload_policy {
-            OverloadPolicy::Silence => pcm.fill(0.),
-            OverloadPolicy::DelayedDry => pcm.copy_from_slice(dry),
+            OverloadPolicy::Silence => [0.; BLOCK],
+            OverloadPolicy::DelayedDry => *dry,
         }
+    }
+    /// Filtered audio for this hop does not exist, so mirror how it last differed from the
+    /// stand-in and fade that out. The voice in the stand-in itself stays untouched.
+    fn unavailable(&mut self, pcm: &mut [f32], dry: &Hop) {
+        let stand_in = self.stand_in(dry);
+        pcm.copy_from_slice(&stand_in);
+        if std::mem::take(&mut self.filtered) {
+            let old: [f32; FADE] = std::array::from_fn(|i| stand_in[i] + self.difference[i]);
+            crossfade(&old, pcm);
+        }
+    }
+    fn available(&mut self, pcm: &mut [f32], dry: &Hop, wet: &Hop) {
+        let stand_in = self.stand_in(dry);
+        for ((x, w), d) in pcm.iter_mut().zip(wet).zip(dry) {
+            *x = blend(*d, *w, self.config.mix)
+        }
+        if !std::mem::replace(&mut self.filtered, true) {
+            crossfade(&stand_in, pcm);
+        }
+        *self.difference = std::array::from_fn(|i| {
+            let i = BLOCK - 1 - i;
+            pcm[i] - stand_in[i]
+        });
     }
     pub fn metrics(&self) -> DenoiserMetrics {
         let mut metrics = self.metrics.clone();
@@ -378,6 +409,8 @@ impl AudioProcessor for AsyncDfn3Processor {
     }
     fn reset(&mut self) {
         self.fence();
+        self.filtered = false;
+        self.difference.fill(0.);
         self.dry.fill([0.; BLOCK]);
         self.dry_index = 0;
     }
@@ -413,9 +446,7 @@ impl AudioProcessor for AsyncDfn3Processor {
         if let Some(wet) = result.filter(|_| sent && ack && !self.shared.failed.load(Acquire)) {
             self.streak = 0;
             self.metrics.faulted = false;
-            for ((x, w), d) in pcm.iter_mut().zip(wet).zip(dry) {
-                *x = blend(d, w, self.config.mix)
-            }
+            self.available(pcm, &dry, &wet);
         } else {
             self.metrics.missed_deadlines += 1;
             self.metrics.overloads += 1;
@@ -505,6 +536,8 @@ mod tests {
                 seq: 0,
                 awaiting_seq: None,
                 streak: 0,
+                filtered: false,
+                difference: Box::new([0.; FADE]),
                 metrics: Default::default(),
             },
             Ports {
@@ -569,7 +602,12 @@ mod tests {
             }
             let mut pcm = [1.; BLOCK];
             p.process(&mut pcm);
-            assert_eq!(pcm, [if seq == 2 { 0.7 } else { 0. }; BLOCK]);
+            if seq == 2 {
+                assert!(pcm[0] < 0.001 && pcm.is_sorted());
+                assert_eq!(pcm[FADE - 1..], [0.7; BLOCK - FADE + 1]);
+            } else {
+                assert_eq!(pcm, [0.; BLOCK]);
+            }
         }
         assert_eq!(p.metrics().missed_deadlines, 2);
     }
@@ -591,7 +629,12 @@ mod tests {
                     } else {
                         (n - 3) as f32 / 10.
                     };
-                    assert_eq!(pcm, [expected; BLOCK]);
+                    // The first miss fades from the filtered 0.3 over unfiltered silence.
+                    let faded = if n == 4 { FADE - 1 } else { 0 };
+                    let start = if n == 4 { expected + 0.3 } else { expected };
+                    assert!((pcm[0] - start).abs() < 0.001);
+                    assert!(pcm[..faded].is_sorted_by(|a, b| a >= b));
+                    assert_eq!(pcm[faded..], [expected; BLOCK][faded..]);
                 }
             }
             let m = p.metrics();
@@ -603,6 +646,144 @@ mod tests {
             assert_eq!(p.shared.epoch.load(Acquire), 1);
             p.reset();
             assert_eq!(*p.dry, [[0.; BLOCK]; 4]);
+        }
+    }
+
+    /// Voice at `n` samples into the input, without the hum that the filter removes.
+    fn voice(n: usize) -> f32 {
+        0.5 * (n as f32 * 230. * std::f32::consts::TAU / RATE as f32).sin()
+    }
+    const HUM: f32 = 0.2;
+    /// Process hops of voice with hum. The worker answers in time except in the hops `missed`.
+    fn hear(
+        p: &mut AsyncDfn3Processor,
+        ports: &mut Ports,
+        hops: std::ops::Range<usize>,
+        missed: &[usize],
+    ) -> Vec<f32> {
+        let mut heard = Vec::new();
+        for hop in hops {
+            let mut pcm: Hop = std::array::from_fn(|i| voice(hop * BLOCK + i) + HUM);
+            p.process(&mut pcm);
+            heard.extend(pcm);
+            while let Ok(mut packet) = ports.input.pop() {
+                p.shared.ack.store(packet.epoch, Release);
+                // The model looks ahead: with its result comes the dry signal of 4 hops ago.
+                packet.pcm = std::array::from_fn(|i| {
+                    (hop * BLOCK + i).checked_sub(3 * BLOCK).map_or(0., voice)
+                });
+                if !missed.contains(&(hop + 1)) {
+                    ports.output.push(packet).unwrap();
+                }
+            }
+        }
+        heard
+    }
+    /// The largest step at a block edge, and the largest within the blocks.
+    fn steps(heard: &[f32]) -> (f32, f32) {
+        let mut largest = (0f32, 0f32);
+        for (n, pair) in heard.windows(2).enumerate() {
+            let step = (pair[1] - pair[0]).abs();
+            if (n + 1) % BLOCK == 0 {
+                largest.0 = largest.0.max(step);
+            } else {
+                largest.1 = largest.1.max(step);
+            }
+        }
+        largest
+    }
+    #[test]
+    fn missed_hops_make_no_step_at_block_edges() {
+        for policy in [OverloadPolicy::DelayedDry, OverloadPolicy::Silence] {
+            for mix in [1., 0.5, 0.] {
+                for (missed, restarts) in [
+                    (&[10][..], 0),
+                    (&[10, 11], 0),
+                    (&[10, 12, 13, 15], 0),
+                    // The worker restarts, and its first hop has no result either.
+                    (&[10, 11, 12], 1),
+                    (&[10, 11, 12, 14, 15, 16], 2),
+                ] {
+                    let (mut p, mut ports) = controlled(policy);
+                    p.config.mix = mix;
+                    // Skip the start of the voice, which is a step in itself.
+                    let heard = hear(&mut p, &mut ports, 0..24, missed).split_off(5 * BLOCK);
+                    let what = format!("{policy:?} {mix} {missed:?}");
+                    let metrics = p.metrics();
+                    assert_eq!(metrics.missed_deadlines, missed.len() as u64, "{what}");
+                    assert_eq!(metrics.worker_restarts, restarts, "{what}");
+                    let (edge, within) = steps(&heard);
+                    assert!(edge <= within, "{what}: {edge} > {within}");
+                    // The fades themselves are gentle, too.
+                    assert!(within < 0.03, "{what}: {within}");
+                    for (n, x) in heard.iter().enumerate() {
+                        let (hop, i) = (n / BLOCK + 5, n % BLOCK);
+                        if i < FADE - 1 {
+                            continue;
+                        }
+                        let voice = voice((hop - 4) * BLOCK + i);
+                        let restarted = restarts > 0 && hop == 13 || restarts > 1 && hop == 17;
+                        let expected = if !missed.contains(&hop) && !restarted {
+                            blend(voice + HUM, voice, mix)
+                        } else if policy == OverloadPolicy::Silence {
+                            0.
+                        } else {
+                            voice + HUM
+                        };
+                        assert_eq!(*x, expected, "{what}: hop {hop}, sample {i}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn the_first_result_fades_in_over_unfiltered_voice() {
+        for policy in [OverloadPolicy::DelayedDry, OverloadPolicy::Silence] {
+            // No result at all until a worker restart, or none when the voice arrives in hop 4.
+            for missed in [&[1, 2, 3][..], &[3, 4]] {
+                let (mut p, mut ports) = controlled(policy);
+                // After a start, and after a reset.
+                for start in [0, 20] {
+                    if start > 0 {
+                        p.reset();
+                    }
+                    let missed: Vec<_> = missed.iter().map(|hop| start + hop).collect();
+                    let hops = start..start + 12;
+                    let heard = hear(&mut p, &mut ports, hops, &missed).split_off(4 * BLOCK);
+                    let what = format!("{policy:?} {missed:?}");
+                    for (i, x) in heard[..BLOCK].iter().enumerate().skip(FADE) {
+                        let unfiltered = voice(start * BLOCK + i) + HUM;
+                        let silent = policy == OverloadPolicy::Silence;
+                        assert_eq!(*x, if silent { 0. } else { unfiltered }, "{what}");
+                    }
+                    assert_eq!(
+                        heard[2 * BLOCK - 1],
+                        voice((start + 2) * BLOCK - 1),
+                        "{what}"
+                    );
+                    let (edge, within) = steps(&heard);
+                    assert!(edge <= within, "{what}: {edge} > {within}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn nothing_from_before_a_reset_is_faded() {
+        for policy in [OverloadPolicy::DelayedDry, OverloadPolicy::Silence] {
+            // The hop before the reset was filtered, or missed.
+            for before in [&[][..], &[9]] {
+                let (mut p, mut ports) = controlled(policy);
+                hear(&mut p, &mut ports, 0..10, before);
+                p.reset();
+                let (mut fresh, mut fresh_ports) = controlled(policy);
+                for missed in [&[21, 22][..], &[]] {
+                    let hops = if missed.is_empty() { 26..32 } else { 20..26 };
+                    let after = hear(&mut p, &mut ports, hops.clone(), missed);
+                    let expected = hear(&mut fresh, &mut fresh_ports, hops, missed);
+                    let bits = |pcm: &[f32]| pcm.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&after), bits(&expected), "{policy:?} {before:?}");
+                }
+            }
         }
     }
 

@@ -14,13 +14,19 @@ use std::{
         fd::{AsRawFd, RawFd},
         unix::net::UnixStream,
     },
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 /// `<sys/socket.h>` values that the libc crate does not define.
 const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
 const NET_SERVICE_TYPE_VO: libc::c_int = 4;
+/// DSCP EF, "expedited forwarding", as the whole IP_TOS byte. The service type only sets the
+/// priority on the way out of this Mac. An access point chooses its queue by DSCP.
+const TOS_EF: u32 = 0xb8;
 
 /// Monotonic nanoseconds, never zero in practice because the epoch is boot. Capture
 /// timestamps use the same clock.
@@ -151,9 +157,17 @@ pub struct Endpoint {
     pub interface: Interface,
     pub socket: UdpSocket,
     port: u16,
+    /// Why the system refused to mark the packets with DSCP EF. They are sent without it.
+    unmarked: Option<io::Error>,
 }
 impl Endpoint {
     pub fn bind(interface: Interface) -> io::Result<Self> {
+        Self::bind_marked(interface, |socket| socket.set_tos_v4(TOS_EF))
+    }
+    fn bind_marked(
+        interface: Interface,
+        mark: impl FnOnce(&Socket) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_nonblocking(true)?;
         let index = NonZeroU32::new(interface.index)
@@ -173,6 +187,7 @@ impl Endpoint {
         if status != 0 {
             return Err(io::Error::last_os_error());
         }
+        let unmarked = mark(&socket).err();
         socket.bind(&SocketAddrV4::new(interface.ip, 0).into())?;
         let socket = UdpSocket::from(socket);
         let port = socket.local_addr()?.port();
@@ -180,6 +195,7 @@ impl Endpoint {
             interface,
             socket,
             port,
+            unmarked,
         })
     }
     pub fn candidate(&self) -> CandidateAddr {
@@ -191,11 +207,42 @@ pub fn candidates(endpoints: &[Arc<Endpoint>]) -> Vec<CandidateAddr> {
 }
 /// Match sockets to the current interfaces, keeping those that did not change. Returns
 /// whether the set changed. An interface that cannot be bound is retried next time. This may
-/// block, so the threads that carry audio only ever receive the result.
+/// block, so the threads that carry audio only ever receive the result. What goes wrong is
+/// reported on stderr, which a sink's SSH connection takes to the Studio's log.
 pub fn refresh(
     endpoints: &mut Vec<Arc<Endpoint>>,
     discover: &Discover,
     overlay: &[Ipv4Addr],
+) -> io::Result<bool> {
+    refresh_logged(endpoints, discover, overlay, &|line| {
+        // Without stderr nobody is left to tell.
+        let _ = writeln!(io::stderr(), "{line}");
+    })
+}
+/// As [`refresh`], for a process that has its own log.
+pub fn refresh_logged(
+    endpoints: &mut Vec<Arc<Endpoint>>,
+    discover: &Discover,
+    overlay: &[Ipv4Addr],
+    log: &dyn Fn(&str),
+) -> io::Result<bool> {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    refresh_with(endpoints, discover, overlay, Endpoint::bind, |error| {
+        report_unmarked(error, &REPORTED, log);
+    })
+}
+/// Every socket of a system that refuses the mark fails alike, so say it only once.
+fn report_unmarked(error: &io::Error, reported: &AtomicBool, log: &dyn Fn(&str)) {
+    if !reported.swap(true, Ordering::Relaxed) {
+        log(&format!("UDP audio is not marked with DSCP EF: {error}"));
+    }
+}
+fn refresh_with(
+    endpoints: &mut Vec<Arc<Endpoint>>,
+    discover: &Discover,
+    overlay: &[Ipv4Addr],
+    bind: impl Fn(Interface) -> io::Result<Endpoint>,
+    unmarked: impl Fn(&io::Error),
 ) -> io::Result<bool> {
     let wanted = discover(overlay)?;
     let before = endpoints.len();
@@ -203,8 +250,11 @@ pub fn refresh(
     let mut changed = endpoints.len() != before;
     for interface in wanted {
         if !endpoints.iter().any(|e| e.interface == interface)
-            && let Ok(endpoint) = Endpoint::bind(interface)
+            && let Ok(endpoint) = bind(interface)
         {
+            if let Some(error) = &endpoint.unmarked {
+                unmarked(error);
+            }
             endpoints.push(Arc::new(endpoint));
             changed = true;
         }
@@ -273,6 +323,7 @@ pub fn overlay_v4<'a>(ips: impl IntoIterator<Item = &'a IpAddr>) -> Vec<Ipv4Addr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     const ETHER: libc::c_int = libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_BROADCAST;
     const TUNNEL: libc::c_int = libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_POINTOPOINT;
@@ -299,6 +350,49 @@ mod tests {
             assert_eq!(interface.class, Class::Lan);
             assert!(!interface.ip.is_loopback() && interface.index != 0);
         }
+    }
+    fn loopback() -> Discover {
+        // SAFETY: the name is NUL-terminated.
+        let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        Arc::new(move |_| {
+            let interface = |class| Interface {
+                index,
+                ip: Ipv4Addr::LOCALHOST,
+                prefix_len: 8,
+                class,
+            };
+            Ok([Class::Lan, Class::Overlay].map(interface).into())
+        })
+    }
+    #[test]
+    fn a_refused_mark_is_logged_once_and_the_sockets_still_work() {
+        let (reported, lines) = (AtomicBool::new(false), RefCell::new(vec![]));
+        let refuse = |interface| {
+            Endpoint::bind_marked(interface, |_| {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            })
+        };
+        // Two connections, each with a LAN and an overlay socket.
+        for _ in 0..2 {
+            let mut endpoints = vec![];
+            let changed = refresh_with(&mut endpoints, &loopback(), &[], refuse, |error| {
+                report_unmarked(error, &reported, &|line| {
+                    lines.borrow_mut().push(line.into())
+                });
+            });
+            assert!(changed.unwrap());
+            let [lan, overlay] = &endpoints[..] else {
+                panic!("a socket is missing");
+            };
+            let to = (Ipv4Addr::LOCALHOST, overlay.port);
+            assert_eq!(lan.socket.send_to(b"audio", to).unwrap(), 5);
+            let (_waker, wakeup) = waker().unwrap();
+            wait(&endpoints, &wakeup, Duration::from_secs(5)).unwrap();
+            assert_eq!(overlay.socket.recv(&mut [0; 8]).unwrap(), 5);
+        }
+        let lines: Vec<String> = lines.into_inner();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("UDP audio is not marked with DSCP EF: "));
     }
     #[test]
     fn subnets() {

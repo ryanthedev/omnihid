@@ -234,7 +234,8 @@ control socket. If v1 does not, see `~/.config/omnimic/router.log`.
 
 DFN3 runs on its own thread and has 10 ms for each frame. When it misses that, `delayed-dry`
 sends the unfiltered voice of the same moment, so noise may be heard briefly. `silence` sends
-nothing, which is a hole in the audio. `delayed-dry` is the default.
+nothing, which is a hole in the audio. `delayed-dry` is the default. Either way the sound changes
+over 2 ms and not at once, so a late frame does not click. This adds no latency.
 
 A config that already names `"overload_policy": "silence"` keeps it. Earlier versions of
 `omnimic denoiser` and `omnimic config migrate` wrote that value. To change it, run
@@ -276,6 +277,11 @@ After a route change the queue starts with at least 26 ms, partly silence, and t
 its average within minutes. It never holds audio from before a route change or mute either.
 
 `omnimic status` shows the current `depth_ms` and `target_ms` of each remote.
+
+Both ends mark their UDP packets as voice in two ways. macOS's service type sets the priority on
+the way out of the sending Mac. DSCP EF is part of the packet, and an access point chooses its
+queue by it. While the Studio uploaded over the same Wi-Fi, the median delay was 99 ms without EF
+and 29 ms with it. If macOS refuses EF, the log says so once and audio goes on without it.
 
 The threads that process, send, receive and play audio have a real-time policy, so that other
 programs on a busy Mac delay them less. If macOS refuses it, the log says so once and audio goes

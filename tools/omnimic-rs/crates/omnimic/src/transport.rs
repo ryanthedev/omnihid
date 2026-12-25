@@ -2,7 +2,7 @@
 use crate::{
     denoise::Realtime,
     losses::{Count, Losses, Peak},
-    net::{Discover, Endpoint, Wakeup, candidates, now_ms, now_ns, now_us, refresh, wait},
+    net::{Discover, Endpoint, Wakeup, candidates, now_ms, now_ns, now_us, refresh_logged, wait},
     proto::{
         crypto::{REKEY_MS, REKEY_SEQ, Secret, Session, Sessions},
         handshake::{CandidateAddr, Class, Message, VERSION, read_frame, write_frame},
@@ -458,7 +458,7 @@ impl Transport {
             return Err(protocol("sink does not support PCM"));
         }
         let mut endpoints = Vec::new();
-        refresh(&mut endpoints, &self.discover, &self.overlay)?;
+        refresh_logged(&mut endpoints, &self.discover, &self.overlay, &*self.log)?;
         let (session_id, secret) = new_secret()?;
         let session = Session::new(&secret, session_id, true, now_ms());
         let route = self.routing.load();
@@ -541,7 +541,8 @@ impl Transport {
                 if now - refreshed >= if hurry { HURRY_MS } else { REFRESH_MS } {
                     refreshed = now;
                     wishes.refresh.store(false, Ordering::Relaxed);
-                    match refresh(&mut endpoints, &self.discover, &self.overlay) {
+                    match refresh_logged(&mut endpoints, &self.discover, &self.overlay, &*self.log)
+                    {
                         Ok(true) => {
                             order(Order::Endpoints(endpoints.clone()));
                             let candidates = candidates(&endpoints);
