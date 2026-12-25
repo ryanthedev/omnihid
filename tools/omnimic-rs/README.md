@@ -40,6 +40,7 @@ If anything is wrong, `omnimic rollback-v1` returns to v1.
 | `omnimic devices` | Audio devices, by the names that `input_device` accepts |
 | `omnimic driver <build\|status\|install\|uninstall>` | The virtual microphone. See [OmniMic.driver](#omnimicdriver) |
 | `omnimic process <in.wav> [out.wav]` | Run a recording through the DSP chain. See [Process](#process) |
+| `omnimic replay <in.wav> --link <delays.csv> <out.wav>` | Hear and measure a recording over a bad link. See [Replay](#replay) |
 | `omnimic denoiser <off\|rnnoise\|dfn3>` | Choose the live noise suppression. See [Denoiser](#denoiser) |
 | `omnimic config migrate` | Rewrite the config with every v2 key |
 | `omnimic deploy [--allow-adhoc]` | Replace the binary on every remote |
@@ -252,6 +253,28 @@ processing times as JSON.
 
 `omnimic process in.wav --ab-dir DIR` compares the denoisers: it writes `off.wav`,
 `rnnoise.wav`, `dfn3.wav` and `report.json` to `DIR`, aligned in time.
+
+## Replay
+
+`omnimic replay in.wav --link delays.csv out.wav` writes what an app on a remote would hear if the
+link delayed the audio like that. The recording goes through the same receiver and playback as
+live audio, on a simulated clock, without any device or router. Equal inputs give equal files.
+The input is as for `process`, but the DSP chain is not applied. The output begins when the
+recording does, so it is later by the latency.
+
+The CSV has one row for each 10 ms packet: its delay in ms, or `lost` if it never arrives. It
+repeats if the recording is longer. Lines with `#` and the title `delay_ms` are skipped.
+Measured links are in `crates/omnimic/tests/data`.
+
+`--json` prints the measurements as JSON:
+
+| Key | Meaning |
+| --- | --- |
+| `never_played_ms` | Input that is not heard |
+| `inserted_ms`, `inserted_count` | Silence or concealment between the first and last input heard, and in how many places |
+| `above_target_s` | Time heard with more than 100 ms above the target latency, which is the buffer's target and the link's shortest delay |
+| `longest_latency_ms`, `mean_latency_ms` | From recording a sample to hearing it. `null` if nothing is heard |
+| `largest_join_step` | The largest step between two samples where audio stops, returns or skips. Full scale is 1 |
 
 ## Latency and bad links
 

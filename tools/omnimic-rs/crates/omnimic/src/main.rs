@@ -34,7 +34,7 @@ use omnimic::{
     process,
     router::{self, Router},
     selftest::{self, Wiring},
-    sink,
+    sink::{self, replay},
 };
 use std::{
     fs::File,
@@ -183,6 +183,19 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         ab_dir: Option<PathBuf>,
         /// Print machine-readable JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Play a recording over a link with known delays, and measure what an app would hear.
+    Replay {
+        /// Input 48 kHz mono or stereo WAV file.
+        input: PathBuf,
+        /// Output mono float32 WAV file.
+        output: PathBuf,
+        /// CSV file with a row for each 10 ms packet: its delay in ms, or "lost".
+        #[arg(long, value_name = "CSV")]
+        link: PathBuf,
+        /// Print the measurements as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -709,6 +722,15 @@ fn execute(command: Cmd) -> io::Result<ExitCode> {
             println!("{rendered}");
             return Ok(ExitCode::SUCCESS);
         }
+        Cmd::Replay {
+            input,
+            output,
+            link,
+            json,
+        } => {
+            println!("{}", replay::run_cli(&input, &link, &output, json)?);
+            return Ok(ExitCode::SUCCESS);
+        }
         Cmd::Denoiser {
             mode,
             attenuation_limit_db,
@@ -784,6 +806,8 @@ mod tests {
             "omnimic process in.wav out.wav",
             "omnimic process in.wav out.wav --denoiser dfn3 --attenuation-limit-db unlimited --mix 0.8 --gain-db -3 --hpf-hz 80 --ceiling-dbfs -1.5 --json",
             "omnimic process in.wav --ab-dir /tmp/ab",
+            "omnimic replay in.wav --link delays.csv out.wav",
+            "omnimic replay in.wav --link delays.csv out.wav --json",
             "omnimic denoiser off",
             "omnimic denoiser rnnoise --mix 0.7",
             "omnimic denoiser dfn3 --attenuation-limit-db 12 --mix 1.0",
@@ -805,6 +829,8 @@ mod tests {
             "omnimic bench --denoiser rnnoise",
             "omnimic bench --duration 0",
             "omnimic process in.wav",
+            "omnimic replay in.wav out.wav",
+            "omnimic replay in.wav --link delays.csv",
             "omnimic denoiser invalid",
             "omnimic denoiser dfn3 --overload-policy drop",
             "omnimic denoiser dfn3 --attenuation-limit-db 99",

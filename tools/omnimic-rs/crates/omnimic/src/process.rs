@@ -209,7 +209,7 @@ fn validate_output_file_path(path: &Path) -> io::Result<()> {
 /// Reject any output path that collides with `input` or with another planned destination,
 /// checking `(dev, ino)` for existing paths (catching hard links and symlinks), normalized
 /// paths, and case-folded `(parent, filename)` pairs (catching case-variant aliases on APFS).
-fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
+pub(crate) fn validate_destinations(input: &Path, outputs: &[&Path]) -> io::Result<()> {
     let input_norm = normalize_path(input)?;
     let input_key = case_folded_key(&input_norm);
     let input_id = file_id(input);
@@ -644,6 +644,12 @@ impl RenderedAudio {
     }
 }
 
+impl AsRef<[f32]> for RenderedAudio {
+    fn as_ref(&self) -> &[f32] {
+        self.samples()
+    }
+}
+
 fn render_mode(
     source: &[f32],
     output: &Path,
@@ -715,17 +721,30 @@ fn process_single_with_hook(
     input: &Path,
     output: &Path,
     dsp: &Dsp,
-    mut before_publish: impl FnMut(&Path),
+    before_publish: impl FnMut(&Path),
 ) -> io::Result<ModeReport> {
+    let render = |source: &[f32]| render_mode(source, output, dsp);
+    convert(input, output, render, before_publish)
+}
+
+/// Write what `render` makes of `input` to `output`, and return its report. `output` stays as
+/// it was if anything fails.
+pub(crate) fn convert<A: AsRef<[f32]>, R>(
+    input: &Path,
+    output: &Path,
+    render: impl FnOnce(&[f32]) -> io::Result<(A, R)>,
+    mut before_publish: impl FnMut(&Path),
+) -> io::Result<R> {
     validate_destinations(input, &[output])?;
     let final_name = file_name_cstring(output)?;
     let input_id = file_id(input);
     let source = read_wav(input)?;
     validate_wav_frame_count(source.len())?;
     let mut stage = PinnedStage::new(parent_dir(output))?;
-    let (rendered, report) = render_mode(&source, output, dsp)?;
+    let (rendered, report) = render(&source)?;
+    validate_wav_frame_count(rendered.as_ref().len())?;
     let file = stage.create_file("output.wav")?;
-    write_wav_to_file(file, rendered.samples())?;
+    write_wav_to_file(file, rendered.as_ref())?;
     before_publish(stage.path());
     stage.publish("output.wav", &final_name, output, input_id, &[])?;
     Ok(report)
