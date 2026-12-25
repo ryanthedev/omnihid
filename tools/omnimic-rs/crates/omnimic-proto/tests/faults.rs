@@ -816,6 +816,67 @@ fn a_single_stall_does_not_raise_the_target() {
         assert!(depth <= (target as u64 + 2) * 480, "{stall}: {depth}");
     }
 }
+/// A voice that never pauses, so that nothing is easy to leave out. It stalls for 1.5 s.
+#[test]
+fn a_long_stall_is_caught_up_within_the_limits() {
+    let voice = |n: u64| {
+        let t = n as f64 / 48_000.;
+        // 100 to 160 Hz.
+        let phase = std::f64::consts::TAU * (130. * t + 30. / 2.5 * (2.5 * t).sin() / 6.3);
+        let harmonics = (1..=8).map(|k| (phase * f64::from(k)).sin() / f64::from(k));
+        (harmonics.sum::<f64>() * 8000.) as i16
+    };
+    let (from, stall) = (5 * S, 1500 * 1000);
+    let mut b = JitterBuffer::new(LAN);
+    let (mut out, mut next) = ([0; FRAME], 0_u64);
+    // How much of the voice each callback played, and the values that were no part of it.
+    let (mut consumed, mut concealed) = (vec![], vec![]);
+    let mut settled = None;
+    for tick in 0..2500 {
+        let now = tick * 10_000 + 5000;
+        let arrival = |n: u64| {
+            let sent = n * 10_000;
+            let stalled = (from..from + stall).contains(&sent);
+            if stalled { from + stall } else { sent }
+        };
+        while arrival(next) <= now {
+            let data = std::array::from_fn(|i| voice(next * 480 + i as u64));
+            assert!(b.push(1, next * 480, &data, arrival(next)));
+            next += 1;
+        }
+        let mut played = 0;
+        b.render_traced(&mut out, |source, value| match source {
+            Some(source) => played += 1 + source.merged,
+            None if now > from => concealed.push(i32::from(value)),
+            None => {}
+        });
+        consumed.push(played);
+        let behind = b.latency_samples() > (b.target_frames() as u64 + 1) * 480;
+        if now > from + stall {
+            match settled {
+                None if !behind => settled = Some(now - from - stall),
+                Some(at) => assert!(!behind, "behind again after {at} us"),
+                None => {}
+            }
+        }
+    }
+    assert_eq!((b.discarded_samples, b.overflows, b.underruns), (0, 0, 1));
+    let settled = settled.expect("never caught up");
+    assert!(settled < 8 * S, "{settled}");
+    // 1.25 times as fast, in every second. A period more may fall into it.
+    let fastest = consumed.windows(100).map(|w| w.iter().sum::<u64>()).max();
+    assert!(fastest.unwrap() <= 60_000 + 720, "{fastest:?}");
+    // The last periods go on for 100 ms and fade, and then there is silence.
+    assert!(concealed.len() > 60_000);
+    assert!(concealed[4800..].iter().all(|x| *x == 0));
+    let peak = |ms: usize| {
+        let part = &concealed[ms * 48..(ms + 20) * 48];
+        part.iter().map(|x| x.abs()).max().unwrap()
+    };
+    let peaks = [0, 20, 40, 60, 80].map(peak);
+    assert!(peaks[0] > 8000, "{peaks:?}");
+    assert!(peaks.windows(2).all(|w| w[1] < w[0]), "{peaks:?}");
+}
 /// One stall must not raise the target: the voice is late once and catches up. The second one of
 /// the same kind must. So two stalls cost a gap, and no more follow.
 #[test]

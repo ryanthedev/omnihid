@@ -285,7 +285,8 @@ Measured links are in `crates/omnimic/tests/data`.
 | `longest_above_target_s` | The longest part of that without a break |
 | `longest_latency_ms`, `mean_latency_ms` | From recording a sample to hearing it. `null` if nothing is heard |
 | `largest_join_step` | The largest step between two samples where audio stops, returns or skips. Full scale is 1 |
-| `largest_join_excess` | By how much a step there exceeds the largest one of the input nearby. 0 is no click |
+| `largest_join_excess` | By how much a step there exceeds the largest one of the input nearby |
+| `largest_join_click` | The same, but compared with the input as drift correction may read it, between its samples. 0 is no click |
 
 ## Latency and bad links
 
