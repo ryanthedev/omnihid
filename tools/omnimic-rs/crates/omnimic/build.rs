@@ -25,6 +25,10 @@ fn source_id(root: &Path) -> u64 {
         println!("cargo:rerun-if-changed={}", krate.join("src").display());
         sources(&krate.join("src"), &mut files);
     }
+    // Patched dependencies: Cargo.lock has no checksum for them.
+    let vendor = root.join("vendor");
+    println!("cargo:rerun-if-changed={}", vendor.display());
+    sources(&vendor, &mut files);
     files.sort();
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for file in files {
