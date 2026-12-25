@@ -1083,7 +1083,7 @@ enum LocalPhase {
 
 /// Zero-alloc local f32 -> Resampler (19.5 ms target fill) -> RingWriter pump core.
 /// Bridges PodMic USB crystal drift against `mach_absolute_time()` without a jitter buffer
-/// or i16 quantization, participating in the same silence-ack + 300 ms lease handoff
+/// or i16 quantization, participating in the same silence-ack + `SILENCE_LEASE_MS` lease handoff
 /// protocol as remote transports.
 struct LocalPumpCore {
     mode: LocalMode,
@@ -2028,7 +2028,7 @@ mod tests {
             samples: [0.2_f32; BLOCK],
         })
         .unwrap();
-        // Before silence ack and before 300 ms lease -> local must stay fenced (Waiting).
+        // Before silence ack and before `SILENCE_LEASE_MS` lease -> local must stay fenced (Waiting).
         assert!(!core.step(
             &mut cons,
             &mut writer,
@@ -2069,7 +2069,7 @@ mod tests {
         routing.publish(Some(0), None, false, true);
         let to_remote = routing.load();
         assert!(!handoff.silenced(to_remote.route_gen, 1_050 + SILENCE_LEASE_MS - 1));
-        // Lease expiry (300 ms) releases the remote even if local were stuck.
+        // Lease expiry releases the remote even if local were stuck.
         assert!(handoff.silenced(to_remote.route_gen, 1_050 + SILENCE_LEASE_MS));
 
         // Once LocalPumpCore steps on the new route_gen, it fences and unblocks remote immediately.

@@ -39,5 +39,7 @@ fn key_material_and_json_bindings() {
 pub mod crypto;
 pub mod handshake;
 pub mod jitter;
+mod needs;
 pub mod packet;
+mod stretch;
 pub mod telemetry;

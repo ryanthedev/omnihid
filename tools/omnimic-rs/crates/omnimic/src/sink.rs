@@ -329,9 +329,16 @@ impl<P> SinkOutput<P> {
         }
     }
 }
-/// Age at which received audio is no longer played. The Studio relies on a sink that lost
-/// its media being silent after `SILENCE_LEASE_MS`, which is a little longer.
-const EXPIRY_US: u64 = 250_000;
+/// Age at which received audio is no longer played, however late the link delivers the rest.
+const EXPIRY_US: u64 = 2_000_000;
+/// Without audio for this long, the sink is silent and keeps what it holds until more of the
+/// same route arrives. The Studio relies on it: after `SILENCE_LEASE_MS`, which is a little
+/// longer, it lets another Mac play. It is longer than the largest target.
+const QUIET_US: u64 = 450_000;
+/// Between two callbacks. Nobody can tell what happened to the route while the device stood
+/// still, so older audio than `HUNG_AGE_US` is then as stale as after a sleep.
+const HUNG_US: u64 = 300_000;
+const HUNG_AGE_US: u64 = 250_000;
 /// Samples over which output that is cut off falls to zero.
 const RELEASE: usize = 96;
 const ACK_MS: u64 = 20;
@@ -343,9 +350,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 const CONFIG_WAIT: Duration = Duration::from_secs(30);
 const RENDER_WAIT: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_millis(1000);
-/// Frames between the receiver and the callback. All that piles up in a stall of two seconds
-/// must fit: if the newest frames were lost here, a second gap would follow the first.
-const RING: usize = 256;
+/// Frames between the receiver and the callback. All that piles up in the longest stall must
+/// fit, which may be more than is played in the end: if the newest frames were lost here, a
+/// second gap would follow the first.
+const RING: usize = 512;
 
 pub struct Options {
     pub lock_path: PathBuf,
@@ -459,7 +467,7 @@ impl Shared {
 /// Learns which input the device gets, and changes nothing. Live playback has none.
 trait Observer {
     /// The jitter buffer rendered one sample of the timeline, or something in place of one.
-    fn rendered(&mut self, _source: Option<u64>, _value: i16) {}
+    fn rendered(&mut self, _source: Option<jitter::Source>, _value: i16) {}
     /// The next `read` rendered samples became the next `written` ones of the output, while
     /// the target was `target` samples.
     fn played(&mut self, _read: usize, _written: usize, _target: usize) {}
@@ -586,16 +594,20 @@ impl<C: Clock, O: Observer> Playout<C, O> {
     /// `slept` says whether the system slept since the last callback.
     fn pull_at(&mut self, now: u64, slept: bool, out: &mut [f32]) {
         let before = self.shared.callback_us.swap(now, Ordering::AcqRel);
-        if before != 0 {
-            let pause = now.saturating_sub(before);
-            self.shared.pause_us.fetch_max(pause, Ordering::Relaxed);
-        }
+        let pause = if before == 0 {
+            0
+        } else {
+            now.saturating_sub(before)
+        };
+        self.shared.pause_us.fetch_max(pause, Ordering::Relaxed);
         // Time passes even when callbacks do not, or when the system sleeps. Judge what is
         // held before adding to it. However short a sleep was, the route may have moved.
         if slept {
             self.woke_us = now;
         }
-        let expired = slept || now.saturating_sub(self.heard_us) >= EXPIRY_US;
+        let hung = pause >= HUNG_US;
+        let oldest = if hung { HUNG_AGE_US } else { EXPIRY_US };
+        let expired = slept || hung || now.saturating_sub(self.heard_us) >= EXPIRY_US;
         let was_expired = std::mem::replace(&mut self.expired, expired);
         if expired {
             self.buffer.expire();
@@ -608,7 +620,7 @@ impl<C: Clock, O: Observer> Playout<C, O> {
         while let Ok(p) = self.packets.pop() {
             // A new generation fences the buffer here, even if its fence message was lost.
             if p.arrival_us >= self.woke_us
-                && now.saturating_sub(p.arrival_us) < EXPIRY_US
+                && now.saturating_sub(p.arrival_us) < oldest
                 && self
                     .buffer
                     .push(p.route_gen, p.timestamp, &p.samples, p.read_us)
@@ -620,6 +632,8 @@ impl<C: Clock, O: Observer> Playout<C, O> {
             self.discards = self.buffer.discards;
             self.cut(!expired);
         }
+        self.buffer
+            .hold(now.saturating_sub(self.heard_us) >= QUIET_US);
         let mut written = 0;
         while written < out.len() {
             if self.used == BLOCK {
@@ -657,13 +671,24 @@ struct Arrivals {
     generation: Option<u32>,
     first: u64,
     high: u64,
-    seen: u64,
+    /// Whether each of the last frames up to `high` was there, by its number.
+    seen: [u64; WINDOW / 64],
     count: u64,
     /// Totals of earlier generations.
     received: u64,
     lost: u64,
 }
+/// Frames that `Arrivals` remembers. Playback has a place for as many.
+const WINDOW: usize = 256;
 impl Arrivals {
+    /// Remember frame `n`, and tell whether it is new.
+    fn mark(&mut self, n: u64) -> bool {
+        let n = n as usize % WINDOW;
+        let (word, bit) = (&mut self.seen[n / 64], 1 << (n % 64));
+        let new = *word & bit == 0;
+        *word |= bit;
+        new
+    }
     fn holes(&self) -> u64 {
         if self.count == 0 {
             return 0;
@@ -680,23 +705,26 @@ impl Arrivals {
                 generation: Some(generation),
                 first: n,
                 high: n,
-                seen: 1,
+                seen: [0; WINDOW / 64],
                 count: 1,
                 received: self.received + self.count,
                 lost: self.lost + self.holes(),
             };
+            self.mark(n);
             return true;
         }
         if n > self.high {
-            let step = u32::try_from(n - self.high).unwrap_or(u32::MAX);
-            self.seen = self.seen.checked_shl(step).unwrap_or(0) | 1;
+            // Frames in between are missing so far.
+            for missing in (self.high + 1..=n).take(WINDOW) {
+                let missing = missing as usize % WINDOW;
+                self.seen[missing / 64] &= !(1 << (missing % 64));
+            }
+            self.mark(n);
             self.high = n;
         } else {
-            let age = self.high - n;
-            if age >= 64 || self.seen & (1 << age) != 0 {
+            if self.high - n >= WINDOW as u64 || !self.mark(n) {
                 return false;
             }
-            self.seen |= 1 << age;
             self.first = self.first.min(n);
         }
         self.count += 1;
@@ -1765,7 +1793,14 @@ mod tests {
         let (_ring, mut playout, _) = loud_playout();
         let heard = playout.heard_us;
         let now = playout.shared.callback_us.load(Ordering::Relaxed);
-        callback(&mut playout, heard + EXPIRY_US - 1 - now);
+        // Two callbacks are never further apart than this, or nothing at all is left.
+        for at in (now..heard + EXPIRY_US - 1)
+            .step_by(HUNG_US as usize - 1)
+            .skip(1)
+        {
+            playout.pull_at(at, false, &mut [0.; 512]);
+        }
+        playout.pull_at(heard + EXPIRY_US - 1, false, &mut [0.; 512]);
         assert_ne!(playout.buffer.state(), jitter::State::Silent);
         assert_eq!(callback(&mut playout, 1), [0.; 512]);
         assert_eq!(playout.buffer.state(), jitter::State::Silent);
@@ -1794,20 +1829,21 @@ mod tests {
         for n in 0..5 {
             ring.push(packet(2, n, 8192)).ok().unwrap();
         }
-        play(&mut playout, 30);
+        // A callback takes 10.7 ms, and audio expires after two seconds.
+        play(&mut playout, 200);
         assert_eq!(playout.buffer.state(), jitter::State::Silent);
         assert_eq!(playout.buffer.depth_samples(), 0);
         let underruns = playout.buffer.underruns;
         play(&mut playout, 30);
         assert_eq!(playout.buffer.underruns, underruns);
-        for n in 100..105 {
+        for n in 245..250 {
             ring.push(packet(2, n, 8192)).ok().unwrap();
         }
         let heard = play(&mut playout, 4);
         assert!(heard.iter().any(|x| (x - 0.25).abs() < 1e-3));
     }
     /// Media stops for a second and then arrives at once, twice. Each time playback goes on
-    /// after one gap, without a growing delay and without the audio that expired.
+    /// after one gap with everything that is late, and is soon as punctual as before.
     #[test]
     fn a_long_stall_costs_one_gap() {
         let (mut ring, mut playout, shared) = playout();
@@ -1834,9 +1870,11 @@ mod tests {
             }
             let out = callback(&mut playout, callback_us);
             heard.push(out.iter().any(|x| *x != 0.));
-            assert!(playout.buffer.depth_samples() <= 11 * 480 || within(1_100_000));
+            let punctual = playout.buffer.latency_samples() <= 7 * 480;
+            assert!(punctual || within(5_800_000), "{now}");
         }
         assert_eq!(playout.buffer.underruns, 2);
+        assert_eq!(playout.buffer.discarded_samples, 0);
         // Silent until the first start, and then for the two stalls alone.
         let silences = heard.windows(2).filter(|w| w[0] && !w[1]).count();
         assert_eq!(silences, 2);
@@ -1988,8 +2026,17 @@ mod tests {
         assert!(accept(2, 200) && !accept(2, 20));
         // Generation 1 lost frame 12; generation 2 lost 179 frames.
         assert_eq!(arrivals.totals(), (6, 1 + 179));
+        // A burst after a stall may arrive in any order, and frames stay unique in it.
+        let mut accept = |n: u64| arrivals.accept(3, n * 480);
+        assert!(accept(1000) && accept(1255));
+        assert!((1001..1255).rev().all(&mut accept));
+        assert!(!(1000..=1255).any(&mut accept));
+        assert!(accept(1256) && !accept(1000));
+        assert!(accept(9000) && accept(8745) && !accept(8744));
     }
     const SLEEP_NS: u64 = 300_000_000;
+    /// A pause without a sleep, after which nobody can tell how old waiting audio is.
+    const PAUSE_NS: u64 = EXPIRY_US * 1000;
     /// A receiver with a loopback socket for each of `classes`, and the Studio's end.
     fn receiving(classes: &[Class]) -> (Receiving<FakeClock>, Consumer<Packet>, Session) {
         // SAFETY: the name is NUL-terminated.
@@ -2055,7 +2102,7 @@ mod tests {
         assert_eq!(ring.pop().unwrap().timestamp, 0);
 
         // It makes no difference whether this thread or the whole system stood still.
-        let stalls: [fn(&FakeClock); 2] = [|c| c.advance_ns(SLEEP_NS), |c| c.sleep_ns(SLEEP_NS)];
+        let stalls: [fn(&FakeClock); 2] = [|c| c.advance_ns(PAUSE_NS), |c| c.sleep_ns(SLEEP_NS)];
         for (stall, n) in stalls.iter().zip([1, 3]) {
             let dropped = receiving.intake.dropped;
             send(&receiving, n);
@@ -2232,7 +2279,7 @@ mod tests {
             render_callbacks: 2,
         };
         let stalls: [fn(&FakeClock); 3] = [
-            |c| c.advance_ns(SLEEP_NS),
+            |c| c.advance_ns(PAUSE_NS),
             |c| c.sleep_ns(SLEEP_NS),
             |c| c.sleep_ns(SHORT_NS),
         ];

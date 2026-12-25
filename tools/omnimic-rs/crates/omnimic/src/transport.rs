@@ -29,9 +29,9 @@ use std::{
 
 pub use crate::net::{Interface, discover};
 
-/// Longer than the sink's own media timeout, so that a sink which cannot confirm
+/// Longer than a sink goes on playing without new audio, so that one which cannot confirm
 /// silence has certainly fallen silent.
-pub const SILENCE_LEASE_MS: u64 = 300;
+pub const SILENCE_LEASE_MS: u64 = 500;
 const HEARTBEAT_MS: u64 = 20;
 const STANDBY_PROBE_MS: u64 = 250;
 /// Recovery needs ten LAN replies no more than 250 ms apart.
@@ -220,7 +220,7 @@ impl Remote {
 }
 
 /// Tracks Studio's local virtual mic handoff state so remotes and the local producer
-/// share the same silence-acknowledgement and `SILENCE_LEASE_MS` (300 ms) lease protocol.
+/// share the same silence-acknowledgement and `SILENCE_LEASE_MS` lease protocol.
 pub struct LocalHandoff {
     exclusive: bool,
     silent_gen: AtomicU32,

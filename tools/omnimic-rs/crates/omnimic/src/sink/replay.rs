@@ -1,6 +1,9 @@
 //! What a sink plays when its link delays or loses packets (`omnimic replay`). The receiver
 //! and the playback are the live ones, on a simulated clock.
-use super::{ACK_MS, Intake, LAN, Moment, Observer, Playout, RING, Reading, Shared, jitter};
+use super::{
+    ACK_MS, Intake, LAN, Moment, Observer, Playout, RING, Reading, Shared,
+    jitter::{self, Source},
+};
 use crate::{
     audio::{
         backend::Clock,
@@ -31,8 +34,10 @@ const IDLE_NS: u64 = ACK_MS / 2 * 1_000_000;
 const START_NS: u64 = 1_000_000_000;
 /// Latency above the target that is reported, in samples.
 const EXCESS: u64 = RATE as u64 / 10;
-/// How far around a join the output and the input are compared, in samples.
-const NEARBY: usize = BLOCK;
+/// How far after a join the output and the input are compared, in samples.
+const NEARBY: usize = 3 * BLOCK;
+/// The input is compared a little further, because the resampler moves the output by a few samples.
+const SLACK: usize = 32;
 /// Rounding in the dither, the buffer and the resampler.
 const ROUNDING: f32 = 2. / 32_768.;
 const LONGEST_DELAY_MS: f64 = 60_000.;
@@ -85,11 +90,14 @@ fn sent_ns(packet: u64) -> u64 {
     (packet + 1) * PACKET_NS
 }
 
-/// Latency is the time from recording a sample to hearing it, for those that were heard.
+/// Latency is the time from recording a sample to hearing it, for those that were heard. What
+/// playback merged with its neighbours in order to catch up was heard, too, but faster.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
     /// Input that was not heard.
     pub never_played_ms: f64,
+    /// Input that was merged with its neighbours.
+    pub caught_up_ms: f64,
     /// Silence or concealment between the first and the last input that was heard.
     pub inserted_ms: f64,
     pub inserted_count: u64,
@@ -102,8 +110,8 @@ pub struct Report {
     /// The largest difference of neighbouring samples where the output leaves the
     /// continuous recording or returns to it. Full scale is 1.
     pub largest_join_step: f64,
-    /// By how much a step in the output within 10 ms of a join, or during an insertion,
-    /// exceeds the largest one of the input within 10 ms of there. Full scale is 1.
+    /// By how much a step in the output within 10 ms after a join, or during an insertion,
+    /// exceeds the largest one of the input nearby. Full scale is 1.
     pub largest_join_excess: f64,
 }
 
@@ -141,12 +149,13 @@ struct Join {
 /// Follows every sample of the recording to the output.
 #[derive(Default)]
 struct Heard {
-    /// Whether each input sample was played.
+    /// Whether each input sample was played or merged.
     played: Vec<bool>,
+    merged: u64,
     /// The link's shortest delay, in samples.
     shortest: u64,
     /// Source and value of what was rendered, but did not reach the output yet.
-    pending: VecDeque<(Option<u64>, i16)>,
+    pending: VecDeque<(Option<Source>, i16)>,
     /// The value that reached the output last.
     value: i16,
     outputs: u64,
@@ -171,10 +180,14 @@ struct Heard {
 }
 impl Heard {
     /// The output sample `at` is `source`, or silence, with this value.
-    fn sample(&mut self, source: Option<u64>, value: i16, at: u64, target: u64) {
+    fn sample(&mut self, source: Option<Source>, value: i16, at: u64, target: u64) {
         let before = std::mem::replace(&mut self.value, value);
         let step = (f64::from(value) - f64::from(before)).abs() / 32_768.;
-        let Some(source) = source else {
+        let Some(Source {
+            timestamp: source,
+            merged,
+        }) = source
+        else {
             if self.last.is_some() {
                 let start = || Hole {
                     step,
@@ -185,6 +198,12 @@ impl Heard {
             }
             return;
         };
+        for n in source - merged..source {
+            if let Some(played) = self.played.get_mut(n as usize) {
+                *played = true;
+                self.merged += 1;
+            }
+        }
         let Some(played) = self.played.get_mut(source as usize) else {
             self.ended = true;
             self.last = None;
@@ -221,21 +240,24 @@ impl Heard {
         self.longest = self.longest.max(latency);
         self.total += latency;
     }
-    /// The largest step at `join` beyond those of the input there.
+    /// The largest step from the start of `join` on beyond those of the input that can be heard
+    /// there. What a voice that stops goes on with is taken from up to 30 ms before.
     fn excess(join: &Join, input: &[f32], output: &[f32]) -> f32 {
-        let steepest = |samples: &[f32], from: u64, to: u64| {
-            let from = (from as usize).saturating_sub(NEARBY);
-            let part = samples.get(from..samples.len().min(to as usize + NEARBY));
+        let steepest = |samples: &[f32], from: u64, before: usize, to: u64, after: usize| {
+            let from = (from as usize).saturating_sub(before);
+            let part = samples.get(from..samples.len().min(to as usize + after));
             let steps = part.unwrap_or_default().windows(2);
             steps.map(|w| (w[1] - w[0]).abs()).fold(0., f32::max)
         };
-        let (before, after) = join.input;
-        let expected = steepest(input, before, before).max(steepest(input, after, after));
-        steepest(output, join.output.0, join.output.1) - expected - ROUNDING
+        let expected = |at| steepest(input, at, NEARBY + SLACK, at, NEARBY + SLACK);
+        let expected = expected(join.input.0).max(expected(join.input.1));
+        let (start, end) = join.output;
+        steepest(output, start, 1, end, BLOCK - SLACK) - expected - ROUNDING
     }
     fn report(&self, input: &[f32], output: &[f32]) -> Report {
         let ms = |samples: u64| samples as f64 * 1000. / f64::from(RATE);
         let heard = self.played.iter().filter(|x| **x).count() as u64;
+        let timed = heard - self.merged;
         let cut = |at: &u64| {
             let at = *at as usize;
             f64::from((output[at] - output[at - 1]).abs())
@@ -243,12 +265,13 @@ impl Heard {
         let any = |x: f64| (heard > 0).then_some(x);
         Report {
             never_played_ms: ms(self.played.len() as u64 - heard),
+            caught_up_ms: ms(self.merged),
             inserted_ms: ms(self.inserted),
             inserted_count: self.insertions,
             above_target_s: ms(self.above) / 1000.,
             longest_above_target_s: ms(self.above_longest) / 1000.,
             longest_latency_ms: any(ms(self.longest)),
-            mean_latency_ms: any(ms(self.total) / heard as f64),
+            mean_latency_ms: any(ms(self.total) / timed.max(1) as f64),
             largest_join_step: self.cuts.iter().map(cut).fold(self.step, f64::max),
             largest_join_excess: self
                 .joins
@@ -267,7 +290,7 @@ impl Tracker {
     }
 }
 impl Observer for Tracker {
-    fn rendered(&mut self, source: Option<u64>, value: i16) {
+    fn rendered(&mut self, source: Option<Source>, value: i16) {
         self.get().pending.push_back((source, value));
     }
     fn played(&mut self, read: usize, written: usize, target: usize) {
@@ -432,12 +455,14 @@ pub fn run_cli(input: &Path, link: &Path, output: &Path, as_json: bool) -> io::R
     let latency = |ms: Option<f64>| ms.map_or("none".into(), |ms| format!("{ms:.1} ms"));
     Ok(format!(
         "never played    {:.1} ms\n\
+         played faster   {:.1} ms\n\
          inserted        {:.1} ms in {} places\n\
          above target    {:.1} s, at most {:.1} s at once\n\
          longest latency {}\n\
          mean latency    {}\n\
          largest step    {:.4}, {:.4} more than in the input nearby",
         report.never_played_ms,
+        report.caught_up_ms,
         report.inserted_ms,
         report.inserted_count,
         report.above_target_s,
@@ -523,9 +548,9 @@ mod tests {
         assert_eq!(report.above_target_s, 0.);
         assert_eq!((report.never_played_ms, report.inserted_count), (0., 0));
     }
-    /// The first packet shows what the link can do. The others are 200 ms later, which the target
-    /// covers with 160 ms on top, so they are heard after 360 ms and not after 160. The first
-    /// waits 12 callbacks for the others while the target is 30 ms, so it is too late as well.
+    /// The first packet shows what the link can do. The others are 200 ms later, and what is
+    /// constant for less than 1.6 s does not raise the target. The first one waits 12 callbacks
+    /// for the others, so it is too late as well.
     #[test]
     fn late_audio_is_above_the_target() {
         let (_, report) = play(&link(|n| Some(if n == 0 { 0 } else { 200 })));
@@ -554,19 +579,25 @@ mod tests {
         let after = (PACKETS - 20) as f64 / PACKETS as f64;
         near(report.mean_latency_ms, CALM_MS + report.inserted_ms * after);
     }
-    /// Packets 10 to 40 arrive together at 410 ms. That is longer than audio may age, so the sink
-    /// skips what piled up. It waits for packet 41 and goes on with the last 6 packets: 31 packets
-    /// at once are 8.6 ms of jitter, for which the target is 60 ms.
+    /// Packets 10 to 40 arrive together at 410 ms. Nothing is lost: playback goes on where it
+    /// stopped, and leaves out enough to be back at the target.
     #[test]
-    fn audio_from_a_long_stall_is_never_played() {
+    fn audio_from_a_long_stall_is_played_faster() {
         let stall = |n| 40_u64.saturating_sub(n as u64) * 10;
-        let (_, report) = play(&link(|n| Some(if n < 10 { 0 } else { stall(n) })));
-        near(report.never_played_ms, 260.);
+        let tone: Vec<_> = (0..400 * BLOCK)
+            .map(|n| (n as f32 * 0.02).sin() / 2.)
+            .collect();
+        let delays = (0..800).map(|n| Some(if n < 10 { 0 } else { stall(n) * 1000 }));
+        let (_, report) = render(&tone, &Link(delays.collect()));
+        assert_eq!(report.never_played_ms, 0.);
         assert_eq!(report.inserted_count, 1);
-        // The silence lasts as long as what is missing, and as the latency grew.
-        let grown = report.longest_latency_ms.unwrap() - CALM_MS;
-        assert!((20. ..40.).contains(&grown), "{report:?}");
-        near(report.inserted_ms, 260. + grown);
+        let late = report.longest_latency_ms.unwrap() - CALM_MS;
+        assert!((270. ..320.).contains(&late), "{report:?}");
+        assert!(report.caught_up_ms > late - 40., "{report:?}");
+        // It hurries by a quarter at most, so that takes a second, and not much longer.
+        let took = report.longest_above_target_s;
+        assert!((0.7..1.6).contains(&took), "{report:?}");
+        assert_eq!(report.largest_join_excess, 0.);
     }
     #[test]
     fn packets_that_overtake_each_other_are_played_in_order() {
@@ -596,7 +627,11 @@ mod tests {
         let mut at = 480;
         let mut play = |source: Option<u64>, value: i16, n: u64| {
             for i in 0..n {
-                heard.sample(source.map(|s| s + i), value, at, 480);
+                let source = source.map(|s| Source {
+                    timestamp: s + i,
+                    merged: 0,
+                });
+                heard.sample(source, value, at, 480);
                 at += 1;
             }
         };
@@ -621,6 +656,7 @@ mod tests {
             report,
             Report {
                 never_played_ms: 5.,
+                caught_up_ms: 0.,
                 inserted_ms: 100.,
                 inserted_count: 1,
                 above_target_s: 0.013,
