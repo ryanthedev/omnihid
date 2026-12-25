@@ -93,9 +93,61 @@ lazy_static::lazy_static! {
     };
 }
 
+// OmniMic patch, see ../../README.md: upstream returns `true` for every Mac.
+#[cfg(target_os = "macos")]
+lazy_static::lazy_static! {
+    static ref HAS_AMX: bool = {
+        let feat_sme = sysctl(c"hw.optional.arm.FEAT_SME")
+            .and_then(|value| Some(i32::from_ne_bytes(value.try_into().ok()?)));
+        let brand = sysctl(c"machdep.cpu.brand_string")
+            .map(|value| String::from_utf8_lossy(&value).into_owned());
+        amx_from_sysctls(feat_sme, brand.as_deref())
+    };
+}
+
 #[cfg(target_os = "macos")]
 pub fn has_amx() -> bool {
-    true
+    *HAS_AMX
+}
+
+/// Whether a Mac has AMX, given `hw.optional.arm.FEAT_SME` and `machdep.cpu.brand_string`.
+/// `None` is a sysctl that does not exist. Chips older than SME do not have the first one.
+#[cfg(target_os = "macos")]
+pub fn amx_from_sysctls(feat_sme: Option<i32>, brand: Option<&str>) -> bool {
+    // Apple replaced AMX with SME, and virtual CPUs do not offer AMX.
+    feat_sme != Some(1) && !brand.is_some_and(|brand| brand.contains("(Virtual)"))
+}
+
+/// The raw value of a sysctl, or `None` if it cannot be read.
+#[cfg(target_os = "macos")]
+fn sysctl(name: &std::ffi::CStr) -> Option<Vec<u8>> {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::ptr::null_mut;
+
+    extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    let mut len = 0;
+    // SAFETY: `name` ends in NUL. Without a buffer the call only stores the size in `len`.
+    if unsafe { sysctlbyname(name.as_ptr(), null_mut(), &mut len, null_mut(), 0) } != 0 {
+        return None;
+    }
+    let mut value = vec![0u8; len];
+    // SAFETY: `value` has room for `len` bytes, and the call writes at most that many.
+    if unsafe { sysctlbyname(name.as_ptr(), value.as_mut_ptr().cast(), &mut len, null_mut(), 0) }
+        != 0
+    {
+        return None;
+    }
+    value.truncate(len);
+    Some(value)
 }
 
 #[cfg(all(target_os = "ios", feature = "apple-amx-ios"))]
