@@ -499,6 +499,15 @@ impl JitterBuffer {
     }
     /// Render one 10 ms callback. No heap operations or synchronization.
     pub fn render(&mut self, out: &mut [i16; FRAME]) {
+        self.render_traced(out, |_, _| ());
+    }
+    /// As `render`, and tells for each sample the timestamp of the audio that it plays, or
+    /// `None` for silence, and its value. During a fade that is the audio that fades in.
+    pub fn render_traced(
+        &mut self,
+        out: &mut [i16; FRAME],
+        mut trace: impl FnMut(Option<u64>, i16),
+    ) {
         if self.active && self.state != State::Playing && !self.gliding && self.ready() {
             if self.outage {
                 self.catch_up();
@@ -513,7 +522,8 @@ impl JitterBuffer {
             self.control();
         } else if !self.gliding {
             for x in out {
-                *x = self.mix(0)
+                *x = self.mix(0);
+                trace(None, *x);
             }
             if self.state == State::Conceal {
                 self.concealed_samples += F;
@@ -543,6 +553,7 @@ impl JitterBuffer {
                 self.concealed_samples += 1;
             }
             *x = self.mix(due.unwrap_or(0));
+            trace(due.map(|_| self.head), *x);
             // With nothing queued, hold position so that late audio is still playable.
             if due.is_some() || self.gliding {
                 self.phase += step;

@@ -47,6 +47,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod replay;
+
 pub const AUTO_DEVICE: &str = "auto";
 pub const DEVICE: &str = "BlackHole 2ch";
 pub const BLACKHOLE_2CH_UID: &str = "BlackHole2ch_UID";
@@ -454,8 +456,20 @@ impl Shared {
     }
 }
 
+/// Learns which input the device gets, and changes nothing. Live playback has none.
+trait Observer {
+    /// The jitter buffer rendered one sample of the timeline, or something in place of one.
+    fn rendered(&mut self, _source: Option<u64>, _value: i16) {}
+    /// The next `read` rendered samples became the next `written` ones of the output, while
+    /// the target was `target` samples.
+    fn played(&mut self, _read: usize, _written: usize, _target: usize) {}
+    /// What was rendered but not played yet never will be.
+    fn cut(&mut self) {}
+}
+impl Observer for () {}
+
 /// The render callback's source. It never allocates, locks, logs or does I/O.
-struct Playout<C> {
+struct Playout<C, O = ()> {
     packets: Consumer<Packet>,
     shared: Arc<Shared>,
     clock: C,
@@ -481,9 +495,21 @@ struct Playout<C> {
     emitted: f32,
     /// Where the last cut left the output, and samples since then.
     release: (f32, usize),
+    observer: O,
 }
 impl<C: Clock> Playout<C> {
     fn new(path: u8, packets: Consumer<Packet>, shared: Arc<Shared>, clock: C) -> Self {
+        Self::observed(path, packets, shared, clock, ())
+    }
+}
+impl<C: Clock, O: Observer> Playout<C, O> {
+    fn observed(
+        path: u8,
+        packets: Consumer<Packet>,
+        shared: Arc<Shared>,
+        clock: C,
+        observer: O,
+    ) -> Self {
         let called = Moment::now(&clock);
         Self {
             packets,
@@ -503,11 +529,14 @@ impl<C: Clock> Playout<C> {
             discards: 0,
             emitted: 0.,
             release: (0., RELEASE),
+            observer,
         }
     }
     fn next_block(&mut self) {
         let mut pcm = [0; BLOCK];
-        self.buffer.render(&mut pcm);
+        let observer = &mut self.observer;
+        self.buffer
+            .render_traced(&mut pcm, |source, value| observer.rendered(source, value));
         for (out, sample) in self.block.iter_mut().zip(pcm) {
             *out = f32::from(sample) / 32_768.;
         }
@@ -543,6 +572,7 @@ impl<C: Clock> Playout<C> {
     /// which repeats one sample that was already heard and nothing newer.
     fn cut(&mut self, soft: bool) {
         self.used = BLOCK;
+        self.observer.cut();
         self.resampler.reset();
         self.buffer.forget_output();
         self.release = (if soft { self.emitted } else { 0. }, 0);
@@ -600,6 +630,9 @@ impl<C: Clock> Playout<C> {
                 .process(&self.block[self.used..], &mut out[written..]);
             self.used += progress.read;
             written += progress.written;
+            let target = self.buffer.target_frames() * BLOCK;
+            self.observer
+                .played(progress.read, progress.written, target);
             if self.used == BLOCK {
                 self.finish_block();
             }
@@ -612,7 +645,7 @@ impl<C: Clock> Playout<C> {
         self.emitted = out.last().copied().unwrap_or(self.emitted);
     }
 }
-impl<C: Clock + Send> PullSource for Playout<C> {
+impl<C: Clock + Send, O: Observer + Send> PullSource for Playout<C, O> {
     fn pull(&mut self, out: &mut [f32]) {
         self.pull_now(out);
     }
@@ -735,29 +768,109 @@ impl From<Message> for Order {
     }
 }
 
-/// The dedicated UDP thread. It is the only producer for the render callback. It is
-/// real-time, so discovery and everything to do with SSH happen on other threads.
-struct Receiving<C> {
+/// Hands received audio to the render callback, unless it may be too old to play.
+struct Intake<C> {
     clock: C,
-    endpoints: Vec<Arc<Endpoint>>,
-    /// Replacements for `endpoints`.
-    moved: Receiver<Vec<Arc<Endpoint>>>,
-    sessions: Sessions,
     packets: Producer<Packet>,
-    shared: Arc<Shared>,
-    playback: Arc<PlaybackShared>,
     arrivals: Arrivals,
     /// Generation and time of the last audio packet, and the longest time between two.
     last_audio: Option<(u32, u64)>,
     gap: Longest,
+    dropped: u64,
+    /// Whatever is unread in the sockets arrived after this.
+    drained: Moment,
+}
+/// What reading the sockets empty has shown so far.
+#[derive(Default)]
+struct Reading {
+    stalled: bool,
+    drained: Option<Moment>,
+}
+impl<C: Clock> Intake<C> {
+    /// `drained` is a time before any audio can have arrived.
+    fn new(clock: C, packets: Producer<Packet>, drained: Moment) -> Self {
+        Self {
+            clock,
+            packets,
+            arrivals: Arrivals::default(),
+            last_audio: None,
+            gap: Longest::default(),
+            dropped: 0,
+            drained,
+        }
+    }
+    /// The next datagram of a socket and when it was read, or `None` if `next` has no more.
+    fn read<T>(&self, reading: &mut Reading, next: impl FnOnce() -> Option<T>) -> Option<(T, u64)> {
+        let asked = Moment::now(&self.clock);
+        let Some(datagram) = next() else {
+            // The first endpoint has been filling up for the longest.
+            reading.drained.get_or_insert(asked);
+            return None;
+        };
+        // Datagrams carry no arrival time. After any sleep or a long pause, even one
+        // in the middle of reading, audio may have waited in the socket for all of
+        // it, so it is too old to play.
+        let read = Moment::now(&self.clock);
+        reading.stalled |=
+            read.slept_since(&self.drained) || read.us.saturating_sub(self.drained.us) >= EXPIRY_US;
+        Some((datagram, read.us))
+    }
+    /// Every socket was read empty.
+    fn finish(&mut self, reading: Reading) {
+        self.drained = reading
+            .drained
+            .unwrap_or_else(|| Moment::now(&self.clock))
+            .following(&self.drained);
+    }
+    fn audio(
+        &mut self,
+        reading: &Reading,
+        route_gen: u32,
+        timestamp: u64,
+        samples: impl FnOnce() -> [i16; jitter::FRAME],
+        read_us: u64,
+    ) {
+        if reading.stalled {
+            self.dropped += 1;
+            return;
+        }
+        if !self.arrivals.accept(route_gen, timestamp) {
+            return;
+        }
+        let last = self.last_audio.replace((route_gen, read_us));
+        if let Some((generation, at)) = last
+            && generation == route_gen
+        {
+            self.gap.record(read_us.saturating_sub(at), read_us);
+        }
+        let packet = Packet {
+            route_gen,
+            timestamp,
+            arrival_us: self.drained.us,
+            read_us,
+            samples: samples(),
+        };
+        if self.packets.push(packet).is_err() {
+            self.dropped += 1;
+        }
+    }
+}
+
+/// The dedicated UDP thread. It is the only producer for the render callback. It is
+/// real-time, so discovery and everything to do with SSH happen on other threads.
+struct Receiving<C> {
+    intake: Intake<C>,
+    endpoints: Vec<Arc<Endpoint>>,
+    /// Replacements for `endpoints`.
+    moved: Receiver<Vec<Arc<Endpoint>>>,
+    sessions: Sessions,
+    shared: Arc<Shared>,
+    playback: Arc<PlaybackShared>,
     /// When this thread last ran, and the longest that it or the playback did not.
     ran_us: u64,
     pause: Longest,
     peers: [Option<Peer>; 2],
-    dropped: u64,
     heard: u64,
-    /// Whatever is unread in the sockets arrived after this.
-    drained: Moment,
     control: Sender<Message>,
 }
 impl<C: Clock> Receiving<C> {
@@ -772,7 +885,7 @@ impl<C: Clock> Receiving<C> {
         Schedule::media(&log).enter();
         while !stop.load(Ordering::Relaxed) {
             wait(&self.endpoints, wakeup, Duration::from_millis(ACK_MS / 2))?;
-            let now = age_clock_us(&self.clock);
+            let now = age_clock_us(&self.intake.clock);
             let ran = std::mem::replace(&mut self.ran_us, now);
             if ran != 0 {
                 self.pause.record(now.saturating_sub(ran), now);
@@ -846,23 +959,16 @@ impl<C: Clock> Receiving<C> {
         mut next: impl FnMut(&Endpoint, &mut [u8]) -> io::Result<(usize, SocketAddr)>,
     ) -> io::Result<()> {
         let mut buffer = [0; 2048];
-        let mut stalled = false;
-        let mut drained = None;
+        let mut reading = Reading::default();
         for endpoint in 0..self.endpoints.len() {
             loop {
-                let asked = Moment::now(&self.clock);
+                let socket = &self.endpoints[endpoint];
                 // Any receive error, including an ICMP report, only means nothing to read.
-                let Ok((size, address)) = next(&self.endpoints[endpoint], &mut buffer) else {
-                    // The first endpoint has been filling up for the longest.
-                    drained.get_or_insert(asked);
+                let receive = || next(socket, &mut buffer).ok();
+                let Some(((size, address), read_us)) = self.intake.read(&mut reading, receive)
+                else {
                     break;
                 };
-                // Datagrams carry no arrival time. After any sleep or a long pause, even one
-                // in the middle of this loop, audio may have waited in the socket for all of
-                // it, so it is too old to play.
-                let read = Moment::now(&self.clock);
-                stalled |= read.slept_since(&self.drained)
-                    || read.us.saturating_sub(self.drained.us) >= EXPIRY_US;
                 let now = now_ms();
                 let packet = &mut buffer[..size];
                 let Ok(header) = self.sessions.open(packet, now) else {
@@ -886,11 +992,20 @@ impl<C: Clock> Receiving<C> {
                 let body = &packet[HEADER..size - TAG];
                 match header.flags {
                     AUDIO => {
-                        if stalled {
-                            self.dropped += 1;
-                        } else {
-                            self.audio(&header, body, read.us);
-                        }
+                        let samples = || {
+                            let mut samples = [0; jitter::FRAME];
+                            for (sample, bytes) in samples.iter_mut().zip(body.as_chunks::<2>().0) {
+                                *sample = i16::from_le_bytes(*bytes);
+                            }
+                            samples
+                        };
+                        self.intake.audio(
+                            &reading,
+                            header.route_gen,
+                            header.timestamp_samples,
+                            samples,
+                            read_us,
+                        );
                         // Replying to a packet at once keeps the wait out of its RTT.
                         if now - acked >= ACK_MS - 5 {
                             self.acknowledge(path, now)?;
@@ -908,38 +1023,8 @@ impl<C: Clock> Receiving<C> {
                 }
             }
         }
-        self.drained = drained
-            .unwrap_or_else(|| Moment::now(&self.clock))
-            .following(&self.drained);
+        self.intake.finish(reading);
         Ok(())
-    }
-    fn audio(&mut self, header: &Header, body: &[u8], read_us: u64) {
-        if !self
-            .arrivals
-            .accept(header.route_gen, header.timestamp_samples)
-        {
-            return;
-        }
-        let last = self.last_audio.replace((header.route_gen, read_us));
-        if let Some((generation, at)) = last
-            && generation == header.route_gen
-        {
-            self.gap.record(read_us.saturating_sub(at), read_us);
-        }
-        let mut samples = [0; jitter::FRAME];
-        for (sample, bytes) in samples.iter_mut().zip(body.as_chunks::<2>().0) {
-            *sample = i16::from_le_bytes(*bytes);
-        }
-        let packet = Packet {
-            route_gen: header.route_gen,
-            timestamp: header.timestamp_samples,
-            arrival_us: self.drained.us,
-            read_us,
-            samples,
-        };
-        if self.packets.push(packet).is_err() {
-            self.dropped += 1;
-        }
     }
     fn acknowledge(&mut self, path: u8, now: u64) -> io::Result<()> {
         let Some(peer) = &mut self.peers[slot(path)] else {
@@ -954,9 +1039,9 @@ impl<C: Clock> Receiving<C> {
         let s = &self.shared;
         let (rendered_gen, state_flags) = unpack(s.rendered.load(Ordering::Acquire));
         let get = |cell: &AtomicU64| wire32(cell.load(Ordering::Relaxed));
-        let (received, lost) = self.arrivals.totals();
+        let (received, lost) = self.intake.arrivals.totals();
         let callback = s.callback_us.load(Ordering::Acquire);
-        let now_us = age_clock_us(&self.clock);
+        let now_us = age_clock_us(&self.intake.clock);
         self.pause
             .record(s.pause_us.swap(0, Ordering::Relaxed), now_us);
         let payload = AckPayload {
@@ -973,10 +1058,10 @@ impl<C: Clock> Receiving<C> {
             late: get(&s.late),
             reordered: get(&s.reordered),
             underruns: get(&s.underruns),
-            overflows: wire32(s.overflows.load(Ordering::Relaxed) + self.dropped),
+            overflows: wire32(s.overflows.load(Ordering::Relaxed) + self.intake.dropped),
             concealed_samples: get(&s.concealed),
             callback_age_us: wire32(now_us.saturating_sub(callback)),
-            arrival_gap_us: wire32(self.gap.get(now_us)),
+            arrival_gap_us: wire32(self.intake.gap.get(now_us)),
             sink_pause_us: wire32(self.pause.get(now_us)),
         };
         let mut packet = [0; HEADER + ACK_SIZE + TAG];
@@ -1208,22 +1293,16 @@ pub fn serve_with_driver<B: AudioBackend + 'static>(
         let now = now_ms();
         let (relocate, moved) = mpsc::channel();
         let receiving = Receiving {
-            clock,
+            intake: Intake::new(clock, packets, drained),
             endpoints: endpoints.clone(),
             moved,
             sessions: Sessions::new(session),
-            packets,
             shared,
             playback: Arc::clone(&playback),
-            arrivals: Arrivals::default(),
-            last_audio: None,
-            gap: Longest::default(),
             ran_us: 0,
             pause: Longest::default(),
             peers: [None; 2],
-            dropped: 0,
             heard: now,
-            drained,
             control: control.clone(),
         };
         let stop = AtomicBool::new(false);
@@ -1557,17 +1636,11 @@ mod tests {
     fn silence_between_routes_is_no_gap() {
         let (mut receiving, _ring, _) = receiving(&[Class::Lan]);
         let mut heard = |route_gen, n: u64, at_us| {
-            let header = Header {
-                flags: AUDIO,
-                codec: PCM,
-                path_id: LAN,
-                session_id: 0,
-                route_gen,
-                seq: 0,
-                timestamp_samples: n * 480,
-            };
-            receiving.audio(&header, &[0; 960], at_us);
-            receiving.gap.get(at_us)
+            let reading = Reading::default();
+            receiving
+                .intake
+                .audio(&reading, route_gen, n * 480, || [0; 480], at_us);
+            receiving.intake.gap.get(at_us)
         };
         assert_eq!(heard(1, 0, 10_000_000), 0);
         assert_eq!(heard(1, 1, 10_010_000), 10_000);
@@ -1934,21 +2007,15 @@ mod tests {
         let (packets, ring) = RingBuffer::new(RING);
         let clock = FakeClock::default();
         let receiving = Receiving {
-            drained: Moment::now(&clock),
-            clock,
+            intake: Intake::new(clock.clone(), packets, Moment::now(&clock)),
             endpoints: classes.iter().map(bind).map(Arc::new).collect(),
             moved: mpsc::channel().1,
             sessions: Sessions::new(Session::new(&secret, 9, false, now_ms())),
-            packets,
             shared: Arc::new(Shared::default()),
             playback: Arc::default(),
-            arrivals: Arrivals::default(),
-            last_audio: None,
-            gap: Longest::default(),
             ran_us: 0,
             pause: Longest::default(),
             peers: [None; 2],
-            dropped: 0,
             heard: now_ms(),
             control: mpsc::channel().0,
         };
@@ -1990,12 +2057,12 @@ mod tests {
         // It makes no difference whether this thread or the whole system stood still.
         let stalls: [fn(&FakeClock); 2] = [|c| c.advance_ns(SLEEP_NS), |c| c.sleep_ns(SLEEP_NS)];
         for (stall, n) in stalls.iter().zip([1, 3]) {
-            let dropped = receiving.dropped;
+            let dropped = receiving.intake.dropped;
             send(&receiving, n);
-            stall(&receiving.clock);
+            stall(&receiving.intake.clock);
             receiving.receive().unwrap();
             assert!(ring.pop().is_err());
-            assert_eq!(receiving.dropped, dropped + 1);
+            assert_eq!(receiving.intake.dropped, dropped + 1);
             send(&receiving, n + 1);
             receiving.receive().unwrap();
             assert_eq!(ring.pop().unwrap().timestamp, (n + 1) * 480);
@@ -2006,7 +2073,7 @@ mod tests {
     #[test]
     fn a_sleep_while_draining_makes_nothing_fresh() {
         let (mut receiving, mut ring, mut studio) = receiving(&[Class::Lan, Class::Overlay]);
-        let clock = receiving.clock.clone();
+        let clock = receiving.intake.clock.clone();
         let studio_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let studio_address = studio_socket.local_addr().unwrap();
         // Reads `queued` in order. `None` is a socket that has been read empty, and each
@@ -2039,7 +2106,7 @@ mod tests {
             &[lan(0), lan(1), slept(LAN, 2), lan(3), None, None],
         );
         assert_eq!(timestamps(), [0, 1]);
-        assert_eq!(receiving.dropped, 2);
+        assert_eq!(receiving.intake.dropped, 2);
         // The sockets were read empty after the sleep, so this is new.
         drain(&mut receiving, &[lan(4), None, None]);
         assert_eq!(timestamps(), [4]);
@@ -2049,7 +2116,7 @@ mod tests {
         assert_eq!(timestamps(), [5]);
         drain(&mut receiving, &[lan(7), None, None]);
         assert_eq!(timestamps(), [0; 0]);
-        assert_eq!(receiving.dropped, 4);
+        assert_eq!(receiving.intake.dropped, 4);
         drain(&mut receiving, &[lan(8), None, None]);
         assert_eq!(timestamps(), [8]);
     }
@@ -2063,7 +2130,7 @@ mod tests {
     impl Rig {
         fn new() -> Self {
             let (receiving, ring, studio) = receiving(&[Class::Lan]);
-            let clock = receiving.clock.clone();
+            let clock = receiving.intake.clock.clone();
             let playout = Playout::new(LAN, ring, Arc::clone(&receiving.shared), clock.clone());
             Self {
                 clock,
@@ -2130,7 +2197,7 @@ mod tests {
         rig.clock.sleep_ns(SHORT_NS);
         // These arrived before the sleep. The fence that followed them was lost.
         rig.drain(10..16, 8192);
-        assert_eq!(rig.receiving.dropped, 6);
+        assert_eq!(rig.receiving.intake.dropped, 6);
         rig.clock.advance_ns(340_000_000 - SHORT_NS);
         assert!(rig.silent(), "played old audio");
         rig.assert_only_new_audio_plays();
@@ -2177,10 +2244,10 @@ mod tests {
                 rig.clock.advance_ns(1_000_000_000);
                 assert!(rig.silent());
                 let mut output = Stuck(&rig.clock, during);
-                rig.receiving.drained = announce(&rig.clock, &mut output, &ready).unwrap();
+                rig.receiving.intake.drained = announce(&rig.clock, &mut output, &ready).unwrap();
                 after(&rig.clock);
                 rig.drain(0..6, 8192);
-                assert_eq!(rig.receiving.dropped, 6);
+                assert_eq!(rig.receiving.intake.dropped, 6);
                 assert!(rig.silent(), "played old audio");
                 rig.assert_only_new_audio_plays();
             }
@@ -2198,7 +2265,7 @@ mod tests {
         rig.clock.sleep_ns(SHORT_NS);
         assert!(rig.silent(), "played old audio");
         assert_eq!(rig.playout.buffer.depth_samples(), 0);
-        rig.receiving.packets.push(late).ok().unwrap();
+        rig.receiving.intake.packets.push(late).ok().unwrap();
         rig.assert_only_new_audio_plays();
     }
     /// The first socket was read empty just before a short sleep, which then ended while the
@@ -2206,7 +2273,7 @@ mod tests {
     #[test]
     fn a_short_sleep_between_sockets_is_not_forgotten() {
         let (mut receiving, mut ring, mut studio) = receiving(&[Class::Lan, Class::Overlay]);
-        let clock = receiving.clock.clone();
+        let clock = receiving.intake.clock.clone();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
         let mut calls = 0;
         receiving
