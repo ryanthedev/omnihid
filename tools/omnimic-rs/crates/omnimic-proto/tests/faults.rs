@@ -816,12 +816,22 @@ fn a_single_stall_does_not_raise_the_target() {
         assert!(depth <= (target as u64 + 2) * 480, "{stall}: {depth}");
     }
 }
+/// One stall must not raise the target: the voice is late once and catches up. The second one of
+/// the same kind must. So two stalls cost a gap, and no more follow.
 #[test]
 fn a_rare_stall_is_remembered_long_enough() {
     let mut b = JitterBuffer::new(LAN);
     let history = stream(&mut b, 12_000, stalling(15 * S, 100_000, S, u64::MAX));
-    assert_eq!(history[2000].0, b.underruns);
-    assert_eq!(b.underruns, 1);
+    // The stalls are at 15 s, 30 s, 45 s and so on.
+    let (gaps, _, target) = history[2900];
+    assert_eq!(gaps, 1);
+    assert!(target <= 3, "{target}");
+    assert_eq!(history[3100].0, 2);
+    // The target is remembered for the 15 s between them.
+    assert!(history[3100..].iter().all(|h| h.2 >= 10));
+    assert_eq!(b.underruns, 2);
+    // Neither gap cost any audio.
+    assert_eq!(b.discarded_samples, 0);
 }
 #[test]
 fn an_outage_is_not_followed_by_pumping() {
