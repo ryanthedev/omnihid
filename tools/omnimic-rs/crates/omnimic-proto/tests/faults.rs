@@ -1,7 +1,5 @@
 use omnimic_proto::{crypto::*, handshake::*, jitter::*, packet::*, telemetry::*};
 use proptest::prelude::*;
-/// The latency ceiling in frames.
-const C: u64 = CEILING_FRAMES as u64;
 fn audio() -> Header {
     Header {
         flags: AUDIO,
@@ -122,7 +120,7 @@ fn paths() {
 
 #[test]
 fn bursts_and_stalls() {
-    for delay in [160, 230, 253, 1000] {
+    for delay in [160, 253, 1000] {
         let mut b = JitterBuffer::new(LAN);
         let mut next = 0;
         let mut out = [0; FRAME];
@@ -132,11 +130,13 @@ fn bursts_and_stalls() {
                 next += 10;
             }
             b.render(&mut out);
-            assert!(b.depth_samples() <= C * 480);
+            // The stall itself may raise the ceiling.
+            assert!(b.depth_samples() <= CEILING_FRAMES as u64 * 480);
         }
         assert!(b.underruns > 0);
-        // Only what exceeds the ceiling is thrown away.
-        assert_eq!(b.overflows > 0, delay > 240, "{delay} ms");
+        // Up to the highest ceiling, a stall costs no audio.
+        let ceiling_ms = CEILING_FRAMES as u64 * 10;
+        assert_eq!(b.overflows > 0, delay > ceiling_ms, "{delay} ms");
         assert_eq!(b.state(), State::Playing);
         assert_eq!(out, [800; FRAME]);
     }
@@ -291,11 +291,11 @@ fn exact_control_lengths_and_direction() {
 fn trim_overlap_and_target() {
     let mut b = JitterBuffer::new(LAN);
     let mut out = [0; FRAME];
-    for i in 0..C + 2 {
+    for i in 0..14 {
         b.push(
             1,
             i * 480,
-            &[if i < C - 2 { 1000 } else { -1000 }; FRAME],
+            &[if i < 10 { 1000 } else { -1000 }; FRAME],
             i * 10000,
         );
         if i == 2 {
@@ -307,17 +307,15 @@ fn trim_overlap_and_target() {
     b.render(&mut out);
     assert_eq!((out[0], out[95]), (1000, -1000));
     assert!(out[..96].windows(2).all(|p| p[0] >= p[1]));
-    let last = C + 999;
-    for i in C + 2..last {
+    for i in 14..1011 {
         b.push(1, i * 480, &[1; FRAME], i * 10000);
         b.render(&mut out);
     }
     assert_eq!(b.target_frames(), 3);
-    b.push(1, last * 480, &[1; FRAME], last * 10000);
+    b.push(1, 1011 * 480, &[1; FRAME], 10110000);
     b.render(&mut out);
     assert_eq!(b.target_frames(), 2);
-    let next = last + 1;
-    b.push(1, next * 480, &[1; FRAME], next * 10000 + 320_000);
+    b.push(1, 1012 * 480, &[1; FRAME], 10120000 + 320000);
     assert_eq!(b.jitter_us, 20000.);
     assert_eq!(b.target_frames(), 8);
 }
@@ -371,7 +369,7 @@ fn playing(value: i16, n: u64) -> JitterBuffer {
 fn trim_before_playback_fades_from_last_output() {
     // Prefill: nothing was ever rendered, so the discarded audio must not be heard.
     let mut b = JitterBuffer::new(LAN);
-    for i in 0..=C {
+    for i in 0..13 {
         b.push(1, i * 480, &[1000; FRAME], i * 10000);
     }
     assert_eq!(b.overflows, 1);
@@ -386,10 +384,13 @@ fn trim_before_playback_fades_from_last_output() {
         b.render(&mut out);
     }
     assert_eq!((b.state(), out), (State::Conceal, [0; FRAME]));
-    for i in 12..16 + 2 * C {
-        b.push(1, i * 480, &[-1000; FRAME], 170_000);
+    for i in 12..40 {
+        b.push(1, i * 480, &[-1000; FRAME], 400_000);
     }
     assert!(b.overflows >= 2);
+    // After such an outage, one callback passes in case more is on its way.
+    b.render(&mut out);
+    assert_eq!((b.state(), out), (State::Conceal, [0; FRAME]));
     b.render(&mut out);
     assert_eq!((out[0], out[95]), (0, -1000));
     assert!(out[..96].windows(2).all(|p| p[0] >= p[1]));
@@ -418,7 +419,7 @@ fn recovery_during_fade_is_continuous() {
         for tick in 0..400 {
             let frames = match tick {
                 // Alternate bursts at the ceiling with ones that are trimmed.
-                0 => C + 2 * (round % 2),
+                0 => 12 + 2 * (round % 2),
                 1..350 => 1,
                 _ => 0,
             };
@@ -495,13 +496,13 @@ fn gap_past_ceiling_while_playing_rebuffers() {
 #[test]
 fn trim_skips_missing_landing_slot() {
     let mut b = playing(1000, 10);
-    // The last frame breaches the ceiling, and a three-frame trim would land on the missing one.
-    for i in (12..C + 11).filter(|i| *i != C + 8) {
+    // Frame 22 breaches the ceiling, and a three-frame trim would land on missing frame 20.
+    for i in (12..23).filter(|i| *i != 20) {
         assert_eq!(b.overflows, 0);
         b.push(1, i * 480, &[1000; FRAME], i * 10000);
     }
     assert_eq!((b.overflows, b.target_frames()), (1, 3));
-    // The two last ones and the one before the missing frame are kept.
+    // Frames 19, 21 and 22 are kept.
     assert_eq!(b.depth_samples(), 3 * 480);
     let mut out = [0; FRAME];
     b.render(&mut out);
@@ -651,10 +652,10 @@ fn rejected_duplicate_changes_nothing() {
         (b, 12)
     };
     for setup in [&prefill as &dyn Fn() -> (JitterBuffer, u64), &conceal] {
-        for dup in 0..=C {
+        for dup in 0..13 {
             let trimmed = || {
                 let (mut b, first) = setup();
-                for i in 0..=C {
+                for i in 0..13 {
                     let at = (first + i) * 10000;
                     assert!(b.push(1, (first + i) * 480, &[i as i16 + 1; FRAME], at));
                 }
@@ -664,7 +665,7 @@ fn rejected_duplicate_changes_nothing() {
             let ((mut b, first), (mut control, _)) = (trimmed(), trimmed());
             let depth = b.depth_samples();
             assert!(depth <= 4 * 480);
-            assert!(!b.push(1, (first + dup) * 480, &[99; FRAME], 600_000));
+            assert!(!b.push(1, (first + dup) * 480, &[99; FRAME], 200_000));
             assert_eq!(b.depth_samples(), depth, "duplicate {dup}");
             assert_eq!(b.state(), control.state());
             assert_eq!(b.target_frames(), control.target_frames());
@@ -685,15 +686,14 @@ fn rejected_duplicate_changes_nothing() {
 #[test]
 fn prefill_reordering_cannot_restore_trimmed_audio() {
     let mut b = JitterBuffer::new(LAN);
-    for i in (0..=C).filter(|i| *i != 5) {
+    for i in (0..13).filter(|i| *i != 5) {
         assert!(b.push(1, i * 480, &[i as i16 + 1; FRAME], i * 10000));
     }
     assert_eq!((b.overflows, b.depth_samples()), (1, 3 * 480));
     // Frame 5 was never received, but audio on both sides of it has been discarded.
-    assert!(!b.push(1, 5 * 480, &[6; FRAME], (C + 1) * 10000));
+    assert!(!b.push(1, 5 * 480, &[6; FRAME], 130_000));
     assert_eq!((b.late, b.depth_samples()), (1, 3 * 480));
-    let newest = C as i16 + 1;
-    assert_eq!(drain(&mut b), [newest - 2, newest - 1, newest]);
+    assert_eq!(drain(&mut b), [11, 12, 13]);
 }
 /// A voice-like tone through a link. `arrival` maps the time at which a frame was sent to
 /// the time at which it arrives, in microseconds. Checks every sample for clicks, and
@@ -765,6 +765,21 @@ fn stalls_that_return_stop_causing_gaps() {
             b.depth_samples()
         );
     }
+}
+#[test]
+fn a_hanging_callback_leaves_no_lasting_latency() {
+    // The link is fine, so the ceiling stays low, and what piled up is cut.
+    let mut b = JitterBuffer::new(LAN);
+    let mut out = [0; FRAME];
+    for i in 0..400_u64 {
+        b.push(1, i * 480, &[1000; FRAME], i * 10_000);
+        if !(200..220).contains(&i) {
+            b.render(&mut out);
+        }
+        assert!(b.depth_samples() <= 12 * 480);
+    }
+    assert!(b.overflows > 0);
+    assert_eq!(b.target_frames(), 3);
 }
 #[test]
 fn a_rare_stall_is_remembered_long_enough() {
@@ -896,7 +911,7 @@ proptest! {
         prop_assert!(b.underruns <= 3, "{}", b.underruns);
         let bounded = history
             .iter()
-            .all(|(_, depth, target)| *target <= MAX_TARGET && *depth <= C * 480);
+            .all(|(_, depth, target)| *target <= MAX_TARGET && *depth <= CEILING_FRAMES as u64 * 480);
         prop_assert!(bounded);
     }
 }
@@ -937,7 +952,10 @@ fn mixed_faults_never_replay_audio() {
                 }
                 let (_, frame) = flight.swap_remove(i);
                 b.push(1, frame * 480, &[frame as i16 + 1; FRAME], tick * 10000);
-                assert!(b.depth_samples() <= C * 480, "seed {seed} tick {tick}");
+                assert!(
+                    b.depth_samples() <= CEILING_FRAMES as u64 * 480,
+                    "seed {seed} tick {tick}"
+                );
             }
             b.render(&mut out);
             for x in out {

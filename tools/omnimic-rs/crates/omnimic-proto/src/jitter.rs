@@ -4,9 +4,12 @@ pub const FRAME: usize = 480;
 const F: u64 = FRAME as u64;
 const FADE: usize = 96;
 const FRAME_US: f64 = 10_000.;
-/// The most latency that is accepted, in frames. It leaves room above the largest target for
-/// the burst that ends a stall, and stays below the age at which a sink drops audio.
-pub const CEILING_FRAMES: usize = 24;
+/// The most latency that is accepted above the target, in frames.
+const HEADROOM: usize = 7;
+/// The latency ceiling of a link that needs no more than a small target, in frames.
+const LOW_CEILING: usize = 12;
+/// The ceiling at the largest target. It is below the age at which a sink drops audio.
+pub const CEILING_FRAMES: usize = MAX_TARGET + HEADROOM;
 const CEILING: u64 = CEILING_FRAMES as u64 * F;
 // One extra slot for partial consumption at the head.
 const SLOTS: usize = CEILING_FRAMES + 1;
@@ -183,6 +186,11 @@ impl JitterBuffer {
             .filter_map(|s| s.start)
             .filter(|t| t + F > self.head)
     }
+    /// The most latency accepted now, in samples. Only a link that needs a large target gets
+    /// more than the low ceiling: elsewhere, audio that piles up must not stay as latency.
+    fn ceiling(&self) -> u64 {
+        (self.target + HEADROOM).clamp(LOW_CEILING, CEILING_FRAMES) as u64 * F
+    }
     pub fn target_frames(&self) -> usize {
         self.target
     }
@@ -351,12 +359,12 @@ impl JitterBuffer {
     fn trim(&mut self) {
         if self.state != State::Playing {
             self.skip_gap();
-            if self.span() <= CEILING {
+            if self.span() <= self.ceiling() {
                 return;
             }
         }
         let landing = self.end - self.target as u64 * F;
-        let oldest = self.end - CEILING;
+        let oldest = self.end - self.ceiling();
         let kept = self
             .buffered()
             .filter(|t| (oldest..=landing).contains(t))
@@ -423,7 +431,7 @@ impl JitterBuffer {
             return false;
         }
         if t < self.head {
-            if t < self.committed || self.end.saturating_sub(t) > CEILING {
+            if t < self.committed || self.end.saturating_sub(t) > self.ceiling() {
                 self.late += 1;
                 // Its slot was not reused yet, so it is no duplicate of a played frame.
                 if self.end.saturating_sub(t) <= CEILING {
@@ -439,7 +447,7 @@ impl JitterBuffer {
         self.observe(t, us);
         let before = self.depth_samples();
         self.end = self.end.max(end);
-        let over = self.span() > CEILING;
+        let over = self.span() > self.ceiling();
         // Capture before the new frame can reuse the slot at the old head. Outside Playing
         // the buffered audio was never due, so the output continues from what was rendered.
         if over && self.state == State::Playing {
@@ -536,7 +544,10 @@ impl JitterBuffer {
             self.outage = false;
             self.transit.restart();
         }
-        if self.desired() < self.target {
+        // Drift correction lowers the latency more slowly than this could lower the target. Wait
+        // for it: with a lower target comes a lower ceiling, which would cut audio out.
+        let followed = self.span() <= (self.target + MARGIN) as u64 * F;
+        if self.desired() < self.target && followed {
             self.stable += 1;
             if self.stable >= 1000 {
                 self.target -= 1;
