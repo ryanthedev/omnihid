@@ -598,6 +598,73 @@ fn losing_the_slot_log_silences_the_automatic_route() {
     rig.finish(0);
 }
 
+/// The owner talks on `ska` while the keyboard goes to another Mac and the board restarts.
+#[test]
+fn a_pinned_remote_misses_no_frame_while_the_keyboard_moves() {
+    let rig = Rig::start(REKEY_AFTER_MS);
+    rig.until_playing("ska");
+    // The buffer has settled, and the first counters have arrived.
+    thread::sleep(Duration::from_millis(1500));
+    let before = rig.command("status");
+    let start = Instant::now();
+    assert_eq!(rig.command("lock ska")["route_gen"], before["route_gen"]);
+
+    rig.switch(0, 1);
+    rig.until("the keyboard has moved", |s| s["slot"] == 1);
+    rig.slot_log("rst:0xc (RTC_SW_CPU_RST),boot:0x8 (SPI_FAST_FLASH_BOOT)");
+    rig.until("the board restarts", |s| {
+        s["slot_state"]["state"] == "rebooting"
+    });
+    thread::sleep(Duration::from_millis(400));
+    rig.slot_log("booting into slot 1");
+    rig.until("the board is back", |s| s["slot"] == 1);
+    let path = rig.dir.path().join("slots.log");
+    std::fs::remove_file(&path).unwrap();
+    rig.until("the slot log is lost", |s| s["slot_log_error"].is_string());
+    thread::sleep(Duration::from_millis(400));
+    std::fs::write(&path, "booting into slot 1\n").unwrap();
+    rig.until("the slot log is back", |s| s["slot"] == 1);
+    thread::sleep(Duration::from_millis(400));
+
+    let heard = rig.sinks["ska"].heard_since(start);
+    let after = rig.command("status");
+    let missing = heard.iter().filter(|h| h.max < 0.3).count();
+    assert!(heard.len() > 120, "{}", heard.len());
+    assert_eq!(missing, 0, "of {}: {after:#}", heard.len());
+    assert_eq!(after["route_gen"], before["route_gen"]);
+    for lost in [
+        "underruns",
+        "concealed_ms",
+        "lost",
+        "route_drops",
+        "stale_drops",
+        "ring_drops",
+        "unsent",
+    ] {
+        let of = |s: &Value| s["remotes"]["ska"]["dropouts"][lost].clone();
+        assert_eq!(of(&after), of(&before), "{lost}: {after:#}");
+    }
+
+    // The keyboard is on the Studio, so nobody hears anything once the route follows it.
+    rig.slot_log("I (4711) omnihid: OMNIMIC cmd=follow");
+    rig.until("ska is released", |s| {
+        s["locked"].is_null() && s["remotes"]["ska"]["playout_alive"] == false
+    });
+    rig.slot_log("I (4712) omnihid: OMNIMIC cmd=pin slot=0");
+    rig.until_playing("ska");
+    let logs = rig.logs.lock().unwrap().join("\n");
+    for (n, what) in [
+        (1, "pinned to ska (slot 0), by control"),
+        (2, "following the keyboard, by keyboard"),
+        (3, "pinned to ska (slot 0), by keyboard"),
+    ] {
+        let line = format!("microphone change {n}: {what}");
+        assert!(logs.contains(&line), "{logs}");
+    }
+    rig.assert_no_bleed();
+    rig.finish(0);
+}
+
 /// Serve one connection that names the Studio's overlay address, and return every overlay
 /// allowlist that the sink used.
 fn allowlists(authorized: Option<Ipv4Addr>) -> Vec<Vec<Ipv4Addr>> {

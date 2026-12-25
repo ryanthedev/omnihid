@@ -1,5 +1,6 @@
 pub mod alloc_count;
 pub mod bench;
+pub mod chords;
 pub mod config;
 pub mod control;
 pub mod deploy;

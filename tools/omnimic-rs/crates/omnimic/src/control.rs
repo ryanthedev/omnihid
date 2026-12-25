@@ -1,9 +1,11 @@
 use crate::{
-    config::Config,
-    log_tail::Followed,
+    chords,
+    config::{Config, LocalMode},
+    log_tail::{Followed, Line},
     router::Live,
     slot_fsm::{SlotFsm, SlotState},
     state::{self, Routing},
+    transport::{Log, lock},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,6 +86,30 @@ impl Command {
     }
 }
 
+/// A change of the route or the mute, whoever asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Pin(u8),
+    Follow,
+    Mute,
+    Unmute,
+    ToggleMute,
+}
+/// Who caused a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Keyboard,
+    Control,
+}
+impl Origin {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keyboard => "keyboard",
+            Self::Control => "control",
+        }
+    }
+}
+
 pub struct Control {
     config: Config,
     state_path: PathBuf,
@@ -91,8 +117,16 @@ pub struct Control {
     fsm: SlotFsm,
     /// Why the slot log cannot be followed.
     untracked: Option<String>,
+    /// What `routing` was or will be told, together with the slot.
+    locked: Option<u8>,
+    muted: bool,
     pub routing: Arc<Routing>,
     live: Option<Arc<Live>>,
+    /// For the log, which must not be written while others wait for this.
+    notes: Vec<String>,
+    /// Pins, follows and mutes so far. The log numbers them, or it would take a second
+    /// equal one for a repetition and leave it out.
+    changes: u64,
 }
 impl Control {
     pub fn new(config: Config, state_path: PathBuf) -> io::Result<Self> {
@@ -105,15 +139,27 @@ impl Control {
             boot,
             fsm: SlotFsm::default(),
             untracked: None,
+            locked: None,
+            muted,
             routing: Arc::new(Routing::new(muted)),
             live: None,
+            notes: Vec::new(),
+            changes: 0,
         })
     }
     /// Report this telemetry in `status`.
     pub fn attach(&mut self, live: Arc<Live>) {
         self.live = Some(live);
     }
+    /// What happened since the last call, for the log.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
     pub fn feed(&mut self, line: &str, now: Instant) {
+        let line = Line {
+            text: line.into(),
+            new: true,
+        };
         self.observe(&[line], now);
     }
     /// Route according to what the slot log said. While it cannot be followed, close the
@@ -129,35 +175,96 @@ impl Control {
         })
     }
     /// Publish only the outcome of `lines`, never a slot that they already moved on from.
-    fn observe<S: AsRef<str>>(&mut self, lines: &[S], now: Instant) {
-        let (mut state, mut changed) = (self.fsm.state, false);
+    fn observe(&mut self, lines: &[Line], now: Instant) {
+        // Whether the slot changed while the route followed it, if only for a moment.
+        let mut interrupted = false;
         for line in lines {
-            self.fsm.feed(line.as_ref(), now);
-            changed |= self.fsm.state != state;
-            state = self.fsm.state;
+            if let Some(action) = chords::parse(&line.text) {
+                if line.new
+                    && let Err(e) = self.act(action, Origin::Keyboard)
+                {
+                    self.notes.push(format!("keyboard: {action:?} failed: {e}"));
+                }
+                continue;
+            }
+            let state = self.fsm.state;
+            self.fsm.feed(&line.text, now);
+            interrupted |= self.locked.is_none() && self.fsm.state != state;
         }
         if self.untracked.is_some() {
             self.fsm.lose_track();
-            changed |= self.fsm.state != state;
         }
-        if changed {
-            let s = self.routing.load();
-            self.publish(s.locked_slot, s.muted, true);
+        self.publish(interrupted);
+    }
+    /// Change the intended route. The caller publishes it, but a mute takes effect at once,
+    /// because saving it may take a while.
+    fn act(&mut self, action: Action, origin: Origin) -> Result<(), String> {
+        let before = (self.locked, self.muted);
+        let result = self.intend(action);
+        let by = origin.as_str();
+        if self.locked != before.0 {
+            let what = match self.locked {
+                Some(id) => format!("pinned to {}", self.slot_text(id)),
+                None => "following the keyboard".into(),
+            };
+            self.note_change(&format!("{what}, by {by}"));
+        }
+        if self.muted != before.1 {
+            let what = if self.muted { "muted" } else { "unmuted" };
+            self.note_change(&format!("{what}, by {by}"));
+        }
+        result
+    }
+    fn intend(&mut self, action: Action) -> Result<(), String> {
+        let muted = match action {
+            Action::Pin(id) => {
+                if !self.config.slots.contains_key(&id.to_string()) {
+                    return Err(format!("slot {id} is not in the config"));
+                }
+                self.locked = Some(id);
+                return Ok(());
+            }
+            Action::Follow => {
+                self.locked = None;
+                return Ok(());
+            }
+            Action::Mute => true,
+            Action::Unmute => false,
+            Action::ToggleMute => !self.muted,
+        };
+        if muted {
+            self.muted = true;
+            self.publish(false);
+        }
+        state::save(&self.state_path, &self.boot, muted).map_err(|e| e.to_string())?;
+        self.muted = muted;
+        Ok(())
+    }
+    fn note_change(&mut self, what: &str) {
+        self.changes += 1;
+        self.notes
+            .push(format!("microphone change {}: {what}", self.changes));
+    }
+    fn slot_text(&self, id: u8) -> String {
+        match self.config.slots.get(&id.to_string()) {
+            Some(slot) => format!("{} (slot {id})", slot.name),
+            None => format!("slot {id}"),
         }
     }
-    fn publish(&self, locked: Option<u8>, muted: bool, transition: bool) {
-        use SlotState::*;
+    /// `interrupted` ends the generation of a route that follows the slot, even if it leads
+    /// to the same slot again.
+    fn publish(&self, interrupted: bool) {
         let slot = match self.fsm.state {
-            Active(id) => Some(id),
+            SlotState::Active(id) => Some(id),
             _ => None,
         };
-        self.routing.publish(
-            slot,
-            locked,
-            muted,
-            matches!(self.fsm.state, Switching { .. } | Rebooting),
-            transition,
-        );
+        let follows = self.locked.is_none() && slot.is_some() && !self.muted;
+        // This microphone is heard whenever it is not muted, also without any target.
+        let local = self.config.privacy.local_mode == LocalMode::Always
+            && self.routing.load().muted != self.muted;
+        let interrupted = (interrupted && follows) || local;
+        self.routing
+            .publish(slot, self.locked, self.muted, interrupted);
     }
     pub fn status(&self) -> Value {
         use SlotState::*;
@@ -234,9 +341,8 @@ impl Control {
     }
     pub(crate) fn command(&mut self, line: &str) -> Result<Value, String> {
         let Command { cmd, target } = Command::parse(line.trim())?;
-        let s = self.routing.load();
-        match (cmd.as_str(), target) {
-            ("lock", Some(name)) => {
+        let action = match (cmd.as_str(), target) {
+            ("lock" | "pin", Some(name)) => {
                 let id = self
                     .config
                     .slots
@@ -244,24 +350,13 @@ impl Control {
                     .find(|(k, v)| **k == name || v.name == name)
                     .and_then(|(k, _)| k.parse().ok())
                     .ok_or("unknown slot")?;
-                self.publish(Some(id), s.muted, false);
+                Action::Pin(id)
             }
-            ("unlock", None) => self.publish(None, s.muted, false),
-            ("mute" | "unmute" | "toggle-mute", None) => {
-                let muted = match cmd.as_str() {
-                    "toggle-mute" => !s.muted,
-                    "mute" => true,
-                    _ => false,
-                };
-                if muted {
-                    self.publish(s.locked_slot, true, false);
-                }
-                state::save(&self.state_path, &self.boot, muted).map_err(|e| e.to_string())?;
-                if !muted {
-                    self.publish(s.locked_slot, false, false);
-                }
-            }
-            ("status", None) => {}
+            ("unlock" | "follow", None) => Action::Follow,
+            ("mute", None) => Action::Mute,
+            ("unmute", None) => Action::Unmute,
+            ("toggle-mute", None) => Action::ToggleMute,
+            ("status", None) => return Ok(self.status()),
             ("diag", None) => {
                 let mut status = self.status();
                 let live = self.live.as_ref();
@@ -269,7 +364,9 @@ impl Control {
                 return Ok(status);
             }
             _ => return Err("unknown command or invalid arguments".into()),
-        }
+        };
+        self.act(action, Origin::Control)?;
+        self.publish(false);
         Ok(self.status())
     }
     pub fn serve_one(&mut self, server: &UnixListener) -> io::Result<()> {
@@ -289,10 +386,17 @@ fn exchange(
     let reply = result.unwrap_or_else(|error| json!({"error":error}));
     writeln!(client, "{reply}")
 }
-/// Answer one connection. The lock is held only to run the command, so that a slow client
-/// delays neither others nor slot switches.
-pub fn answer(control: &Mutex<Control>, client: UnixStream) -> io::Result<()> {
-    exchange(client, |line| crate::transport::lock(control).command(line))
+/// Answer one connection. The lock is held only to run the command, so that neither a slow
+/// client nor the log delays others or slot switches.
+pub fn answer(control: &Mutex<Control>, client: UnixStream, log: &Log) -> io::Result<()> {
+    exchange(client, |line| {
+        let (reply, notes) = {
+            let mut control = lock(control);
+            (control.command(line), control.take_notes())
+        };
+        notes.iter().for_each(|note| log(note));
+        reply
+    })
 }
 
 /// A line with the counters that are not zero, if there are any.

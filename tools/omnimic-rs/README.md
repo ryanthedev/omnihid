@@ -52,6 +52,33 @@ If anything is wrong, `omnimic rollback-v1` returns to v1.
 
 `omnimic run` and `omnimic sink` are started by launchd and by the router.
 
+## Pinned microphone
+
+`omnimic lock ska` sends the microphone to `ska` until `omnimic unlock`, wherever the keyboard
+and mouse are. While the route is pinned, a slot switch, a restart of the board and a missing
+serial log do not interrupt the audio. Without a pin the route follows OmniHID, and is silent
+while the board switches or restarts.
+
+The keyboard can do the same. The firmware prints a line in the serial log for each chord:
+
+| Chord | Line | Same as |
+| --- | --- | --- |
+| `LAlt+Shift+1` to `4` | `OMNIMIC cmd=pin slot=N` (`N` is `0` to `3`) | `omnimic lock N` |
+| `LAlt+Shift+0` | `OMNIMIC cmd=follow` | `omnimic unlock` |
+| `LAlt+Shift+M` | `OMNIMIC cmd=mute-toggle` | `omnimic toggle-mute` |
+
+A slot that is not in the config is refused, and the route stays. Pinning the slot without a
+remote selects the Studio's own microphone. The router's log has every change, and whether the
+keyboard or a command made it.
+
+- **A pin ends when the router restarts.** This is deliberate, so that a forgotten pin does not
+  last. Mute is kept, see `privacy.reboot_mute_policy`.
+- **Old chords are not repeated.** The router ignores those that are already in the log when it
+  opens it. That includes one pressed in the instant in which a new log file starts: press it
+  again.
+- Mute silences a pinned route too, and moving the pin silences the old Mac before the new one
+  is heard.
+
 ## Deploy
 
 `deploy` builds a release when it runs from this workspace, and otherwise ships itself. On

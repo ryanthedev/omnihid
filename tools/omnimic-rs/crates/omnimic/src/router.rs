@@ -580,10 +580,12 @@ impl Router {
             router.spawn("slot-log".into(), move || {
                 while !stop.load(Ordering::Relaxed) {
                     let followed = tail.follow();
-                    let message = lock(&control).follow(followed, Instant::now());
-                    if let Some(message) = message {
-                        log(&message);
-                    }
+                    let (message, notes) = {
+                        let mut control = lock(&control);
+                        let message = control.follow(followed, Instant::now());
+                        (message, control.take_notes())
+                    };
+                    message.iter().chain(&notes).for_each(|line| log(line));
                     thread::sleep(LOG_POLL);
                 }
             })?;
@@ -603,9 +605,9 @@ impl Router {
                             continue;
                         }
                     };
-                    let control = Arc::clone(&control);
+                    let (control, log) = (Arc::clone(&control), Arc::clone(&log));
                     // A client that hangs up early only loses its own reply.
-                    thread::spawn(move || answer(&control, client));
+                    thread::spawn(move || answer(&control, client, &log));
                 }
             })?;
         }
@@ -1715,7 +1717,7 @@ mod tests {
         let (mut io, mut dsp, routing, consumers) = dsp();
         let clock = FakeClock::default();
         clock.advance_ns(1000 * MS);
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         dsp.step(&clock);
         let remote = Arc::clone(&dsp.outputs[0].remote);
         let mut capture = |frames| {
@@ -1741,7 +1743,7 @@ mod tests {
         let (_io, mut dsp, routing, _consumers) = dsp();
         let clock = FakeClock::default();
         clock.advance_ns(1000 * MS);
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         let losses = Arc::clone(&dsp.outputs[0].remote.losses);
         let lines = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&lines);
@@ -1790,7 +1792,7 @@ mod tests {
         let mut feed = |level, host_ns| feed(&mut io, level, host_ns);
         let clock = FakeClock::default();
         clock.advance_ns(1000 * MS);
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         dsp.step(&clock);
         clock.advance_ns(10 * MS);
         feed(0.5, 1000 * MS);
@@ -1802,7 +1804,7 @@ mod tests {
 
         // The route moves at 1010 ms, and the DSP thread notices at once. The callback for
         // the 10 ms before that runs only now.
-        routing.publish(Some(2), None, false, false, true);
+        routing.publish(Some(2), None, false, true);
         dsp.step(&clock);
         feed(0.5, 1000 * MS);
         clock.advance_ns(10 * MS);
@@ -1833,7 +1835,7 @@ mod tests {
             let (mut io, mut dsp, routing, mut consumers) = dsp();
             let clock = FakeClock::default();
             clock.advance_ns(1000 * MS);
-            routing.publish(Some(0), None, false, false, true);
+            routing.publish(Some(0), None, false, true);
             dsp.step(&clock);
             clock.advance_ns(10 * MS);
             feed(&mut io, 0.5, 1000 * MS);
@@ -1894,21 +1896,21 @@ mod tests {
     fn local_mode_gating_rules() {
         let routing = Routing::new(false);
         // Active on local slot 1.
-        routing.publish(Some(1), None, false, false, true);
+        routing.publish(Some(1), None, false, true);
         let on_local = routing.load();
         assert!(local_is_active(LocalMode::Follow, Some(1), on_local));
         assert!(local_is_active(LocalMode::Always, Some(1), on_local));
         assert!(!local_is_active(LocalMode::Off, Some(1), on_local));
 
         // Active on remote slot 0.
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         let on_remote = routing.load();
         assert!(!local_is_active(LocalMode::Follow, Some(1), on_remote));
         assert!(local_is_active(LocalMode::Always, Some(1), on_remote));
         assert!(!local_is_active(LocalMode::Off, Some(1), on_remote));
 
         // Muted -> inactive in all modes.
-        routing.publish(Some(1), None, true, false, false);
+        routing.publish(Some(1), None, true, false);
         let muted = routing.load();
         assert!(!local_is_active(LocalMode::Follow, Some(1), muted));
         assert!(!local_is_active(LocalMode::Always, Some(1), muted));
@@ -1920,7 +1922,7 @@ mod tests {
         let (mut writer, reader) = omnimic_ring::heap_ring_for_test(7);
         let (mut prod, mut cons) = RingBuffer::new(RING);
         let routing = Routing::new(false);
-        routing.publish(Some(1), None, false, false, true);
+        routing.publish(Some(1), None, false, true);
         let route = routing.load();
         let mut core = LocalPumpCore::new(LocalMode::Follow, Some(1), 0);
         let handoff = LocalHandoff::new(true);
@@ -1951,7 +1953,7 @@ mod tests {
         assert!(samples >= LOCAL_BLOCK as u64 && power > 0.0);
 
         // Mute -> immediately sets active = false and bumps fence_pos + fence.
-        routing.publish(Some(1), None, true, false, false);
+        routing.publish(Some(1), None, true, false);
         let muted = routing.load();
         assert!(!core.step(
             &mut cons,
@@ -1986,7 +1988,7 @@ mod tests {
 
         // 1. Remote -> Local: remote recently sent audio at t=1000 and has not confirmed silence.
         remote.record_audio_for_test(1_000);
-        routing.publish(Some(1), None, false, false, true);
+        routing.publish(Some(1), None, false, true);
         let to_local = routing.load();
         prod.push(LocalFrame {
             route_gen: to_local.route_gen,
@@ -2031,7 +2033,7 @@ mod tests {
 
         // 2. Local -> Remote: route moves back to remote slot 0.
         // Before LocalPumpCore steps to fence the new generation, remote MUST wait.
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         let to_remote = routing.load();
         assert!(!handoff.silenced(to_remote.route_gen, 1_050 + SILENCE_LEASE_MS - 1));
         // Lease expiry (300 ms) releases the remote even if local were stuck.
@@ -2054,7 +2056,7 @@ mod tests {
 
         // 3. Remote -> Local lease expiry without ack:
         remote.record_audio_for_test(2_000);
-        routing.publish(Some(1), None, false, false, true);
+        routing.publish(Some(1), None, false, true);
         let to_local_2 = routing.load();
         assert!(!core.step(
             &mut cons,
@@ -2091,7 +2093,7 @@ mod tests {
         let handoff = LocalHandoff::new(true);
 
         // Activate local on slot 1 and play audio.
-        routing.publish(Some(1), None, false, false, true);
+        routing.publish(Some(1), None, false, true);
         let gen1 = routing.load();
         let mut core = LocalPumpCore::new(LocalMode::Follow, Some(1), 0);
         for _ in 0..2 {
@@ -2142,7 +2144,7 @@ mod tests {
         assert_eq!(reader2.fence(), (gen1.route_gen, true));
 
         // Route switches to remote slot 0: remote MUST wait until local fences the new gen.
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         let to_remote = routing.load();
         assert!(
             !handoff.silenced(to_remote.route_gen, 2_000 + SILENCE_LEASE_MS - 1),
@@ -2173,7 +2175,7 @@ mod tests {
         let handoff = LocalHandoff::new(true);
 
         // Prime local on slot 1.
-        routing.publish(Some(1), None, false, false, true);
+        routing.publish(Some(1), None, false, true);
         let snap = routing.load();
         let mut core = LocalPumpCore::new(LocalMode::Follow, Some(1), 0);
         for _ in 0..2 {
@@ -2187,7 +2189,7 @@ mod tests {
 
         // Simulate a concurrent route change to remote slot 0 occurring between loading `snap`
         // and committing samples into the ring after `note_audio`.
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         let newer = routing.load();
         assert!(newer.route_gen > snap.route_gen);
 
@@ -2438,7 +2440,7 @@ mod tests {
     fn dfn3_burst_drains_without_missed_deadlines() {
         let (mut io, reader, shared) = capture_channel();
         let routing = Arc::new(Routing::new(false));
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         let (ring, mut consumer) = RingBuffer::new(RING);
         let (waker, _wakeup) = waker().unwrap();
         let dsp_cfg = DspConfig {
@@ -2510,7 +2512,7 @@ mod tests {
     fn dfn3_burst_pacing_allows_8ms_completion_and_advances_on_10ms_stall() {
         let (mut io, reader, shared) = capture_channel();
         let routing = Arc::new(Routing::new(false));
-        routing.publish(Some(0), None, false, false, true);
+        routing.publish(Some(0), None, false, true);
         let (ring, mut consumer) = RingBuffer::new(RING);
         let (waker, _wakeup) = waker().unwrap();
         let dsp_cfg = DspConfig {

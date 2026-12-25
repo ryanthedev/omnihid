@@ -33,7 +33,7 @@ fn after<'a>(line: &'a str, prefix: &str) -> Option<(u8, &'a str)> {
 }
 impl SlotFsm {
     /// The active slot may have changed unseen. A switch or reboot in progress stays in
-    /// progress, which also keeps a locked route silent.
+    /// progress.
     pub fn lose_track(&mut self) {
         if let SlotState::Active(_) = self.state {
             self.state = SlotState::Unknown;

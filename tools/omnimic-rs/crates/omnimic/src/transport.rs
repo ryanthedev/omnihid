@@ -1352,7 +1352,7 @@ mod tests {
             .unwrap(),
         );
         let shared = transport(vec![]);
-        shared.routing.publish(Some(0), None, false, false, true);
+        shared.routing.publish(Some(0), None, false, true);
         let (wishes, start) = (Wishes::default(), now_ns() - 1_000_000_000);
         let mut media = Media::new(
             &shared,

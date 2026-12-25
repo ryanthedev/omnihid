@@ -1,4 +1,11 @@
-use crate::{config::*, control::*, log_tail::LogTail, logger::Logger, slot_fsm::*, state::*};
+use crate::{
+    config::*,
+    control::*,
+    log_tail::{Line, LogTail},
+    logger::Logger,
+    slot_fsm::*,
+    state::*,
+};
 use std::{
     fs,
     io::Write,
@@ -152,18 +159,26 @@ fn tail() {
     let d = tempdir().unwrap();
     let path = d.path().join("latest");
     let mut tail = LogTail::new(path.clone());
+    let line = |text: &str, new| Line {
+        text: text.into(),
+        new,
+    };
     assert!(tail.poll().unwrap().is_empty());
     let old = d.path().join("old");
     let mut writer = fs::File::create(&old).unwrap();
     symlink(old, &path).unwrap();
     write!(writer, "a\nb").unwrap();
-    assert_eq!(tail.poll().unwrap(), ["a"]);
+    assert_eq!(tail.poll().unwrap(), [line("a", false)]);
     fs::remove_file(&path).unwrap();
-    writeln!(writer, "c").unwrap();
+    writeln!(writer, "c\nd").unwrap();
     fs::write(&path, "long line\npartial").unwrap();
-    assert_eq!(tail.poll().unwrap(), ["bc", "long line"]);
+    assert_eq!(
+        tail.poll().unwrap(),
+        // The first was begun before the file was opened.
+        [line("bc", false), line("d", true), line("long line", false)]
+    );
     fs::write(&path, "x\n").unwrap();
-    assert_eq!(tail.poll().unwrap(), ["x"]);
+    assert_eq!(tail.poll().unwrap(), [line("x", false)]);
 }
 #[test]
 fn losing_the_slot_log_closes_the_route_until_the_slot_is_seen() {
@@ -212,27 +227,26 @@ fn losing_the_slot_log_closes_the_route_until_the_slot_is_seen() {
     assert_eq!(follow(&mut control).1.effective_target, Some(2));
     assert!(control.status()["slot_log_error"].is_null());
 
-    // An error, during a switch and with a lock: the route must not open early.
+    // An error during a switch: the automatic route must not open early.
     append(&path, "switching slot 2 -> 0");
-    control.command("lock ska").unwrap();
     assert_eq!(follow(&mut control).1.effective_target, None);
     fs::rename(&dir, d.path().join("moved")).unwrap();
     fs::write(&dir, "").unwrap();
     let (message, failed) = follow(&mut control);
     assert!(message.unwrap().contains("Not a directory"));
     assert_eq!(failed.effective_target, None);
+    // An explicit lock does not depend on the slot, so it opens now, and outlives the log.
+    control.command("lock ska").unwrap();
+    let locked = control.routing.load();
+    assert_eq!(locked.effective_target, Some(0));
     fs::remove_file(&dir).unwrap();
     fs::rename(d.path().join("moved"), &dir).unwrap();
     append(&path, "slot 0 switch complete");
-    assert_eq!(follow(&mut control).1.effective_target, Some(0));
-
-    // An explicit lock does not depend on the slot, so it outlives the log.
+    assert_eq!(follow(&mut control).1.route_gen, locked.route_gen);
     fs::remove_file(&path).unwrap();
-    let locked = follow(&mut control).1;
-    assert_eq!(
-        (locked.observed_slot, locked.effective_target),
-        (None, Some(0))
-    );
+    let lost = follow(&mut control).1;
+    assert_eq!((lost.observed_slot, lost.effective_target), (None, Some(0)));
+    assert_eq!(lost.route_gen, locked.route_gen);
     control.command("unlock").unwrap();
     assert_eq!(control.routing.load().effective_target, None);
 }
@@ -416,8 +430,17 @@ fn strict_slot_map() {
     let config:Config=serde_json::from_str(r#"{"slots":{"3":{"name":"_a-B9","host":"user@host-1"}},"dsp":{"gain_db":18,"hpf_hz":300,"limiter_ceiling_dbfs":-0.1}}"#).unwrap();
     assert_eq!(config.slots["3"].ssh.as_deref(), Some("user@host-1"));
 }
+/// A `Control` that has learned `line` from the slot log.
+fn control_at(dir: &tempfile::TempDir, line: &str) -> Control {
+    let mut control = Control::new(Config::default(), dir.path().join("state.json")).unwrap();
+    control.feed(line, Instant::now());
+    control
+}
+/// Until now a locked route fell silent whenever the board switched or restarted. That was
+/// wrong for its purpose: the owner locks it to go on talking on one Mac while the keyboard
+/// works on another, so nothing that the board does may be heard on it.
 #[test]
-fn locked_route_silences_during_switch_and_reset() {
+fn locked_route_ignores_switch_and_reset() {
     let dir = tempdir().unwrap();
     let mut control = Control::new(Config::default(), dir.path().join("state.json")).unwrap();
     let t = Instant::now();
@@ -426,23 +449,22 @@ fn locked_route_silences_during_switch_and_reset() {
     assert_eq!(control.routing.load().route_gen, 1);
     control.feed("booting into slot 1", t);
     control.command(r#"{"cmd":"lock","target":2}"#).unwrap();
-    for (line, generation, target) in [
-        ("BLE connected=1 slot=1", 3, Some(2)),
-        ("switching slot 1 -> 0", 4, None),
-        ("advertising as 'OmniHID 1' (slot 0)", 4, None),
-        ("slot 0 switch complete", 5, Some(2)),
-        ("rst:0x1", 6, None),
-        ("BLE connected=1 slot=2", 6, None),
+    for (line, observed) in [
+        ("BLE connected=1 slot=1", Some(1)),
+        ("switching slot 1 -> 0", None),
+        ("advertising as 'OmniHID 1' (slot 0)", None),
+        ("slot 0 switch complete", Some(0)),
+        ("rst:0x1", None),
+        ("BLE connected=1 slot=2", None),
         (
             "BLE HID adapter initialized (single-connection, slot 0)",
-            7,
-            Some(2),
+            Some(0),
         ),
     ] {
         control.feed(line, t);
-        let snapshot = control.routing.load();
-        assert_eq!(snapshot.route_gen, generation);
-        assert_eq!(snapshot.effective_target, target);
+        let route = control.routing.load();
+        assert_eq!((route.route_gen, route.observed_slot), (3, observed));
+        assert_eq!(route.effective_target, Some(2), "{line}");
     }
     control.command("mute").unwrap();
     assert_eq!(control.routing.load().effective_target, None);
@@ -452,6 +474,295 @@ fn locked_route_silences_during_switch_and_reset() {
             .routing
             .load()
             .muted
+    );
+}
+#[test]
+fn an_unlocked_route_is_silent_while_switching() {
+    let dir = tempdir().unwrap();
+    let mut control = control_at(&dir, "booting into slot 1");
+    for (line, generation, target) in [
+        ("switching slot 1 -> 0", 3, None),
+        ("slot 0 switch complete", 4, Some(0)),
+        ("rst:0x1", 5, None),
+        ("booting into slot 0", 6, Some(0)),
+    ] {
+        control.feed(line, Instant::now());
+        let route = control.routing.load();
+        assert_eq!(
+            (route.route_gen, route.effective_target),
+            (generation, target)
+        );
+    }
+}
+#[test]
+fn the_generation_changes_only_with_what_is_heard() {
+    let dir = tempdir().unwrap();
+    let mut control = control_at(&dir, "booting into slot 1");
+    let t = Instant::now();
+    let mut generation = control.routing.load().route_gen;
+    // The step, whether it changes what is heard, and who is heard then.
+    for (step, heard, target) in [
+        ("lock mac", false, Some(1)),
+        ("unlock", false, Some(1)),
+        ("lock 1", false, Some(1)),
+        ("> switching slot 1 -> 0", false, Some(1)),
+        ("unlock", true, None),
+        ("lock vana", true, Some(2)),
+        ("> slot 0 switch complete", false, Some(2)),
+        ("unlock", true, Some(0)),
+        ("> rst:0x1", true, None),
+        // Nobody hears anything until the slot is known again.
+        ("mute", false, None),
+        ("unmute", false, None),
+        ("> booting into slot 0", true, Some(0)),
+        ("mute", true, None),
+        ("lock vana", false, None),
+        ("mute", false, None),
+        ("unmute", true, Some(2)),
+    ] {
+        match step.strip_prefix("> ") {
+            Some(line) => control.feed(line, t),
+            None => drop(control.command(step).unwrap()),
+        }
+        let route = control.routing.load();
+        generation += u32::from(heard);
+        assert_eq!(
+            (route.route_gen, route.effective_target),
+            (generation, target),
+            "{step}"
+        );
+    }
+}
+/// With `always`, the Studio's own microphone is heard whenever it is not muted.
+#[test]
+fn a_mute_always_ends_the_generation_of_an_always_open_local_microphone() {
+    let dir = tempdir().unwrap();
+    let mut config = Config::default();
+    config.privacy.local_mode = LocalMode::Always;
+    let mut control = Control::new(config, dir.path().join("state.json")).unwrap();
+    for (command, generation) in [("mute", 2), ("mute", 2), ("unmute", 3)] {
+        control.command(command).unwrap();
+        assert_eq!(control.routing.load().route_gen, generation);
+    }
+}
+
+/// A slot log that is followed as the router does it.
+struct Desk {
+    dir: tempfile::TempDir,
+    tail: LogTail,
+    control: Control,
+}
+impl Desk {
+    /// Start the router on a log that already says `old`.
+    fn new(old: &str) -> Self {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("latest"), old).unwrap();
+        let mut desk = Self {
+            tail: LogTail::new(dir.path().join("latest")),
+            control: Control::new(Config::default(), dir.path().join("state.json")).unwrap(),
+            dir,
+        };
+        desk.follow();
+        desk
+    }
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("latest")
+    }
+    fn follow(&mut self) -> Snapshot {
+        self.control.follow(self.tail.follow(), Instant::now());
+        self.control.routing.load()
+    }
+    /// Append to the log, and look at it once.
+    fn says(&mut self, text: &str) -> Snapshot {
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .open(self.path())
+            .unwrap();
+        log.write_all(text.as_bytes()).unwrap();
+        self.follow()
+    }
+}
+#[test]
+fn chords_do_what_the_commands_do() {
+    let mut desk = Desk::new("booting into slot 0\n");
+    let state = |desk: &Desk| {
+        let r = desk.control.routing.load();
+        (r.locked_slot, r.muted, r.effective_target)
+    };
+    for (line, expected) in [
+        // As serial_log.py writes them, and as the firmware prints them.
+        (
+            "21:07:33.120  I (12345) omnihid: OMNIMIC cmd=pin slot=2\n",
+            (Some(2), false, Some(2)),
+        ),
+        (
+            "I (12346) omnihid: OMNIMIC cmd=follow\n",
+            (None, false, Some(0)),
+        ),
+        // The Studio's own slot has no remote, and is like any other.
+        ("OMNIMIC cmd=pin slot=1\n", (Some(1), false, Some(1))),
+        ("OMNIMIC cmd=mute-toggle\r\n", (Some(1), true, None)),
+    ] {
+        desk.says(line);
+        assert_eq!(state(&desk), expected, "{line}");
+    }
+    let boot = boot_id().unwrap();
+    let saved = desk.dir.path().join("state.json");
+    assert!(restore(&saved, &boot, RebootMutePolicy::Reset).unwrap());
+    desk.says("OMNIMIC cmd=mute-toggle\n");
+    assert!(!restore(&saved, &boot, RebootMutePolicy::Reset).unwrap());
+    // Slot 3 is not in the config.
+    let before = desk.control.routing.load();
+    assert_eq!(desk.says("OMNIMIC cmd=pin slot=3\n"), before);
+    let vana = "microphone change 1: pinned to vana (slot 2), by keyboard";
+    let notes = desk.control.take_notes();
+    assert_eq!(notes[0], vana);
+    assert_eq!(
+        notes[1],
+        "microphone change 2: following the keyboard, by keyboard"
+    );
+    assert_eq!(notes[3], "microphone change 4: muted, by keyboard");
+    assert!(
+        notes[5].contains("slot 3 is not in the config"),
+        "{notes:?}"
+    );
+    assert_eq!(notes.len(), 6);
+    // Only changes are logged, and each has its own number.
+    for command in ["mute", "mute", "pin mac", "unmute", "mute", "status"] {
+        desk.control.command(command).unwrap();
+    }
+    let notes = desk.control.take_notes();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert_eq!(notes[2], "microphone change 8: muted, by control");
+}
+#[test]
+fn malformed_chords_are_ignored() {
+    let mut desk = Desk::new("booting into slot 0\n");
+    let before = desk.control.routing.load();
+    for line in [
+        "OMNIMIC cmd=pin",
+        "OMNIMIC cmd=pin slot=",
+        "OMNIMIC cmd=pin slot=4",
+        "OMNIMIC cmd=pin slot=-1",
+        "OMNIMIC cmd=pin slot=22",
+        "OMNIMIC cmd=pin slot=2 ",
+        "OMNIMIC cmd=pin slot=2 slot=1",
+        "OMNIMIC cmd=pin  slot=2",
+        "OMNIMIC cmd=pin slot=vana",
+        "OMNIMIC cmd=follow slot=2",
+        "OMNIMIC cmd=mute",
+        "OMNIMIC cmd=mute-toggled",
+        "omnimic cmd=mute-toggle",
+        " OMNIMIC cmd=mute-toggle",
+        "XOMNIMIC cmd=mute-toggle",
+        "=== MARK  OMNIMIC cmd=mute-toggle ===",
+        "21:07:33.120  === MARK  OMNIMIC cmd=mute-toggle",
+        "I (12345) omnihid: said OMNIMIC cmd=mute-toggle",
+        "I (12345) : OMNIMIC cmd=mute-toggle",
+        "I () omnihid: OMNIMIC cmd=mute-toggle",
+        "I (12x45) omnihid: OMNIMIC cmd=mute-toggle",
+        "X (12345) omnihid: OMNIMIC cmd=mute-toggle",
+        "I (12345) omnihid:OMNIMIC cmd=mute-toggle",
+        "I (1) a: I (2) b: OMNIMIC cmd=mute-toggle",
+        "21:07:33  OMNIMIC cmd=mute-toggle",
+        "2é:07:33.120  OMNIMIC cmd=mute-toggle",
+    ] {
+        assert_eq!(desk.says(&format!("{line}\n")), before, "{line}");
+    }
+}
+#[test]
+fn old_chords_are_not_replayed() {
+    let chords = "OMNIMIC cmd=pin slot=2\nOMNIMIC cmd=mute-toggle\n";
+    let unpinned = |r: Snapshot, slot| {
+        assert_eq!(
+            (r.locked_slot, r.muted, r.effective_target),
+            (None, false, Some(slot))
+        );
+    };
+    // On start, also with the last line cut off in the middle.
+    let mut desk = Desk::new(&format!("{chords}booting into slot 1\nOMNIMIC cmd=pin"));
+    unpinned(desk.follow(), 1);
+    unpinned(desk.says(" slot=2\n"), 1);
+
+    // In a new file, while the end of the rotated one is not old.
+    let rotated = desk.dir.path().join("rotated");
+    fs::rename(desk.path(), &rotated).unwrap();
+    let mut old = fs::OpenOptions::new().append(true).open(&rotated).unwrap();
+    old.write_all(b"OMNIMIC cmd=pin slot=0\n").unwrap();
+    fs::write(desk.path(), "OMNIMIC cmd=follow\nslot 2 switch complete\n").unwrap();
+    let route = desk.follow();
+    assert_eq!((route.locked_slot, route.observed_slot), (Some(0), Some(2)));
+    unpinned(desk.says("OMNIMIC cmd=follow\n"), 2);
+
+    // In a file that was missing for a while, or was written anew in place.
+    fs::remove_file(desk.path()).unwrap();
+    desk.follow();
+    fs::write(desk.path(), format!("{chords}slot 0 switch complete\n")).unwrap();
+    unpinned(desk.follow(), 0);
+    fs::write(desk.path(), format!("{chords}slot 1 switch complete\n")).unwrap();
+    unpinned(desk.follow(), 1);
+    assert_eq!(desk.says(chords).locked_slot, Some(2));
+}
+#[test]
+fn chords_and_slots_in_one_poll_apply_in_order() {
+    let switch = "switching slot 0 -> 1\nslot 1 switch complete\n";
+    let there_and_back = "switching slot 0 -> 1\nswitching slot 1 -> 0\nslot 0 switch complete\n";
+    for (lines, bumps, locked, target) in [
+        (
+            format!("OMNIMIC cmd=pin slot=0\n{switch}"),
+            0,
+            Some(0),
+            Some(0),
+        ),
+        (
+            format!("{switch}OMNIMIC cmd=pin slot=0\n"),
+            0,
+            Some(0),
+            Some(0),
+        ),
+        (
+            format!("OMNIMIC cmd=pin slot=2\n{switch}OMNIMIC cmd=follow\n"),
+            1,
+            None,
+            Some(1),
+        ),
+        (
+            format!("OMNIMIC cmd=pin slot=0\n{there_and_back}OMNIMIC cmd=follow\n"),
+            0,
+            None,
+            Some(0),
+        ),
+        (there_and_back.to_owned(), 1, None, Some(0)),
+        (
+            "OMNIMIC cmd=pin slot=2\nOMNIMIC cmd=pin slot=3\n".into(),
+            1,
+            Some(2),
+            Some(2),
+        ),
+        (
+            "OMNIMIC cmd=pin slot=2\nswitching slot 0 -> 1\nOMNIMIC cmd=follow\n".into(),
+            1,
+            None,
+            None,
+        ),
+    ] {
+        let mut desk = Desk::new("booting into slot 0\n");
+        let before = desk.control.routing.load().route_gen;
+        let route = desk.says(&lines);
+        assert_eq!(route.route_gen, before + bumps, "{lines}");
+        assert_eq!(
+            (route.locked_slot, route.effective_target),
+            (locked, target),
+            "{lines}"
+        );
+    }
+    // The slot that is left behind in the same poll never opens, not even on unmuting.
+    let mut desk = Desk::new("booting into slot 0\n");
+    let muted = desk.says("OMNIMIC cmd=mute-toggle\n");
+    let route = desk.says(&format!("OMNIMIC cmd=mute-toggle\n{switch}"));
+    assert_eq!(
+        (route.route_gen, route.effective_target),
+        (muted.route_gen + 1, Some(1))
     );
 }
 #[test]

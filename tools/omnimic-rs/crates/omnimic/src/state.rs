@@ -35,14 +35,15 @@ impl Routing {
             effective_target: slot(7),
         }
     }
-    /// The control loop is the sole writer. Suppress even locked routes during resets.
+    /// The control loop is the sole writer. A locked route does not depend on `observed`,
+    /// which is `None` while the slot is unknown. Only a new target starts a generation, so
+    /// that nothing else interrupts the audio, or `interrupted`, if it must not go on.
     pub(crate) fn publish(
         &self,
         observed: Option<u8>,
         locked: Option<u8>,
         muted: bool,
-        silent: bool,
-        transition: bool,
+        interrupted: bool,
     ) {
         let encode = |s: Option<u8>| {
             s.map_or(0, |n| {
@@ -50,24 +51,21 @@ impl Routing {
                 u64::from(n) + 1
             })
         };
-        let target = if muted || silent {
-            None
-        } else {
-            locked.or(observed)
-        };
+        let target = if muted { None } else { locked.or(observed) };
         let bits = u64::from(muted)
             | (encode(observed) << 1)
             | (encode(locked) << 4)
             | (encode(target) << 7);
-        let old = self.0.load(Ordering::Relaxed);
-        if transition || old & 0xffff_ffff != bits {
-            let generation = u32::try_from(old >> 32)
-                .unwrap()
+        let old = self.load();
+        let generation = if interrupted || old.effective_target != target {
+            old.route_gen
                 .checked_add(1)
-                .expect("route generation exhausted");
-            self.0
-                .store((u64::from(generation) << 32) | bits, Ordering::SeqCst);
-        }
+                .expect("route generation exhausted")
+        } else {
+            old.route_gen
+        };
+        self.0
+            .store((u64::from(generation) << 32) | bits, Ordering::SeqCst);
     }
 }
 fn valid_boot_id(id: &str) -> bool {
