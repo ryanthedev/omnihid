@@ -65,15 +65,20 @@ const TONE_PEAK: f64 = 0.25;
 /// Local shm pump block size: 5 ms at 48 kHz.
 const LOCAL_BLOCK: usize = 240;
 const LOCAL_PERIOD_NS: u64 = 5_000_000;
-/// Target FIFO depth for Studio's local Resampler (12.5 ms, within 10-15 ms).
-const LOCAL_TARGET_SAMPLES: usize = 600;
+/// Average depth of the Studio's local FIFO, 19.5 ms, that drift correction aims at. Blocks do
+/// not come every 10 ms: the microphone delivers 512 samples at a time, so a block is up to
+/// 10 ms later than another one, besides the DSP thread's poll and up to 4 ms of scheduling.
+/// A microphone that is 50 ppm slow keeps the depth 100 samples below this. The tests simulate
+/// all that, and 0.5 ms less is not enough.
+const LOCAL_TARGET_SAMPLES: usize = 936;
 /// What the FIFO holds at least when it starts to play, made up with silence. Drift correction
-/// needs about a minute to raise a low level, and until then any jitter would empty the FIFO.
-/// In the steady state a block brings the level to the target plus half of `LOCAL_BLOCK`. The
-/// other half is for a first block that was more punctual than those after it.
-const LOCAL_START_SAMPLES: usize = LOCAL_TARGET_SAMPLES + LOCAL_BLOCK;
+/// needs minutes to raise a low level. The first block may be the most punctual one, and then the
+/// second comes up to 25 ms after it: that is five of `LOCAL_BLOCK`, and 1 ms to spare.
+const LOCAL_START_SAMPLES: usize = 5 * LOCAL_BLOCK + 48;
 const LOCAL_FIFO_CAP: usize = 4096;
-const LOCAL_MAX_FILL: usize = 1920;
+/// Above this, 45 ms, audio is cut. When the first block was the latest one and two follow at
+/// once, the FIFO holds 41 ms.
+const LOCAL_MAX_FILL: usize = 2160;
 /// Fixed-capacity capture-timestamp FIFO (supports >= 10 hops / 100 ms, zero-alloc).
 const TIMESTAMP_FIFO_CAP: usize = 16;
 /// Lock-free DSP step duration ring size.
@@ -1076,7 +1081,7 @@ enum LocalPhase {
     Active,
 }
 
-/// Zero-alloc local f32 -> Resampler (10-15 ms target fill) -> RingWriter pump core.
+/// Zero-alloc local f32 -> Resampler (19.5 ms target fill) -> RingWriter pump core.
 /// Bridges PodMic USB crystal drift against `mach_absolute_time()` without a jitter buffer
 /// or i16 quantization, participating in the same silence-ack + 300 ms lease handoff
 /// protocol as remote transports.
@@ -1662,6 +1667,7 @@ mod tests {
         backend::FakeClock,
         capture::{BufferRef, CaptureIo},
     };
+    use crate::mic_pattern::{Blocks, CALLBACK, Timing};
 
     #[test]
     fn tone_is_calibrated_and_paced() {
@@ -1954,8 +1960,9 @@ mod tests {
         let handoff = LocalHandoff::new(true);
         let energy = LocalEnergy::default();
 
-        // Push two f32 frames and step: audio should flow through Resampler into RingWriter.
-        for _ in 0..2 {
+        // Push enough f32 frames that no silence comes first, and step: audio should flow
+        // through Resampler into RingWriter.
+        for _ in 0..LOCAL_START_SAMPLES.div_ceil(BLOCK) {
             prod.push(LocalFrame {
                 route_gen: route.route_gen,
                 samples: [0.25_f32; BLOCK],
@@ -2239,8 +2246,8 @@ mod tests {
         assert_eq!(writer.write_pos(), pos_before);
     }
 
-    /// The Studio's own microphone with 10 ms blocks that arrive up to `jitter_us` late, and
-    /// a pump that steps every 5 ms.
+    /// The Studio's own microphone with the blocks of [`Blocks`], and a pump that steps every
+    /// 5 ms.
     struct LocalBench {
         core: LocalPumpCore,
         writer: RingWriter,
@@ -2249,18 +2256,19 @@ mod tests {
         routing: Routing,
         handoff: LocalHandoff,
         energy: LocalEnergy,
-        random: u64,
-        jitter_us: u64,
         /// Of the pump's steps.
         now_us: u64,
-        /// The next block, when it arrives, and the route on which it was recorded.
-        block: u64,
+        blocks: Blocks,
+        /// When the next block arrives, and the route on which it was recorded.
         arrival_us: u64,
         recorded: Snapshot,
         /// Blocks do not arrive at all.
         lost: bool,
         amplitude: f32,
     }
+    /// How much slower than the Studio's clock a microphone's may be. Usual crystals are good to
+    /// 50 ppm.
+    const SLOW_PPM: u64 = 50;
     /// How a stretch of `LocalBench` went.
     #[derive(Default)]
     struct Stretch {
@@ -2281,7 +2289,8 @@ mod tests {
     impl LocalBench {
         const LOCAL: Option<u8> = Some(1);
         const REMOTE: Option<u8> = Some(0);
-        fn new(phase_us: u64, jitter_us: u64) -> Self {
+        /// `phase_us` is when the pump first steps.
+        fn new(phase_us: u64, timing: Timing) -> Self {
             let (producer, consumer) = RingBuffer::new(RING);
             let routing = Routing::new(false);
             let recorded = routing.load();
@@ -2293,10 +2302,8 @@ mod tests {
                 routing,
                 handoff: LocalHandoff::new(true),
                 energy: LocalEnergy::default(),
-                random: 0x9e37_79b9_7f4a_7c15 ^ phase_us,
-                jitter_us,
                 now_us: phase_us,
-                block: 0,
+                blocks: Blocks::new(timing),
                 arrival_us: 0,
                 recorded,
                 lost: false,
@@ -2304,16 +2311,14 @@ mod tests {
             }
         }
         fn next_block(&mut self) {
-            self.random ^= self.random << 13;
-            self.random ^= self.random >> 7;
-            self.random ^= self.random << 17;
-            self.block += 1;
-            let late = self.random % (self.jitter_us + 1);
-            self.arrival_us = self.block * 10_000 + late;
+            self.arrival_us = self.blocks.next().unwrap();
             self.recorded = self.routing.load();
         }
         fn route(&mut self, target: Option<u8>, muted: bool) {
             self.routing.publish(target, None, muted, !muted);
+            // A block of the old route leaves the DSP thread at the last moment.
+            self.arrival_us = self.now_us;
+            self.blocks.reroute(self.now_us);
         }
         fn run(&mut self, us: u64) -> Stretch {
             let route = self.routing.load();
@@ -2376,67 +2381,203 @@ mod tests {
         }
     }
 
-    /// Where the pump's steps fall between two blocks, and how late blocks may be.
-    fn local_patterns() -> impl Iterator<Item = (u64, u64)> {
-        let phases = (0..10_000).step_by(700);
-        phases.flat_map(|phase| [0, 3_000, 5_000].map(|jitter| (phase, jitter)))
+    /// All phases between the microphone's callbacks, the DSP thread and the pump. A callback
+    /// comes every 32/3 ms and the pump steps every 5 ms, so their phases return in steps of
+    /// 1/3 ms. Every callback moves on by one more of them.
+    fn local_patterns(slow_ppm: u64) -> Vec<(u64, Timing)> {
+        let phases = (0..333)
+            .step_by(111)
+            .flat_map(|p| [(p, 0), (p, 350), (p, 700)]);
+        let timings = |(phase, poll)| {
+            [(0, 0), (2_000, 8_000), (4_000, 0), (4_000, 4_000)].map(|(jitter, inference)| {
+                let timing = Timing {
+                    poll,
+                    jitter,
+                    inference,
+                    slow_ppm,
+                };
+                (phase, timing)
+            })
+        };
+        phases.flat_map(timings).collect()
+    }
+    /// Run `check` for all of `cases`, on a few threads because there is much to simulate.
+    fn for_all<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
+        thread::scope(|scope| {
+            for part in cases.chunks(cases.len().div_ceil(8)) {
+                let check = &check;
+                scope.spawn(move || part.iter().for_each(check));
+            }
+        });
+    }
+
+    /// [`Blocks`] claims to do what the capture callback and the DSP thread do.
+    #[test]
+    fn blocks_leave_the_dsp_thread_as_simulated() {
+        // None of these looks falls exactly between two samples, where rounding would decide.
+        for (poll, inference) in [(10, 0), (350, 4_000), (700, 8_000)] {
+            let (mut io, mut dsp, routing, _consumers) = dsp();
+            let (ring, mut consumer) = RingBuffer::new(RING);
+            let handoff = Arc::new(LocalHandoff::new(true));
+            handoff.losses.set_open(true);
+            dsp.local_output = Some(LocalShmOutput {
+                local_slot: LocalBench::LOCAL,
+                mode: LocalMode::Follow,
+                ring,
+                handoff: Arc::clone(&handoff),
+            });
+            io.begin_epoch();
+            dsp.shared.set_running(true);
+            let clock = FakeClock::default();
+            let mut blocks = Blocks::new(Timing {
+                poll,
+                jitter: 0,
+                inference,
+                slow_ppm: 0,
+            });
+            let buffer = [0.25; CALLBACK];
+            let recorded_ns = |callbacks: u64| callbacks * CALLBACK as u64 * 1_000_000 / 48;
+            let mut callbacks = 0;
+            let mut look = |now_us: u64| {
+                clock.advance_ns(now_us * 1000 - clock.now_ns());
+                while recorded_ns(callbacks + 1) <= clock.now_ns() {
+                    let buffer = BufferRef {
+                        data: &buffer,
+                        channels: 1,
+                    };
+                    io.capture(&[buffer], recorded_ns(callbacks));
+                    callbacks += 1;
+                }
+                dsp.drain_with(&clock, |dsp| {
+                    dsp.last_async_submit_ns
+                        .is_some_and(|at| clock.now_ns() - at < inference * 1000)
+                });
+            };
+            for change in 0..60 {
+                let from = poll + 1_000 + change * 251_000;
+                // Looks at the old route, and then the change.
+                look(from - 1_000);
+                routing.publish(LocalBench::LOCAL, None, false, true);
+                blocks.reroute(from - 999);
+                let route_gen = routing.load().route_gen;
+                for ms in 0..250 {
+                    let now = from + ms * 1000;
+                    look(now);
+                    while let Ok(frame) = consumer.pop() {
+                        // Silence stands in for audio that belongs to the old route.
+                        if frame.route_gen == route_gen && frame.samples != [0.; BLOCK] {
+                            assert_eq!(blocks.next(), Some(now), "{poll}, change {change}");
+                        }
+                    }
+                }
+            }
+            let gaps = handoff.losses.totals().count(Count::MicGaps);
+            assert_eq!(gaps, 0, "poll {poll}");
+        }
     }
 
     #[test]
     fn a_new_route_starts_the_local_microphone_without_gaps() {
-        for (phase, jitter) in local_patterns() {
-            let mut bench = LocalBench::new(phase, jitter);
+        for_all(&local_patterns(0), |(phase, timing)| {
+            let mut bench = LocalBench::new(*phase, *timing);
             // The first route, a change to a remote and back, and a mute.
             for (away, muted) in [(None, false), (LocalBench::REMOTE, false), (None, true)] {
                 bench.route(away, muted);
-                assert_eq!(bench.run(500_000).loudest, 0.);
+                // Always at another moment between two callbacks.
+                assert_eq!(bench.run(503_000 + 7 * phase).loudest, 0.);
                 bench.route(LocalBench::LOCAL, false);
                 let start = bench.run(30_000_000);
-                let case = format!("phase {phase}, jitter {jitter}, {away:?}, muted {muted}");
+                let case = format!("phase {phase}, {timing:?}, {away:?}, muted {muted}");
                 assert_eq!(bench.losses(), (0, 0), "{case}");
                 let onset = start.onset_us.unwrap();
-                assert!(onset <= 15_000, "{case}: {onset} us");
-                assert!(start.fullest <= 3 * BLOCK, "{case}: {}", start.fullest);
+                assert!(onset <= 30_000, "{case}: {onset} us");
             }
-        }
+        });
+    }
+
+    /// A route may change at any moment. The first block may be the most punctual one, or the
+    /// latest.
+    #[test]
+    fn the_local_microphone_starts_without_gaps_at_any_moment() {
+        for_all(&local_patterns(0), |(phase, timing)| {
+            let mut bench = LocalBench::new(*phase, *timing);
+            for change in 0..200 {
+                bench.route(LocalBench::REMOTE, false);
+                // A pump period and a prime number of microseconds.
+                bench.now_us += 5_000 + 179;
+                bench.run(5_000);
+                bench.route(LocalBench::LOCAL, false);
+                let start = bench.run(200_000);
+                assert_eq!(bench.losses(), (0, 0), "{phase}, {timing:?}, {change}");
+                // Some room is left below the level at which audio is cut.
+                assert!(start.fullest <= 1968, "{}", start.fullest);
+            }
+        });
+    }
+
+    /// Drift correction takes minutes to reach the steady level, so begin there.
+    #[test]
+    fn the_steady_level_of_the_local_queue_is_enough() {
+        let phases = (0..333).step_by(30);
+        let polls = |phase| (0..1000).step_by(90).map(move |poll| (phase, poll));
+        let cases: Vec<_> = phases.flat_map(polls).collect();
+        for_all(&cases, |(phase, poll)| {
+            // With this timing blocks come most unevenly.
+            let timing = &Timing {
+                poll: *poll,
+                jitter: 4_000,
+                inference: 0,
+                slow_ppm: SLOW_PPM,
+            };
+            let mut bench = LocalBench::new(*phase, *timing);
+            bench.route(LocalBench::LOCAL, false);
+            let level = bench.run(1_600_000).mean_level();
+            // The correction needs an error of two samples for each ppm.
+            let steady = LOCAL_TARGET_SAMPLES - 2 * SLOW_PPM as usize;
+            let excess = level.saturating_sub(steady);
+            while bench.core.fifo_len < excess {
+                bench.run(LOCAL_PERIOD_NS / 1000);
+            }
+            bench.core.fifo_len -= excess;
+            let level = bench.run(30_000_000).mean_level();
+            let case = format!("phase {phase}, {timing:?}");
+            assert!(level.abs_diff(steady) <= 24, "{case}: {level}");
+            assert_eq!(bench.losses(), (0, 0), "{case}");
+        });
     }
 
     /// A start that needs no gaps must not be paid for with latency that stays.
     #[test]
     fn the_local_queue_settles_at_its_target() {
-        for (phase, jitter) in [(0, 0), (2_100, 3_000), (4_900, 5_000)] {
-            let mut bench = LocalBench::new(phase, jitter);
+        for_all(&local_patterns(0)[1..4], |(phase, timing)| {
+            let mut bench = LocalBench::new(*phase, *timing);
             bench.route(LocalBench::LOCAL, false);
-            let early = bench.run(1_000_000).mean_level();
-            assert!(early.abs_diff(LOCAL_TARGET_SAMPLES) <= 360, "{early}");
-            bench.run(180_000_000);
+            bench.run(240_000_000);
             let settled = bench.run(10_000_000).mean_level();
-            assert!(settled.abs_diff(LOCAL_TARGET_SAMPLES) <= 48, "{settled}");
+            assert!(settled.abs_diff(LOCAL_TARGET_SAMPLES) <= 24, "{settled}");
             assert_eq!(bench.losses(), (0, 0));
-        }
+        });
     }
 
     #[test]
     fn lost_blocks_cost_the_local_microphone_one_counted_gap() {
-        for (phase, jitter) in local_patterns() {
-            let mut bench = LocalBench::new(phase, jitter);
+        for_all(&local_patterns(0), |(phase, timing)| {
+            let mut bench = LocalBench::new(*phase, *timing);
             bench.route(LocalBench::LOCAL, false);
             bench.run(2_000_000);
             bench.lost = true;
-            bench.run(40_000);
+            bench.run(60_000);
             bench.lost = false;
-            let after = bench.run(30_000_000);
-            let case = format!("phase {phase}, jitter {jitter}");
-            assert_eq!(bench.losses(), (0, 1), "{case}");
-            assert!(after.fullest <= 3 * BLOCK, "{case}: {}", after.fullest);
-        }
+            bench.run(10_000_000);
+            assert_eq!(bench.losses(), (0, 1), "phase {phase}, {timing:?}");
+        });
     }
 
     #[test]
     fn the_local_microphone_starts_without_audio_from_before() {
         const LOUD: f32 = 0.8;
         const QUIET: f32 = 0.1;
-        for (phase, jitter) in local_patterns() {
+        for (phase, timing) in local_patterns(0) {
             let changes: [fn(&mut LocalBench); 3] = [
                 // The slot stays, but it is another route.
                 |b| {
@@ -2456,7 +2597,7 @@ mod tests {
                 },
             ];
             for change in changes {
-                let mut bench = LocalBench::new(phase, jitter);
+                let mut bench = LocalBench::new(phase, timing);
                 bench.route(LocalBench::LOCAL, false);
                 bench.amplitude = LOUD;
                 let loud = bench.run(500_000).loudest;

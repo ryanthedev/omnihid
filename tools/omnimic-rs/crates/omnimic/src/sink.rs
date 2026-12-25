@@ -1496,7 +1496,10 @@ pub fn probe_input<B: AudioBackend>(backend: B, name: &str, duration: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::backend::FakeClock;
+    use crate::{
+        audio::backend::FakeClock,
+        mic_pattern::{Blocks, Timing},
+    };
 
     type Playout = super::Playout<FakeClock>;
     fn playout() -> (Producer<Packet>, Playout, Arc<Shared>) {
@@ -1809,6 +1812,85 @@ mod tests {
                 }
             }
         }
+    }
+    /// The microphone's own pattern on a link that adds nothing: blocks leave the Studio as
+    /// [`Blocks`] says, and a route ends at any moment between two of them. `fence_us` is how
+    /// long after that the sink hears of it. Returns underruns and concealed samples.
+    fn routes(
+        timing: Timing,
+        callback: usize,
+        route_us: u64,
+        routes: u32,
+        fence_us: u64,
+    ) -> (u64, u64) {
+        let callback_us = |n: u64| n * callback as u64 * 1000 / 48;
+        let (mut ring, mut playout, shared) = playout();
+        let mut blocks = Blocks::new(timing);
+        let (mut callbacks, mut n) = (0, 0);
+        let mut out = vec![0.; callback];
+        for route in 1..=routes {
+            let route_gen = 2 * route;
+            shared.raise(route_gen, true);
+            // Ends at another moment between two callbacks every time.
+            let from = callback_us(callbacks);
+            let end = from + route_us + 1_379 * u64::from(route);
+            blocks.reroute(from);
+            let mut arrival = blocks.next().unwrap();
+            let mut heard = false;
+            while callback_us(callbacks) < end + fence_us {
+                let now = callback_us(callbacks);
+                while arrival <= now.min(end) {
+                    n += 1;
+                    let mut p = packet(route_gen, n, 8192);
+                    (p.arrival_us, p.read_us) = (arrival, arrival);
+                    ring.push(p).ok().unwrap();
+                    arrival = blocks.next().unwrap();
+                }
+                playout.pull_at(now, false, &mut out);
+                callbacks += 1;
+                heard |= out.iter().any(|x| *x > 0.2);
+            }
+            assert!(heard);
+            shared.raise(route_gen + 1, false);
+            for _ in 0..5 {
+                playout.pull_at(callback_us(callbacks), false, &mut out);
+                callbacks += 1;
+            }
+        }
+        (playout.buffer.underruns, playout.buffer.concealed_samples)
+    }
+    /// Runs [`routes`] for all phases between the microphone, the DSP thread and the device.
+    fn all_routes(route_us: u64, count: u32, fence_us: u64) -> (u64, u64) {
+        let mut sum = (0, 0);
+        for poll in (0..1000).step_by(210) {
+            for (jitter, inference) in [(0, 0), (4_000, 0), (4_000, 8_000)] {
+                for callback in [240, 512] {
+                    let timing = Timing {
+                        poll,
+                        jitter,
+                        inference,
+                        slow_ppm: 0,
+                    };
+                    let (underruns, concealed) =
+                        routes(timing, callback, route_us, count, fence_us);
+                    sum = (sum.0 + underruns, sum.1 + concealed);
+                }
+            }
+        }
+        sum
+    }
+    #[test]
+    fn the_pattern_of_the_microphone_causes_no_gaps() {
+        assert_eq!(all_routes(30_000_000, 2, 9_000), (0, 0));
+    }
+    /// The Studio sends the fence within 5 ms, and the link may delay it like any packet.
+    #[test]
+    fn neither_start_nor_end_of_a_route_is_a_gap() {
+        for fence_us in [0, 9_000, 20_000, 40_000] {
+            assert_eq!(all_routes(250_000, 25, fence_us), (0, 0), "{fence_us}");
+        }
+        // This long, audio was missing.
+        assert!(all_routes(250_000, 5, 120_000).0 > 0);
     }
     #[test]
     fn fences_only_advance() {

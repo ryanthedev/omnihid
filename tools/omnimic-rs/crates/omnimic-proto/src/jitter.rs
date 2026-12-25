@@ -19,6 +19,9 @@ pub const MAX_TARGET: usize = 16;
 const MAX_JITTER_TARGET: usize = 8;
 /// Frames beyond the longest delay: a callback takes one at once, and may be late itself.
 const MARGIN: usize = 2;
+/// The longest that playback may have run dry before a fence and still count as the end of the
+/// route: the Studio sends nothing more, and the link may delay the fence as much as audio.
+const END: u64 = 5 * F;
 /// Callbacks after which playback starts with less than the target.
 const PATIENCE: usize = 12;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +88,8 @@ pub struct JitterBuffer {
     /// Concealing a hole that has audio queued beyond it: the timeline keeps moving instead
     /// of holding position to prefill.
     gliding: bool,
+    /// `concealed_samples` when playback ran dry, until audio arrives again.
+    dry_since: Option<u64>,
     /// Callbacks spent silent while holding audio, bounded by the ceiling.
     waited: u64,
     /// The caller resamples by `ppm`, so render exactly one input sample per output.
@@ -136,6 +141,7 @@ impl JitterBuffer {
             needed: 0,
             fresh: 0,
             gliding: false,
+            dry_since: None,
             waited: 0,
             external_drift: false,
             initial,
@@ -203,6 +209,13 @@ impl JitterBuffer {
         }
         self.generation = Some(g);
         self.active = active;
+        // Nothing was missing: the route had ended before the fence arrived.
+        if let Some(before) = self.dry_since
+            && self.concealed_samples - before <= END
+        {
+            self.underruns -= 1;
+            self.concealed_samples = before;
+        }
         self.discard(if active {
             State::Prefill
         } else {
@@ -249,6 +262,7 @@ impl JitterBuffer {
         self.needed = 0;
         self.fresh = 0;
         self.gliding = false;
+        self.dry_since = None;
         self.waited = 0;
         self.target = self.initial;
         self.jitter_us = 0.;
@@ -326,6 +340,7 @@ impl JitterBuffer {
         self.stable = 0;
         self.waited = 0;
         self.underruns += 1;
+        self.dry_since = (self.depth_samples() == 0).then_some(self.concealed_samples);
         self.target = self.target.max((self.target + 1).min(MAX_JITTER_TARGET));
     }
     /// Whether playback runs so far ahead of what late packets need that the frame missing
@@ -464,6 +479,7 @@ impl JitterBuffer {
             }
         }
         self.received += 1;
+        self.dry_since = None;
         self.fresh += 1;
         true
     }

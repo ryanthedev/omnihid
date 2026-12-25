@@ -268,6 +268,13 @@ A stall longer than that is always heard. Afterwards the sink skips what piled u
 a short buffer. It never plays audio from before a route change, mute or reconnect, and after
 250 ms without audio it drops what it has.
 
+The Studio's own microphone has no link, but a queue between the processing and the driver. It
+holds 19.5 ms on average, the least that lasts in simulations: a microphone that delivers 512
+samples at a time makes some 10 ms blocks 10 ms later than others, and the rest covers up to 4 ms
+of scheduling delay and a microphone clock that is 50 ppm slow.
+After a route change the queue starts with at least 26 ms, partly silence, and then returns to
+its average within minutes. It never holds audio from before a route change or mute either.
+
 `omnimic status` shows the current `depth_ms` and `target_ms` of each remote.
 
 The threads that process, send, receive and play audio have a real-time policy, so that other

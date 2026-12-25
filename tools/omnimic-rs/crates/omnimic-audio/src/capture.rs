@@ -76,7 +76,8 @@ impl CaptureShared {
         (period != 0 && u32::from_be_bytes([a, b, c, d]) == self.epoch.load(Ordering::Acquire))
             .then_some(period)
     }
-    pub(crate) fn set_running(&self, running: bool) {
+    /// Whether a stream is open. While one is, a late callback is no gap yet.
+    pub fn set_running(&self, running: bool) {
         self.running.store(running, Ordering::Release);
     }
     /// Samples delivered before the latest callback, and that callback's start time.
@@ -200,7 +201,10 @@ pub struct CaptureReader {
     epoch: u32,
     seq: u64,
     frozen: bool,
+    /// The next frame does not continue the previous one.
     gap: bool,
+    /// Silence stands in for the stream, or a new stream began.
+    absent: bool,
     last_ns: Option<u64>,
 }
 impl CaptureReader {
@@ -212,6 +216,7 @@ impl CaptureReader {
         while let Ok(Captured { epoch, mut frame }) = self.consumer.pop() {
             if epoch != current {
                 self.gap = true;
+                self.absent = true;
                 continue;
             }
             if epoch != self.epoch {
@@ -219,7 +224,9 @@ impl CaptureReader {
                 self.detector.reset();
                 self.frozen = false;
                 self.gap = true;
+                self.absent = true;
             }
+            // The microphone still runs, so this is no reason to expect less of it.
             if frame.route_gen != generation || frame.host_ns < since {
                 self.gap = true;
                 continue;
@@ -229,12 +236,13 @@ impl CaptureReader {
                 frame.flags |= FrameFlags::DISCONTINUITY;
                 self.gap = false;
             }
+            self.absent = false;
             self.last_ns = Some(now_ns);
             return Some(self.emit(frame));
         }
         let last = *self.last_ns.get_or_insert(now_ns);
         let running = self.shared.running.load(Ordering::Acquire);
-        let wait = if running && !self.gap {
+        let wait = if running && !self.absent {
             LATE_NS
         } else {
             FRAME_NS
@@ -250,6 +258,7 @@ impl CaptureReader {
             now_ns
         });
         self.gap = true;
+        self.absent = true;
         Some(self.emit(Frame {
             host_ns: now_ns,
             route_gen: generation,
@@ -305,6 +314,7 @@ pub fn capture_channel() -> (Box<CaptureIo>, CaptureReader, Arc<CaptureShared>) 
         seq: 0,
         frozen: false,
         gap: false,
+        absent: false,
         last_ns: None,
     };
     (Box::new(io), reader, shared)

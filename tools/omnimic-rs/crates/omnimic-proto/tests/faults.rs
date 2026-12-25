@@ -1123,3 +1123,36 @@ fn incomplete_probe_runs_do_not_restore_lan() {
     let gap: Vec<u64> = (0..16).filter(|i| *i != 5).map(|i| 400 + i * 200).collect();
     assert_eq!(probe_lan(&gap, 4000).1, Some(1600 + 2000));
 }
+/// Only the fence tells the end of a route from a gap, and it may arrive after the buffer ran
+/// dry.
+#[test]
+fn a_route_that_ends_is_no_underrun() {
+    let counted = |dry: usize, resume: bool, next: (u32, bool)| {
+        let mut b = playing(1000, 20);
+        let mut out = [0; FRAME];
+        while b.state() == State::Playing {
+            b.render(&mut out);
+        }
+        for _ in 1..dry {
+            b.render(&mut out);
+        }
+        assert_eq!(b.underruns, 1);
+        assert_eq!(b.concealed_samples.div_ceil(480), dry as u64);
+        if resume {
+            b.push(1, 60 * 480, &[700; FRAME], 600_000);
+        }
+        b.fence(next.0, next.1);
+        (b.underruns, b.concealed_samples.div_ceil(480))
+    };
+    for next in [(1, false), (2, false), (3, true)] {
+        assert_eq!(counted(1, false, next), (0, 0));
+        assert_eq!(counted(5, false, next), (0, 0));
+        // Audio was missing for longer than a fence is late, or came back.
+        assert_eq!(counted(6, false, next), (1, 6));
+        assert_eq!(counted(3, true, next), (1, 3));
+    }
+    // Repeating the fence takes nothing back.
+    let mut b = playing(1000, 20);
+    b.fence(1, true);
+    assert_eq!(b.state(), State::Playing);
+}

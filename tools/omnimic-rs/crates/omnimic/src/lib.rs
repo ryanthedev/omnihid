@@ -12,6 +12,8 @@ pub mod install;
 pub mod log_tail;
 pub mod logger;
 pub mod losses;
+#[cfg(test)]
+mod mic_pattern;
 pub mod net;
 pub mod ops;
 pub mod process;
