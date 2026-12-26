@@ -211,7 +211,9 @@ static volatile uint32_t s_last_usb_report_ms = 0;
 /* GET_PROTOCOL works on the current keyboard (tested once per connect). */
 static bool s_probe_supported = false;
 
-/* A HEALTH_PROBE is queued and not handled yet: no need to queue another. */
+/* A HEALTH_PROBE is queued or being handled: do not queue another. It stays
+ * set until the probe has been judged; one queued while GET_PROTOCOL blocks
+ * would run right after it and see the same request still pending. */
 static volatile bool s_probe_pending = false;
 
 /* Runtime health policy state; owned by usb_event_task. */
@@ -248,7 +250,7 @@ static usb_iface_t *usb_iface_find(hid_host_device_handle_t handle)
     return NULL;
 }
 
-#define USB_HEALTH_POLL_MS 2000
+#define USB_HEALTH_POLL_MS 1000
 
 /* -------------------------------------------------------------------------
  * Mouse sensor-glitch filter (jerk-based spike suppression).
@@ -806,11 +808,35 @@ static void cycle_root_port(void)
 {
     esp_err_t off = usb_host_lib_set_root_port_power(false);
     vTaskDelay(pdMS_TO_TICKS(500));
+
+    /* A port left off means a dark keyboard, so do not stop at one try. */
+    uint32_t first_try_ms = now_ms();
+    unsigned tries = 1;
     esp_err_t on = usb_host_lib_set_root_port_power(true);
-    if (off != ESP_OK || on != ESP_OK) {
-        ESP_LOGE(TAG, "USB port power cycle: off=%s on=%s",
-                 esp_err_to_name(off), esp_err_to_name(on));
+    while (on != ESP_OK && usb_power_on_should_retry(first_try_ms, now_ms())) {
+        if (tries == 1) {
+            ESP_LOGW(TAG, "USB port power on failed: %s -- retrying",
+                     esp_err_to_name(on));
+        }
+        vTaskDelay(pdMS_TO_TICKS(USB_POWER_ON_RETRY_MS));
+        on = usb_host_lib_set_root_port_power(true);
+        tries++;
     }
+
+    if (off != ESP_OK || on != ESP_OK) {
+        ESP_LOGE(TAG, "USB port power cycle: off=%s on=%s (%u tries)",
+                 esp_err_to_name(off), esp_err_to_name(on), tries);
+    } else if (tries > 1) {
+        ESP_LOGW(TAG, "USB port powered on after %u tries", tries);
+    }
+}
+
+/* Every cycle after boot, on usb_event_task (the owner of s_health): the
+ * keyboard gets time to enumerate before it is judged missing. */
+static void cycle_port_at_runtime(void)
+{
+    cycle_root_port();
+    usb_health_port_powered(&s_health, now_ms());
 }
 
 /* A pre-cycle report unseen by the watchdog must not clear this cycle. */
@@ -818,7 +844,7 @@ static void cycle_after_fault(void)
 {
     s_health.last_report_ms = s_last_usb_report_ms;
     usb_health_record_cycle(&s_health);
-    cycle_root_port();
+    cycle_port_at_runtime();
 }
 
 /* -------------------------------------------------------------------------
@@ -1187,10 +1213,63 @@ static void usb_sync_reports(void)
 /* -------------------------------------------------------------------------
  * USB_EVT_HEALTH_PROBE: is the idle keyboard alive or frozen?
  * ------------------------------------------------------------------------- */
+static usb_probe_outcome_t usb_probe_outcome(esp_err_t err)
+{
+    switch (err) {
+    case ESP_OK:
+    case ESP_ERR_INVALID_RESPONSE:   /* STALL */
+    case ESP_ERR_INVALID_SIZE:       /* empty reply */
+        return USB_PROBE_ANSWERED;
+    case ESP_ERR_TIMEOUT:
+        return USB_PROBE_TIMEOUT;
+    case ESP_ERR_NOT_FINISHED:
+        return USB_PROBE_PENDING;
+    default:
+        return USB_PROBE_FAILED;
+    }
+}
+
+/* Ask the keyboard and judge the result. */
+static usb_health_action_t usb_probe_keyboard(void)
+{
+    hid_report_protocol_t proto;
+    uint32_t asked_ms = now_ms();
+    esp_err_t err = hid_class_request_get_protocol_timeout(s_kb_handle, &proto,
+                                                           USB_HEALTH_PROBE_TIMEOUT_MS);
+    uint32_t ended_ms = now_ms();
+    if (s_kb_lost) {
+        return USB_HEALTH_NONE;  /* unplugged while GET_PROTOCOL blocked */
+    }
+    /* The probe blocks (up to its timeout). Re-read the report time now: input
+     * that arrived meanwhile proves the keyboard alive, and the policy then
+     * resets instead of counting a failure. */
+    uint32_t last_report_ms = s_last_usb_report_ms;
+    bool input_arrived = last_report_ms != s_health.last_report_ms;
+
+    if (err == ESP_OK) {
+        usb_probe_stats_ok(&s_probe_stats, ended_ms - asked_ms, last_report_ms);
+        if (s_baseline_due && !input_arrived) {
+            s_baseline_due = false;
+            usb_log_evidence("USB_BASELINE");
+        }
+    }
+
+    usb_health_action_t action = usb_health_judge_probe(
+        &s_health, usb_probe_outcome(err), asked_ms, ended_ms, last_report_ms);
+
+    if (err != ESP_OK && input_arrived) {
+        ESP_LOGI(TAG, "USB health probe failed (%s) but input arrived "
+                      "during it -- keyboard is alive", esp_err_to_name(err));
+    } else if (err != ESP_OK && action == USB_HEALTH_NONE) {
+        ESP_LOGW(TAG, "USB health probe: %s (failures=%u, cycles=%u)",
+                 esp_err_to_name(err), (unsigned)s_health.fails,
+                 (unsigned)s_health.cycles);
+    }
+    return action;
+}
+
 static void usb_on_health_probe(void)
 {
-    s_probe_pending = false;
-
     if (!usb_health_should_probe(&s_health, now_ms(), s_last_usb_report_ms)) {
         return;   /* reports flowed since the probe was queued */
     }
@@ -1201,40 +1280,11 @@ static void usb_on_health_probe(void)
 
     usb_health_action_t action;
     if (s_kb_handle == NULL || s_kb_lost) {
-        action = usb_health_on_missing(&s_health);
+        action = usb_health_judge_missing(&s_health, now_ms());
     } else if (!s_probe_supported) {
         return;
     } else {
-        hid_report_protocol_t proto;
-        uint32_t started_ms = now_ms();
-        esp_err_t err = hid_class_request_get_protocol(s_kb_handle, &proto);
-        uint32_t took_ms = now_ms() - started_ms;
-        if (s_kb_lost) {
-            return;  /* unplugged while GET_PROTOCOL blocked */
-        }
-        /* The probe blocks (up to the control-transfer timeout). Re-read the
-         * report time now: input that arrived meanwhile proves the keyboard
-         * alive, and the policy then resets instead of counting a failure. */
-        uint32_t last_report_ms = s_last_usb_report_ms;
-        if (err != ESP_OK) {
-            if (last_report_ms != s_health.last_report_ms) {
-                ESP_LOGI(TAG, "USB health probe failed (%s) but input arrived "
-                              "during it -- keyboard is alive",
-                         esp_err_to_name(err));
-            } else {
-                ESP_LOGW(TAG, "USB health probe failed: %s (failures=%u, cycles=%u)",
-                         esp_err_to_name(err), (unsigned)(s_health.fails + 1u),
-                         (unsigned)s_health.cycles);
-            }
-        } else {
-            usb_probe_stats_ok(&s_probe_stats, took_ms, last_report_ms);
-            if (s_baseline_due && last_report_ms == s_health.last_report_ms) {
-                s_baseline_due = false;
-                usb_log_evidence("USB_BASELINE");
-            }
-        }
-        action = usb_health_on_probe_result(&s_health, err == ESP_OK,
-                                            last_report_ms);
+        action = usb_probe_keyboard();
     }
 
     if (action != USB_HEALTH_NONE) {
@@ -1248,7 +1298,7 @@ static void usb_on_health_probe(void)
         ESP_LOGW(TAG, "USB keyboard unresponsive -- power-cycling the USB port "
                       "(cycle %u of %u)",
                  (unsigned)s_health.cycles, (unsigned)USB_HEALTH_MAX_CYCLES);
-        cycle_root_port();
+        cycle_port_at_runtime();
         break;
     case USB_HEALTH_REBOOT:
         ESP_LOGE(TAG, "USB keyboard still unresponsive after %u port power cycles "
@@ -1305,7 +1355,7 @@ static void usb_check_lifecycle_overflow(void)
     /* Then the cycle: replaces any dropped CONNECTED (never started) or
      * TRANSFER_ERROR (silent IN pipe) by dropping and re-enumerating every
      * device still attached. */
-    cycle_root_port();
+    cycle_port_at_runtime();
 }
 
 /* -------------------------------------------------------------------------
@@ -1328,6 +1378,7 @@ static void usb_handle_event(const usb_event_t *evt)
         break;
     case USB_EVT_HEALTH_PROBE:
         usb_on_health_probe();
+        s_probe_pending = false;   /* only now: it has been judged */
         break;
     }
 }

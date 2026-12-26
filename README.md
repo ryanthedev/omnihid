@@ -186,7 +186,15 @@ After two such cycles in a row it logs `left stopped until it is connected
 again` and leaves the interface alone; replug the keyboard. It does not reboot
 for this.
 
-**Freezes.** Sometimes input stops with no error at all. Before OmniHID cycles
+**Freezes.** Sometimes input stops with no error at all. When there was no input
+for 1 second, OmniHID asks the keyboard a question (GET_PROTOCOL) once a second.
+If the keyboard gives neither an answer nor input for at least 2 seconds, OmniHID
+cycles the USB root port. A keyboard that does not come back is judged missing
+only 3 seconds after the port has power again. If two cycles do not help, OmniHID
+reboots. If the port does not power on again, OmniHID retries for 3 seconds and
+logs the result.
+
+Before OmniHID cycles
 the port or reboots for that, it logs what the USB controller looked like, on
 lines that contain `USB_FREEZE`. Lines with `USB_BASELINE` show the same thing
 on a healthy, idle bus, once after each keyboard connect. A keyboard that does

@@ -44,9 +44,7 @@ usb_recovery_action_t usb_recovery_poll(usb_recovery_t *r, uint32_t now_ms,
 
 void usb_health_init(usb_health_t *h)
 {
-    h->fails = 0;
-    h->cycles = 0;
-    h->last_report_ms = 0;
+    *h = (usb_health_t){ 0 };
 }
 
 bool usb_health_is_idle(uint32_t now_ms, uint32_t last_report_ms)
@@ -106,6 +104,37 @@ usb_health_action_t usb_health_on_probe_result(usb_health_t *h, bool ok,
     return usb_health_on_probe(h, ok);
 }
 
+static void record_first_failure(usb_health_t *h, uint32_t asked_ms,
+                                 uint32_t now_ms, bool request_out)
+{
+    h->first_asked_ms = asked_ms;
+    h->first_failed_ms = now_ms;
+    h->request_out = request_out;
+}
+
+usb_health_action_t usb_health_judge_probe(usb_health_t *h,
+                                           usb_probe_outcome_t outcome,
+                                           uint32_t asked_ms, uint32_t now_ms,
+                                           uint32_t last_report_ms)
+{
+    if (outcome == USB_PROBE_ANSWERED || last_report_ms != h->last_report_ms) {
+        return usb_health_on_probe_result(h, outcome == USB_PROBE_ANSWERED,
+                                          last_report_ms);
+    }
+    if (h->fails > 0 && h->request_out && outcome != USB_PROBE_PENDING) {
+        h->fails = 0;   /* late answer */
+    }
+    if (h->fails == 0) {
+        record_first_failure(h, asked_ms, now_ms,
+                             outcome == USB_PROBE_TIMEOUT ||
+                             outcome == USB_PROBE_PENDING);
+    } else if ((uint32_t)(now_ms - h->first_failed_ms) < USB_HEALTH_FAIL_GAP_MS ||
+               (uint32_t)(now_ms - h->first_asked_ms) < USB_HEALTH_FREEZE_MS) {
+        return USB_HEALTH_NONE;   /* too early to be a second failure */
+    }
+    return usb_health_on_probe(h, false);
+}
+
 usb_health_action_t usb_health_on_missing(usb_health_t *h)
 {
     if (h->cycles == 0) {
@@ -113,6 +142,31 @@ usb_health_action_t usb_health_on_missing(usb_health_t *h)
         return USB_HEALTH_NONE;
     }
     return usb_health_on_probe(h, false);
+}
+
+void usb_health_port_powered(usb_health_t *h, uint32_t now_ms)
+{
+    h->settling = true;
+    h->power_on_ms = now_ms;
+}
+
+usb_health_action_t usb_health_judge_missing(usb_health_t *h, uint32_t now_ms)
+{
+    if (h->settling) {
+        if ((uint32_t)(now_ms - h->power_on_ms) < USB_HEALTH_SETTLE_MS) {
+            return USB_HEALTH_NONE;
+        }
+        h->settling = false;
+    }
+    if (h->fails == 0) {
+        record_first_failure(h, now_ms, now_ms, false);
+    }
+    return usb_health_on_missing(h);
+}
+
+bool usb_power_on_should_retry(uint32_t first_try_ms, uint32_t now_ms)
+{
+    return (uint32_t)(now_ms - first_try_ms) < USB_POWER_ON_GIVE_UP_MS;
 }
 
 void usb_probe_stats_ok(usb_probe_stats_t *s, uint32_t took_ms,

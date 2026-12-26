@@ -96,9 +96,9 @@ static usb_health_action_t fail_until_action(void)
     return a;
 }
 
-void test_health_idle_threshold_is_three_seconds(void)
+void test_health_idle_threshold_is_one_second(void)
 {
-    TEST_ASSERT_EQUAL(3000, USB_HEALTH_IDLE_MS);
+    TEST_ASSERT_EQUAL(1000, USB_HEALTH_IDLE_MS);
     TEST_ASSERT_FALSE(usb_health_is_idle(5000 + USB_HEALTH_IDLE_MS - 1, 5000));
     TEST_ASSERT_TRUE(usb_health_is_idle(5000 + USB_HEALTH_IDLE_MS, 5000));
 }
@@ -214,7 +214,7 @@ void test_health_report_during_probe_prevents_reboot(void)
     TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe_result(&h, false, 60000));
     TEST_ASSERT_EQUAL(0, h.cycles);
     /* and the new timestamp is now the baseline for the next check */
-    TEST_ASSERT_FALSE(usb_health_should_probe(&h, 61000, 60000));
+    TEST_ASSERT_FALSE(usb_health_should_probe(&h, 60500, 60000));
     TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_probe_result(&h, false, 60000));
     TEST_ASSERT_EQUAL(1, h.fails);
 }
@@ -252,6 +252,194 @@ void test_external_cycle_escalates_if_keyboard_stays_missing(void)
     TEST_ASSERT_EQUAL(USB_HEALTH_MAX_CYCLES, h.cycles);
     TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_on_missing(&h));
     TEST_ASSERT_EQUAL(USB_HEALTH_REBOOT, usb_health_on_missing(&h));
+}
+
+/* ---- When a failed probe counts ---- */
+
+#define JUDGE(outcome, asked, now) \
+    usb_health_judge_probe(&h, USB_PROBE_##outcome, (asked), (now), 0)
+
+/* First failure: asked at t, timed out at t + 1000. */
+static void first_timeout(uint32_t t)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(TIMEOUT, t, t + 1000));
+    TEST_ASSERT_EQUAL(1, h.fails);
+}
+
+void test_judge_pending_within_a_second_is_the_same_failure(void)
+{
+    first_timeout(10000);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(PENDING, 11010, 11010));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(PENDING, 11999, 11999));
+    TEST_ASSERT_EQUAL(1, h.fails);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, JUDGE(PENDING, 12000, 12000));
+}
+
+/* A request left over from before (the one at connect) is not a freeze yet. */
+void test_judge_pending_as_first_failure(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(PENDING, 10000, 10000));
+    TEST_ASSERT_EQUAL(1, h.fails);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(PENDING, 11999, 11999));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, JUDGE(PENDING, 12000, 12000));
+}
+
+/* Errors that come back at once do not shorten the two seconds. */
+void test_judge_fast_errors_take_two_seconds(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(FAILED, 10000, 10001));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(FAILED, 11000, 11001));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, JUDGE(FAILED, 12000, 12001));
+}
+
+/* A timeout that ends a tick early: the first probe is still under 2 s old. */
+void test_judge_needs_two_seconds_since_the_first_probe(void)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(TIMEOUT, 10000, 10990));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(PENDING, 11995, 11995));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, JUDGE(PENDING, 12000, 12000));
+}
+
+/* The next probe could be sent, so the pending one has finished. */
+void test_judge_late_answer_starts_the_count_again(void)
+{
+    static const usb_probe_outcome_t next[] = { USB_PROBE_TIMEOUT, USB_PROBE_FAILED };
+    for (int i = 0; i < 2; i++) {
+        first_timeout(10000);
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE,
+                          usb_health_judge_probe(&h, next[i], 12000, 13000, 0));
+        TEST_ASSERT_EQUAL(1, h.fails);
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(PENDING, 13999, 13999));
+        TEST_ASSERT_EQUAL(1, h.fails);
+    }
+}
+
+/* It can also have ended with an error, so the way to the reboot stays open. */
+void test_judge_late_answer_keeps_the_cycles(void)
+{
+    first_timeout(10000);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, JUDGE(PENDING, 12000, 12000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(TIMEOUT, 20000, 21000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(TIMEOUT, 22000, 23000));
+    TEST_ASSERT_EQUAL(1, h.fails);
+    TEST_ASSERT_EQUAL(1, h.cycles);
+}
+
+void test_judge_answer_resets_everything(void)
+{
+    first_timeout(10000);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, JUDGE(PENDING, 12000, 12000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(TIMEOUT, 20000, 21000));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(ANSWERED, 22000, 22002));
+    TEST_ASSERT_EQUAL(0, h.fails);
+    TEST_ASSERT_EQUAL(0, h.cycles);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(TIMEOUT, 23000, 24000));
+    TEST_ASSERT_EQUAL(1, h.fails);
+}
+
+void test_judge_input_during_the_probe_means_alive(void)
+{
+    first_timeout(10000);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE,
+                      usb_health_judge_probe(&h, USB_PROBE_PENDING, 12000, 12000, 11990));
+    TEST_ASSERT_EQUAL(0, h.fails);
+    /* the request is still pending: a first failure, not a second one */
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE,
+                      usb_health_judge_probe(&h, USB_PROBE_PENDING, 13000, 13000, 11990));
+    TEST_ASSERT_EQUAL(1, h.fails);
+}
+
+void test_judge_input_between_probes_means_alive(void)
+{
+    first_timeout(10000);
+    TEST_ASSERT_FALSE(usb_health_should_probe(&h, 12000, 11500));
+    TEST_ASSERT_TRUE(usb_health_should_probe(&h, 12500, 11500));
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE,
+                      usb_health_judge_probe(&h, USB_PROBE_PENDING, 12500, 12500, 11500));
+    TEST_ASSERT_EQUAL(1, h.fails);
+}
+
+void test_judge_survives_clock_wraparound(void)
+{
+    uint32_t t = 0xFFFFFFFFu - 1499;   /* wraps between the two failures */
+    first_timeout(t);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(PENDING, t + 1999, t + 1999));
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, JUDGE(PENDING, t + 2000, t + 2000));
+}
+
+/* The keyboard comes back after each cycle but never answers. */
+void test_judge_two_cycles_then_reboot(void)
+{
+    static const usb_health_action_t expect[] = {
+        USB_HEALTH_CYCLE, USB_HEALTH_CYCLE, USB_HEALTH_REBOOT
+    };
+    uint32_t t = 10000;
+    usb_health_init(&h);
+    for (int i = 0; i < 3; i++, t += 10000) {
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(TIMEOUT, t, t + 1000));
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, JUDGE(PENDING, t + 1010, t + 1010));
+        TEST_ASSERT_EQUAL(expect[i], JUDGE(PENDING, t + 2000, t + 2000));
+        usb_health_port_powered(&h, t + 2500);
+    }
+}
+
+/* ---- Settle time after a port cycle ---- */
+
+static void check_settle(uint32_t on)
+{
+    usb_health_init(&h);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, fail_until_action());
+    usb_health_port_powered(&h, on);
+    for (uint32_t t = 0; t < USB_HEALTH_SETTLE_MS; t += 100) {
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_judge_missing(&h, on + t));
+    }
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_judge_missing(&h, on + 2999));
+    TEST_ASSERT_EQUAL(0, h.fails);
+    TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_judge_missing(&h, on + 3000));
+    TEST_ASSERT_EQUAL(1, h.fails);
+    TEST_ASSERT_EQUAL(USB_HEALTH_CYCLE, usb_health_judge_missing(&h, on + 4000));
+}
+
+void test_settle_keyboard_missing_after_a_cycle(void)
+{
+    TEST_ASSERT_EQUAL(3000, USB_HEALTH_SETTLE_MS);
+    check_settle(10000);
+    check_settle(0xFFFFFFFFu - 1500);   /* wraps during the settle time */
+}
+
+void test_settle_applies_to_every_cycle_then_reboot(void)
+{
+    static const usb_health_action_t expect[] = { USB_HEALTH_CYCLE, USB_HEALTH_REBOOT };
+    uint32_t on = 10000;
+    usb_health_init(&h);
+    usb_health_record_cycle(&h);
+    for (int i = 0; i < 2; i++, on += 5000) {
+        usb_health_port_powered(&h, on);
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_judge_missing(&h, on + 1000));
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_judge_missing(&h, on + 2000));
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_judge_missing(&h, on + 3000));
+        TEST_ASSERT_EQUAL(expect[i], usb_health_judge_missing(&h, on + 4000));
+    }
+}
+
+void test_settle_unplugged_without_a_cycle_is_never_judged(void)
+{
+    usb_health_init(&h);
+    for (uint32_t t = 0; t < 60000; t += 1000) {
+        TEST_ASSERT_EQUAL(USB_HEALTH_NONE, usb_health_judge_missing(&h, t));
+    }
+}
+
+void test_power_on_is_retried_for_three_seconds(void)
+{
+    uint32_t t = 0xFFFFFFFFu - 1500;
+    TEST_ASSERT_TRUE(usb_power_on_should_retry(t, t));
+    TEST_ASSERT_TRUE(usb_power_on_should_retry(t, t + 2999));
+    TEST_ASSERT_FALSE(usb_power_on_should_retry(t, t + 3000));
 }
 
 /* ==================================================================
@@ -570,7 +758,7 @@ int main(void)
     RUN_TEST(test_keyboard_plugged_in_late_gets_a_fresh_wait);
     RUN_TEST(test_gives_up_once_after_the_last_attempt_then_stops);
     RUN_TEST(test_clock_wraparound_does_not_cycle_early);
-    RUN_TEST(test_health_idle_threshold_is_three_seconds);
+    RUN_TEST(test_health_idle_threshold_is_one_second);
     RUN_TEST(test_health_idle_survives_clock_wraparound);
     RUN_TEST(test_health_one_failed_probe_does_nothing);
     RUN_TEST(test_health_two_failed_probes_cycle_the_port);
@@ -585,6 +773,21 @@ int main(void)
     RUN_TEST(test_health_report_during_probe_prevents_reboot);
     RUN_TEST(test_health_probe_result_without_new_report_counts_normally);
     RUN_TEST(test_health_ok_connect_probe_clears_past_cycles);
+    RUN_TEST(test_judge_pending_within_a_second_is_the_same_failure);
+    RUN_TEST(test_judge_pending_as_first_failure);
+    RUN_TEST(test_judge_fast_errors_take_two_seconds);
+    RUN_TEST(test_judge_needs_two_seconds_since_the_first_probe);
+    RUN_TEST(test_judge_late_answer_starts_the_count_again);
+    RUN_TEST(test_judge_late_answer_keeps_the_cycles);
+    RUN_TEST(test_judge_answer_resets_everything);
+    RUN_TEST(test_judge_input_during_the_probe_means_alive);
+    RUN_TEST(test_judge_input_between_probes_means_alive);
+    RUN_TEST(test_judge_survives_clock_wraparound);
+    RUN_TEST(test_judge_two_cycles_then_reboot);
+    RUN_TEST(test_settle_keyboard_missing_after_a_cycle);
+    RUN_TEST(test_settle_applies_to_every_cycle_then_reboot);
+    RUN_TEST(test_settle_unplugged_without_a_cycle_is_never_judged);
+    RUN_TEST(test_power_on_is_retried_for_three_seconds);
     RUN_TEST(test_restart_six_times_then_one_cycle);
     RUN_TEST(test_restart_survives_clock_wraparound);
     RUN_TEST(test_restart_overdue_deadline_means_no_wait);
