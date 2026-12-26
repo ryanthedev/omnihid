@@ -122,6 +122,7 @@ typedef struct {
     hid_host_device_handle_t handle;     /* NULL for HEALTH_PROBE */
     hid_host_dev_params_t    params;     /* valid for interface events */
     uint32_t                 at_ms;      /* TRANSFER_ERROR: when it happened */
+    uint64_t                 id;         /* CONNECTED: see usb_iface_id() */
     bool                     self_close; /* DISCONNECTED caused by our own close */
 } usb_event_t;
 
@@ -698,6 +699,30 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
     }
 }
 
+/* The same interface of the same device after it enumerates again. The USB
+ * address changes each time, so this is vendor, product and interface number.
+ * Two identical devices share it. Reads cached descriptors, asks the device
+ * nothing.
+ *
+ * Only for hid_host_device_callback(): hid_host_get_device_info() reads the
+ * parent device without checking that it still exists, and the driver frees
+ * that on this same task. On usb_event_task an unplug could get in between. */
+static uint64_t usb_iface_id(hid_host_device_handle_t handle)
+{
+    static hid_host_dev_info_t info;   /* about 400 bytes: not on the stack */
+    hid_host_dev_params_t params = { 0 };
+    esp_err_t err = hid_host_device_get_params(handle, &params);
+    if (err == ESP_OK) {
+        err = hid_host_get_device_info(handle, &info);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "iface %u: no device info (%s)", (unsigned)params.iface_num,
+                 esp_err_to_name(err));
+        return params.iface_num;
+    }
+    return ((uint64_t)info.VID << 32) | ((uint64_t)info.PID << 16) | params.iface_num;
+}
+
 /* -------------------------------------------------------------------------
  * hid_host_device_callback -- fires from HID background task when a new
  * HID device is detected. Puts the event on s_event_queue for processing
@@ -718,6 +743,7 @@ static void hid_host_device_callback(hid_host_device_handle_t handle,
     const usb_event_t evt = {
         .kind   = USB_EVT_CONNECTED,
         .handle = handle,
+        .id     = usb_iface_id(handle),
     };
     usb_event_post(&evt);
 }
@@ -888,26 +914,11 @@ static bool usb_self_close(hid_host_device_handle_t handle)
  * Slots of started interfaces, shared by s_restart and s_ifaces.
  * ------------------------------------------------------------------------- */
 
-/* The same interface of the same device after it enumerates again. The USB
- * address changes each time, so this is vendor, product and interface number.
- * Two identical devices share it. Reads cached descriptors, asks the device
- * nothing. */
-static uint64_t usb_iface_id(hid_host_device_handle_t handle, uint8_t iface_num)
-{
-    static hid_host_dev_info_t info;   /* about 400 bytes: not on the stack */
-    esp_err_t err = hid_host_get_device_info(handle, &info);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "iface %u: no device info (%s)", (unsigned)iface_num,
-                 esp_err_to_name(err));
-        return iface_num;
-    }
-    return ((uint64_t)info.VID << 32) | ((uint64_t)info.PID << 16) | iface_num;
-}
-
 /* Before the start, so the first report or error already finds the slot. */
-static bool usb_iface_add(hid_host_device_handle_t handle, uint8_t iface_num)
+static bool usb_iface_add(hid_host_device_handle_t handle, uint8_t iface_num,
+                          uint64_t id)
 {
-    int slot = usb_restart_connect(&s_restart, handle, usb_iface_id(handle, iface_num));
+    int slot = usb_restart_connect(&s_restart, handle, id);
     if (slot < 0) {
         return false;
     }
@@ -932,7 +943,7 @@ static void usb_iface_remove(hid_host_device_handle_t handle)
 /* -------------------------------------------------------------------------
  * USB_EVT_CONNECTED: open, filter, configure and start one interface.
  * ------------------------------------------------------------------------- */
-static void usb_on_connected(hid_host_device_handle_t handle)
+static void usb_on_connected(hid_host_device_handle_t handle, uint64_t id)
 {
     hid_host_dev_params_t params;
     esp_err_t err = hid_host_device_get_params(handle, &params);
@@ -1014,7 +1025,7 @@ static void usb_on_connected(hid_host_device_handle_t handle)
         }
     }
 
-    if (!usb_iface_add(handle, params.iface_num)) {
+    if (!usb_iface_add(handle, params.iface_num, id)) {
         /* More interfaces than host channels: the open should have failed. */
         ESP_LOGE(TAG, "iface %u: no free slot -- not started", (unsigned)params.iface_num);
         usb_self_close(handle);
@@ -1304,7 +1315,7 @@ static void usb_handle_event(const usb_event_t *evt)
 {
     switch (evt->kind) {
     case USB_EVT_CONNECTED:
-        usb_on_connected(evt->handle);
+        usb_on_connected(evt->handle, evt->id);
         break;
     case USB_EVT_DISCONNECTED:
         usb_on_disconnected(evt);
