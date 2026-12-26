@@ -16,5 +16,5 @@ idf_component_register(
           "adapters/usb_hid_adapter.c"
           "adapters/usb_snapshot.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_driver_gpio esp_hid nvs_flash usb espressif__usb_host_hid
+    REQUIRES esp_driver_gpio esp_hid nvs_flash usb usb_host_hid
 )
