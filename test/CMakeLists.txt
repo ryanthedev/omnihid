@@ -107,6 +107,15 @@ add_executable(test_nvs_bond_manager test_nvs_bond_manager.c)
 target_include_directories(test_nvs_bond_manager PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES})
 target_link_libraries(test_nvs_bond_manager PRIVATE unity)
 
+# test_hid_host_ctrl: control transfers of the vendored USB HID driver. The
+# driver .c file is #included by the test. It is Espressif's code, written for
+# fewer warnings than ours, so those are off for this target only.
+set(HID_HOST_DIR "${CMAKE_SOURCE_DIR}/../components/usb_host_hid")
+add_executable(test_hid_host_ctrl test_hid_host_ctrl.c)
+target_include_directories(test_hid_host_ctrl PRIVATE ${MOCKS_DIR} ${HID_HOST_DIR} ${HID_HOST_DIR}/include)
+target_compile_options(test_hid_host_ctrl PRIVATE -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function)
+target_link_libraries(test_hid_host_ctrl PRIVATE unity)
+
 add_executable(test_boot_button test_boot_button.c)
 target_include_directories(test_boot_button PRIVATE ${CORE_INCLUDES})
 target_link_libraries(test_boot_button PRIVATE unity)
@@ -129,6 +138,7 @@ add_custom_target(run_tests
     COMMAND test_nvs_bond_manager
     COMMAND test_usb_recovery
     COMMAND test_hid_desc_filter
-    DEPENDS test_vial_rgb test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_mic_chords test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter
+    COMMAND test_hid_host_ctrl
+    DEPENDS test_vial_rgb test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_mic_chords test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter test_hid_host_ctrl
     COMMENT "Running all omnihid tests"
 )

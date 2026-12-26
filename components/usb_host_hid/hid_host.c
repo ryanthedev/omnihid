@@ -1017,7 +1017,9 @@ static void ctrl_xfer_done(usb_transfer_t *ctrl_xfer)
  * @return
  *   - ESP_OK if the transfer was successful
  *   - ESP_ERR_TIMEOUT if the transfer was not completed within the specified timeout
- *   - ESP_ERR_INVALID_RESPONSE if the transfer completed with an error status or incorrect number of bytes transferred
+ *   - ESP_ERR_NOT_FINISHED if an earlier transfer that timed out is still pending
+ *   - ESP_ERR_INVALID_RESPONSE if the device answered with a STALL or with an incorrect number of bytes
+ *   - ESP_FAIL if the transfer ended with any other status (bus error, canceled, device gone)
  */
 static esp_err_t hid_control_transfer(hid_device_t *hid_device,
                                       size_t len,
@@ -1033,6 +1035,10 @@ static esp_err_t hid_control_transfer(hid_device_t *hid_device,
     ctrl_xfer->timeout_ms = timeout_ms;
     ctrl_xfer->num_bytes = len;
 
+    // A transfer that timed out earlier may have completed since then and given the semaphore.
+    // That must not pass for the completion of the transfer submitted below.
+    xSemaphoreTake(hid_device->ctrl_xfer_done, 0);
+
     HID_RETURN_ON_ERROR( usb_host_transfer_submit_control(s_hid_driver->client_handle, ctrl_xfer),
                          "Unable to submit control transfer");
 
@@ -1041,6 +1047,11 @@ static esp_err_t hid_control_transfer(hid_device_t *hid_device,
     // In case transfer was not finished, error in USB LIB. This is EP0, USBH will reset the endpoint.
     HID_RETURN_ON_FALSE(received == pdTRUE, ESP_ERR_TIMEOUT, "Control transfer timeout");
     // Check transfer status
+    HID_RETURN_ON_FALSE(ctrl_xfer->status != USB_TRANSFER_STATUS_STALL, ESP_ERR_INVALID_RESPONSE, "Control transfer stalled");
+    if (ctrl_xfer->status != USB_TRANSFER_STATUS_COMPLETED) {
+        ESP_LOGE(TAG, "Control transfer failed, status %d", (int)ctrl_xfer->status);
+        return ESP_FAIL;
+    }
     // Device can return less data than requested, but it must not return more data than requested
     HID_RETURN_ON_FALSE(ctrl_xfer->actual_num_bytes <= ctrl_xfer->num_bytes, ESP_ERR_INVALID_RESPONSE, "Incorrect number of bytes transferred");
 
@@ -1213,11 +1224,13 @@ static esp_err_t hid_class_request_set(hid_device_t *hid_device,
  * @param[in] hid_device    Pointer to HID device structure
  * @param[in] req           Pointer to a class specific request structure
  * @param[out] out_length   Length of the response in data buffer of req struct
+ * @param[in] timeout_ms    Timeout in ms, for the device lock and for the transfer
  * @return esp_err_t
  */
 static esp_err_t hid_class_request_get(hid_device_t *hid_device,
                                        const hid_class_request_t *req,
-                                       size_t *out_length)
+                                       size_t *out_length,
+                                       uint32_t timeout_ms)
 {
     esp_err_t ret;
     HID_RETURN_ON_INVALID_ARG(hid_device);
@@ -1225,7 +1238,7 @@ static esp_err_t hid_class_request_get(hid_device_t *hid_device,
 
     usb_transfer_t *ctrl_xfer = hid_device->ctrl_xfer;
 
-    HID_RETURN_ON_ERROR( hid_device_try_lock(hid_device, DEFAULT_TIMEOUT_MS),
+    HID_RETURN_ON_ERROR( hid_device_try_lock(hid_device, timeout_ms),
                          "HID Device is busy by other task");
 
     usb_setup_packet_t *setup = (usb_setup_packet_t *)ctrl_xfer->data_buffer;
@@ -1240,20 +1253,24 @@ static esp_err_t hid_class_request_get(hid_device_t *hid_device,
 
     ret = hid_control_transfer(hid_device,
                                USB_SETUP_PACKET_SIZE + setup->wLength,
-                               DEFAULT_TIMEOUT_MS);
+                               timeout_ms);
 
     if (ESP_OK == ret) {
-        // We do not need the setup data, which is still in the transfer data buffer
-        ctrl_xfer->actual_num_bytes -= USB_SETUP_PACKET_SIZE;
-        // Copy data if the size is ok
-        if (ctrl_xfer->actual_num_bytes <= req->wLength) {
-            memcpy(req->data, ctrl_xfer->data_buffer + USB_SETUP_PACKET_SIZE, ctrl_xfer->actual_num_bytes);
-            // return actual num bytes of response
-            if (out_length) {
-                *out_length = ctrl_xfer->actual_num_bytes;
-            }
-        } else {
+        if (ctrl_xfer->actual_num_bytes < USB_SETUP_PACKET_SIZE) {
             ret = ESP_ERR_INVALID_SIZE;
+        } else {
+            // We do not need the setup data, which is still in the transfer data buffer
+            const size_t response_len = ctrl_xfer->actual_num_bytes - USB_SETUP_PACKET_SIZE;
+            // Copy data if the size is ok
+            if (response_len <= req->wLength) {
+                memcpy(req->data, ctrl_xfer->data_buffer + USB_SETUP_PACKET_SIZE, response_len);
+                // return actual num bytes of response
+                if (out_length) {
+                    *out_length = response_len;
+                }
+            } else {
+                ret = ESP_ERR_INVALID_SIZE;
+            }
         }
     }
 
@@ -1926,7 +1943,7 @@ esp_err_t hid_class_request_get_report(hid_host_device_handle_t hid_dev_handle,
         .data = report
     };
 
-    return hid_class_request_get(iface->parent, &get_report, report_length);
+    return hid_class_request_get(iface->parent, &get_report, report_length, DEFAULT_TIMEOUT_MS);
 }
 
 esp_err_t hid_class_request_get_idle(hid_host_device_handle_t hid_dev_handle,
@@ -1948,7 +1965,7 @@ esp_err_t hid_class_request_get_idle(hid_host_device_handle_t hid_dev_handle,
         .data = tmp
     };
 
-    HID_RETURN_ON_ERROR( hid_class_request_get(iface->parent, &get_idle, NULL),
+    HID_RETURN_ON_ERROR( hid_class_request_get(iface->parent, &get_idle, NULL, DEFAULT_TIMEOUT_MS),
                          "HID class request transfer failure");
 
     *idle_rate = tmp[0];
@@ -1958,6 +1975,13 @@ esp_err_t hid_class_request_get_idle(hid_host_device_handle_t hid_dev_handle,
 
 esp_err_t hid_class_request_get_protocol(hid_host_device_handle_t hid_dev_handle,
                                          hid_report_protocol_t *protocol)
+{
+    return hid_class_request_get_protocol_timeout(hid_dev_handle, protocol, DEFAULT_TIMEOUT_MS);
+}
+
+esp_err_t hid_class_request_get_protocol_timeout(hid_host_device_handle_t hid_dev_handle,
+                                                 hid_report_protocol_t *protocol,
+                                                 uint32_t timeout_ms)
 {
     hid_iface_t *iface = get_iface_by_handle(hid_dev_handle);
 
@@ -1974,8 +1998,10 @@ esp_err_t hid_class_request_get_protocol(hid_host_device_handle_t hid_dev_handle
         .data = tmp
     };
 
-    HID_RETURN_ON_ERROR( hid_class_request_get(iface->parent, &get_proto, NULL),
+    size_t length = 0;
+    HID_RETURN_ON_ERROR( hid_class_request_get(iface->parent, &get_proto, &length, timeout_ms),
                          "HID class request failure");
+    HID_RETURN_ON_FALSE(length == sizeof(tmp), ESP_ERR_INVALID_SIZE, "Empty reply to Get_Protocol");
 
     *protocol = (hid_report_protocol_t) tmp[0];
     return ESP_OK;

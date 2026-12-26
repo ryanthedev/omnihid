@@ -43,4 +43,8 @@ int  xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks);
 int  xSemaphoreGive(SemaphoreHandle_t sem);
 
 SemaphoreHandle_t xSemaphoreCreateBinary(void);
+
+typedef struct { int unused; } StaticSemaphore_t;
+SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *buffer);
+void vSemaphoreDelete(SemaphoreHandle_t sem);
 #endif /* MOCK_SEMPHR_H */

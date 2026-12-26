@@ -163,7 +163,7 @@ omnihid/
 - **ESP-IDF v5.3.2** with CMake. Not Arduino, not PlatformIO. Use `idf.py` exclusively.
 - **NimBLE** for BLE (not Bluedroid). Configured via `CONFIG_BT_NIMBLE_ENABLED=y`. Supports simultaneous Central + Peripheral roles.
 - **esp_hid component** for HOGP service. Uses `esp_hidd_dev_*` API for BLE HID device output.
-- **USB Host HID class driver** (`usb_host_hid` managed component) for reading USB keyboard/mouse.
+- **USB Host HID class driver** (`usb_host_hid`, vendored in `components/`) for reading USB keyboard/mouse.
 - **Boot protocol** for USB HID input (simpler, universally supported). Report protocol for BLE output.
 - **Hub support requires ESP-IDF 5.4+** — current 5.3.2 cannot enumerate USB hubs. Upgrade planned.
 - **Console via UART0** at 115200 baud through CH343P bridge. Must use `stty -hupcl` before reading with `cat` to prevent DTR-triggered resets.

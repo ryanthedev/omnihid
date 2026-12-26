@@ -382,10 +382,30 @@ esp_err_t hid_class_request_get_idle(hid_host_device_handle_t hid_dev_handle,
  * @return
  *      - ESP_OK on success
  *      - ESP_ERR_INVALID_ARG if hid_dev_handle or protocol is invalid
+ *      - ESP_ERR_INVALID_RESPONSE if the device rejects the request (STALL)
+ *      - ESP_ERR_INVALID_SIZE if the reply is empty
+ *      - ESP_ERR_TIMEOUT if the device does not answer within 5000 ms
+ *      - ESP_ERR_NOT_FINISHED if an earlier request that timed out is still pending
  *      - Other error codes from lower layers
  */
 esp_err_t hid_class_request_get_protocol(hid_host_device_handle_t hid_dev_handle,
                                          hid_report_protocol_t *protocol);
+
+/**
+ * @brief Send a HID class-specific Get_Protocol request with a timeout.
+ *
+ * Same as hid_class_request_get_protocol(), but the caller chooses how long to wait.
+ * A request that times out stays pending until the device answers or disconnects.
+ *
+ * @param[in] hid_dev_handle HID device handle.
+ * @param[out] protocol Pointer to the current HID report protocol.
+ * @param[in] timeout_ms Timeout in ms
+ *
+ * @return See hid_class_request_get_protocol()
+ */
+esp_err_t hid_class_request_get_protocol_timeout(hid_host_device_handle_t hid_dev_handle,
+                                                 hid_report_protocol_t *protocol,
+                                                 uint32_t timeout_ms);
 
 /**
  * @brief Send a HID class-specific Set_Report request.

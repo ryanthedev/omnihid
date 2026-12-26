@@ -1,3 +1,19 @@
+> **OmniHID copy.** This is `espressif/usb_host_hid` 1.3.0 from the ESP Component
+> Registry (esp-usb commit `6a0c2f11f0509d7fda8647d138ce6b96fcc0a691`, Apache-2.0,
+> see `LICENSE`), without `test_app`, `host_test` and `CHECKSUMS.json`. It takes the
+> place of the registry version because it is a component of this project. We changed
+> `hid_host.c` and `include/usb/hid_host.h`:
+>
+> - A control transfer discards a stale completion before it is submitted, and checks
+>   the status afterwards: a STALL is `ESP_ERR_INVALID_RESPONSE`, any other failure
+>   `ESP_FAIL`. Both used to look like success with 0 bytes.
+> - A reply shorter than the setup packet is `ESP_ERR_INVALID_SIZE`, never a copy with
+>   a negative length. `hid_class_request_get_protocol()` also returns it for an empty
+>   reply.
+> - New: `hid_class_request_get_protocol_timeout()`, with a timeout in ms.
+>
+> `test/test_hid_host_ctrl.c` in this repository tests these changes.
+
 # USB Host HID (Human Interface Device) Driver
 
 [![Component Registry](https://components.espressif.com/components/espressif/usb_host_hid/badge.svg)](https://components.espressif.com/components/espressif/usb_host_hid) ![maintenance-status](https://img.shields.io/badge/maintenance-passively--maintained-yellowgreen.svg) ![changelog](https://img.shields.io/badge/Keep_a_Changelog-blue?logo=keepachangelog&logoColor=E05735)

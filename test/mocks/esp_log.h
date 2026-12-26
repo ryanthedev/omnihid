@@ -13,5 +13,7 @@ static int mock_logw_calls __attribute__((unused)) = 0;
 #define ESP_LOGW(tag, ...) do { mock_logw_calls++; if(0) printf(__VA_ARGS__); } while(0)
 #define ESP_LOGI(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
 #define ESP_LOGD(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
+#define ESP_EARLY_LOGE ESP_LOGE
+#define ESP_LOG_BUFFER_HEXDUMP(tag, buf, len, level) ((void)0)
 #define ESP_LOGV(tag, ...) do { if(0) printf(__VA_ARGS__); } while(0)
 #endif

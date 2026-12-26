@@ -13,4 +13,5 @@ BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name,
 void xTaskNotifyGive(TaskHandle_t task);
 uint32_t ulTaskNotifyTake(int clear, TickType_t timeout);
 void vTaskSuspend(TaskHandle_t task);
+void vTaskDelete(TaskHandle_t task);
 #endif
