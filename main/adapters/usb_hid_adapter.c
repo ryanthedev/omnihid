@@ -18,7 +18,8 @@
  *      order, so two tasks never race over one handle:
  *        - CONNECTED: open, filter by report descriptor, set_protocol, start.
  *        - DISCONNECTED: the second hid_host_device_close() that frees it.
- *        - TRANSFER_ERROR: stop + start the interface (or cycle the port).
+ *        - TRANSFER_ERROR: store a deadline for a stop + start; the queue wait
+ *          ends at the nearest deadline (core/usb_recovery.h, usb_restart_*).
  *        - HEALTH_PROBE: ask the idle keyboard GET_PROTOCOL (see below).
  *      Blocking USB control transfers are safe here; they are not safe in
  *      the driver's callbacks.
@@ -53,6 +54,7 @@
  *   vendor raw HID, consumer control and the like are closed again at once.
  */
 #include "adapters/usb_hid_adapter.h"
+#include "adapters/usb_snapshot.h"
 #include "adapters/vial_rgb_adapter.h"
 #include "core/vial_rgb.h"
 #include <inttypes.h>
@@ -119,6 +121,7 @@ typedef struct {
     usb_evt_kind_t           kind;
     hid_host_device_handle_t handle;     /* NULL for HEALTH_PROBE */
     hid_host_dev_params_t    params;     /* valid for interface events */
+    uint32_t                 at_ms;      /* TRANSFER_ERROR: when it happened */
     bool                     self_close; /* DISCONNECTED caused by our own close */
 } usb_event_t;
 
@@ -212,6 +215,37 @@ static volatile bool s_probe_pending = false;
 
 /* Runtime health policy state; owned by usb_event_task. */
 static usb_health_t s_health;
+
+/* Restart policy for failed IN transfers; owned by usb_event_task. */
+static usb_restart_t s_restart;
+
+/* What the HID callback tells usb_event_task about each started interface.
+ * Same slot numbers as s_restart. usb_event_task sets a slot up before the
+ * interface starts and clears it on disconnect; the callback writes the rest. */
+typedef struct {
+    hid_host_device_handle_t volatile handle;   /* NULL: free */
+    volatile uint32_t reports;         /* input reports since the connect */
+    volatile uint32_t last_report_ms;  /* valid if reports > 0 */
+    volatile bool     gone;            /* DISCONNECTED fired: handle is dead,
+                                        * its event is still in the queue */
+    uint8_t           iface_num;
+} usb_iface_t;
+
+static usb_iface_t s_ifaces[USB_RESTART_SLOTS];
+
+/* Evidence for a freeze; both owned by usb_event_task. */
+static usb_probe_stats_t s_probe_stats;
+static bool s_baseline_due = false;    /* no healthy snapshot since connect */
+
+static usb_iface_t *usb_iface_find(hid_host_device_handle_t handle)
+{
+    for (int i = 0; i < USB_RESTART_SLOTS; i++) {
+        if (s_ifaces[i].handle == handle) {
+            return &s_ifaces[i];
+        }
+    }
+    return NULL;
+}
 
 #define USB_HEALTH_POLL_MS 2000
 
@@ -378,7 +412,8 @@ static uint8_t s_prev_mouse_buttons = 0;
  *   The next connect event re-opens and starts the device.
  *
  * TRANSFER_ERROR:
- *   Queue a stop + start for usb_event_task; the driver will not resubmit.
+ *   Tell usb_event_task, which restarts the interface after a delay; the
+ *   driver will not resubmit.
  * ------------------------------------------------------------------------- */
 static void hid_host_interface_callback(hid_host_device_handle_t handle,
                                         const hid_host_interface_event_t event,
@@ -399,7 +434,13 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
         uint8_t data[64] = { 0 };
         size_t  data_len = 0;
 
-        s_last_usb_report_ms = now_ms();
+        uint32_t report_ms = now_ms();
+        s_last_usb_report_ms = report_ms;
+        usb_iface_t *iface = usb_iface_find(handle);
+        if (iface != NULL) {
+            iface->last_report_ms = report_ms;
+            iface->reports = iface->reports + 1u;
+        }
 
         err = hid_host_device_get_raw_input_report_data(handle, data,
                                                         sizeof(data),
@@ -576,6 +617,11 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
     }
 
     case HID_HOST_INTERFACE_EVENT_DISCONNECTED: {
+        usb_iface_t *iface = usb_iface_find(handle);
+        if (iface != NULL) {
+            iface->gone = true;   /* no restart may touch the handle now */
+        }
+
         usb_event_t evt = {
             .kind       = USB_EVT_DISCONNECTED,
             .handle     = handle,
@@ -634,12 +680,13 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
         /* hid_host.c does NOT resubmit the IN transfer after an error, so
          * without a restart this interface is silent for good -- the frozen
          * keyboard seen in the field. usb_event_task stops and restarts it. */
-        ESP_LOGW(TAG, "USB HID transfer error (protocol=%s, iface=%u) -- restarting",
+        ESP_LOGW(TAG, "USB HID transfer error (protocol=%s, iface=%u)",
                  s_proto_names[params.proto], (unsigned)params.iface_num);
         const usb_event_t evt = {
             .kind   = USB_EVT_TRANSFER_ERROR,
             .handle = handle,
             .params = params,
+            .at_ms  = now_ms(),
         };
         usb_event_post(&evt);
         break;
@@ -748,6 +795,43 @@ static void cycle_after_fault(void)
     cycle_root_port();
 }
 
+/* -------------------------------------------------------------------------
+ * Evidence for a frozen keyboard. Only reads: no USB requests, no register
+ * writes. Everything is in RAM before the first line is printed, because the
+ * lines take a good part of a second on the UART. README has how to read it.
+ * ------------------------------------------------------------------------- */
+static void usb_log_evidence(const char *prefix)
+{
+    uint32_t reports[USB_RESTART_SLOTS];
+    uint32_t age_ms[USB_RESTART_SLOTS];
+    int64_t  uptime_ms = esp_timer_get_time() / 1000;
+    uint32_t probes_ok = usb_probe_stats_ok_count(&s_probe_stats, s_last_usb_report_ms);
+
+    for (int i = 0; i < USB_RESTART_SLOTS; i++) {
+        reports[i] = s_ifaces[i].reports;
+        uint32_t last_ms = s_ifaces[i].last_report_ms;   /* before the clock */
+        age_ms[i] = now_ms() - last_ms;
+    }
+    usb_snapshot_capture();
+
+    ESP_LOGW(TAG, "%s uptime_ms=%" PRId64 " probes_ok_since_report=%" PRIu32
+                  " slowest_ok_probe_ms=%" PRIu32,
+             prefix, uptime_ms, probes_ok, s_probe_stats.slowest_ms);
+    for (int i = 0; i < USB_RESTART_SLOTS; i++) {
+        if (s_ifaces[i].handle == NULL) {
+            continue;
+        }
+        if (reports[i] == 0) {
+            ESP_LOGW(TAG, "%s iface=%u reports=0", prefix,
+                     (unsigned)s_ifaces[i].iface_num);
+        } else {
+            ESP_LOGW(TAG, "%s iface=%u reports=%" PRIu32 " ms_since_report=%" PRIu32,
+                     prefix, (unsigned)s_ifaces[i].iface_num, reports[i], age_ms[i]);
+        }
+    }
+    usb_snapshot_print(prefix);
+}
+
 void usb_hid_adapter_trigger_diag_recover(void)
 {
     const usb_event_t evt = { .kind = USB_EVT_DIAG_RECOVER };
@@ -759,6 +843,7 @@ void usb_hid_adapter_trigger_diag_recover(void)
 static void usb_on_diag_recover(void)
 {
     ESP_LOGW(TAG, "=== MANUAL DIAGNOSTIC DUMP (BOOT button) ===");
+    usb_log_evidence("USB_BASELINE");   /* before GET_PROTOCOL disturbs the bus */
     uint32_t last = s_last_usb_report_ms;
     uint64_t uptime = esp_timer_get_time() / 1000;
     ESP_LOGI(TAG, "uptime_ms=%" PRIu64 " ms_since_last_usb_report=%" PRIu32,
@@ -797,6 +882,51 @@ static bool usb_self_close(hid_host_device_handle_t handle)
         ESP_LOGW(TAG, "hid_host_device_close failed: %s", esp_err_to_name(err));
     }
     return err == ESP_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Slots of started interfaces, shared by s_restart and s_ifaces.
+ * ------------------------------------------------------------------------- */
+
+/* The same interface of the same device after it enumerates again. The USB
+ * address changes each time, so this is vendor, product and interface number.
+ * Two identical devices share it. Reads cached descriptors, asks the device
+ * nothing. */
+static uint64_t usb_iface_id(hid_host_device_handle_t handle, uint8_t iface_num)
+{
+    static hid_host_dev_info_t info;   /* about 400 bytes: not on the stack */
+    esp_err_t err = hid_host_get_device_info(handle, &info);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "iface %u: no device info (%s)", (unsigned)iface_num,
+                 esp_err_to_name(err));
+        return iface_num;
+    }
+    return ((uint64_t)info.VID << 32) | ((uint64_t)info.PID << 16) | iface_num;
+}
+
+/* Before the start, so the first report or error already finds the slot. */
+static bool usb_iface_add(hid_host_device_handle_t handle, uint8_t iface_num)
+{
+    int slot = usb_restart_connect(&s_restart, handle, usb_iface_id(handle, iface_num));
+    if (slot < 0) {
+        return false;
+    }
+    usb_iface_t *iface = &s_ifaces[slot];
+    iface->reports = 0;
+    iface->last_report_ms = 0;
+    iface->gone = false;
+    iface->iface_num = iface_num;
+    iface->handle = handle;   /* last: the HID callback looks for this */
+    return true;
+}
+
+static void usb_iface_remove(hid_host_device_handle_t handle)
+{
+    usb_iface_t *iface = usb_iface_find(handle);
+    if (iface != NULL) {
+        iface->handle = NULL;
+    }
+    usb_restart_disconnect(&s_restart, handle);
 }
 
 /* -------------------------------------------------------------------------
@@ -884,12 +1014,20 @@ static void usb_on_connected(hid_host_device_handle_t handle)
         }
     }
 
+    if (!usb_iface_add(handle, params.iface_num)) {
+        /* More interfaces than host channels: the open should have failed. */
+        ESP_LOGE(TAG, "iface %u: no free slot -- not started", (unsigned)params.iface_num);
+        usb_self_close(handle);
+        return;
+    }
+
     /* Begin receiving input reports. The interface callback will fire
      * for each report from this point on. */
     err = hid_host_device_start(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "hid_host_device_start failed: %s",
                  esp_err_to_name(err));
+        usb_iface_remove(handle);
         /* Close on start failure to avoid a leaked open handle */
         usb_self_close(handle);
         return;
@@ -902,6 +1040,8 @@ static void usb_on_connected(hid_host_device_handle_t handle)
         params.proto == HID_PROTOCOL_KEYBOARD) {
         s_kb_handle = handle;
         s_kb_lost = false;
+        s_probe_stats = (usb_probe_stats_t){ 0 };
+        s_baseline_due = true;
 
         /* The health probe is GET_PROTOCOL. Try it once now: a keyboard that
          * STALLs it (the driver reports ESP_ERR_INVALID_RESPONSE, or
@@ -936,6 +1076,7 @@ static void usb_on_connected(hid_host_device_handle_t handle)
  * ------------------------------------------------------------------------- */
 static void usb_on_disconnected(const usb_event_t *evt)
 {
+    usb_iface_remove(evt->handle);   /* also cancels a pending restart */
     if (evt->handle == s_kb_handle) {
         s_kb_handle = NULL;
         s_kb_lost = false;
@@ -948,30 +1089,88 @@ static void usb_on_disconnected(const usb_event_t *evt)
 }
 
 /* -------------------------------------------------------------------------
- * USB_EVT_TRANSFER_ERROR: the driver left the IN transfer dead; restart it.
+ * Transfer errors: the driver left the IN transfer dead. The policy
+ * (core/usb_recovery.h) says when to restart it and when to stop trying.
  * ------------------------------------------------------------------------- */
+static void usb_transfer_failed(const usb_iface_t *iface, uint32_t at_ms)
+{
+    switch (usb_restart_on_error(&s_restart, iface->handle, at_ms)) {
+    case USB_RESTART_IGNORE:
+    case USB_RESTART_LATER:     /* usb_event_task wakes up for the deadline */
+        break;
+    case USB_RESTART_CYCLE:
+        ESP_LOGW(TAG, "iface %u: still failing after %u restarts -- power-cycling "
+                      "the USB port", (unsigned)iface->iface_num, USB_RESTART_MAX);
+        cycle_after_fault();
+        break;
+    case USB_RESTART_GIVE_UP:
+        ESP_LOGE(TAG, "iface %u: still failing after %u USB port power cycles -- "
+                      "left stopped until it is connected again",
+                 (unsigned)iface->iface_num, USB_HEALTH_MAX_CYCLES);
+        if (iface->handle == s_kb_handle) {
+            /* Those cycles must not count towards a reboot later on. */
+            usb_health_init(&s_health);
+        }
+        break;
+    }
+}
+
 static void usb_on_transfer_error(const usb_event_t *evt)
 {
-    esp_err_t stop = hid_host_device_stop(evt->handle);
-    if (stop == ESP_ERR_INVALID_STATE || stop == ESP_ERR_NOT_FOUND) {
-        /* Not started any more: it is being closed (unplug or our own close,
-         * whose DISCONNECTED is queued behind this). Nothing to restart. */
-        ESP_LOGI(TAG, "iface %u no longer active (%s) -- not restarting",
-                 (unsigned)evt->params.iface_num, esp_err_to_name(stop));
-        return;
-    }
-
-    esp_err_t start = (stop == ESP_OK) ? hid_host_device_start(evt->handle) : stop;
-    if (stop == ESP_OK && start == ESP_OK) {
-        ESP_LOGI(TAG, "iface %u restarted after transfer error",
+    const usb_iface_t *iface = usb_iface_find(evt->handle);
+    if (iface == NULL || iface->gone) {
+        /* Closed, or its DISCONNECTED is in the queue behind this. */
+        ESP_LOGI(TAG, "iface %u is gone -- not restarting",
                  (unsigned)evt->params.iface_num);
         return;
     }
+    usb_transfer_failed(iface, evt->at_ms);
+}
 
-    ESP_LOGE(TAG, "iface %u restart failed (stop=%s start=%s) -- power-cycling the USB port",
-             (unsigned)evt->params.iface_num, esp_err_to_name(stop),
+/* Restart the one interface whose deadline has passed longest ago, if any.
+ * One per call, so queued events get their turn in between. */
+static void usb_restart_due_iface(void)
+{
+    int slot = usb_restart_take_due(&s_restart, now_ms());
+    if (slot < 0 || s_ifaces[slot].gone) {
+        return;
+    }
+    const usb_iface_t *iface = &s_ifaces[slot];
+
+    esp_err_t stop = hid_host_device_stop(iface->handle);
+    if (stop == ESP_ERR_INVALID_STATE || stop == ESP_ERR_NOT_FOUND) {
+        /* Not started any more: it is being closed, its DISCONNECTED is on
+         * the way. Nothing to restart. */
+        ESP_LOGI(TAG, "iface %u no longer active (%s) -- not restarting",
+                 (unsigned)iface->iface_num, esp_err_to_name(stop));
+        return;
+    }
+    esp_err_t start = (stop == ESP_OK) ? hid_host_device_start(iface->handle) : stop;
+    if (start == ESP_OK) {
+        ESP_LOGI(TAG, "iface %u restarted (%u of %u)", (unsigned)iface->iface_num,
+                 (unsigned)s_restart.slots[slot].errors, USB_RESTART_MAX);
+        return;
+    }
+    if (iface->gone) {
+        return;   /* unplugged between the stop and the start */
+    }
+    /* Counts as the next error in a row, so it waits longer and is bounded
+     * the same way. An unplug still on its way cancels it. */
+    ESP_LOGW(TAG, "iface %u restart failed (stop=%s start=%s)",
+             (unsigned)iface->iface_num, esp_err_to_name(stop),
              stop == ESP_OK ? esp_err_to_name(start) : "skipped");
-    cycle_after_fault();
+    usb_transfer_failed(iface, now_ms());
+}
+
+/* Pass on the reports the HID callback has counted. Runs before each event
+ * is handled: a report that came before an error must clear the count first. */
+static void usb_sync_reports(void)
+{
+    for (int i = 0; i < USB_RESTART_SLOTS; i++) {
+        if (s_ifaces[i].handle != NULL) {
+            usb_restart_on_reports(&s_restart, i, s_ifaces[i].reports);
+        }
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -985,6 +1184,10 @@ static void usb_on_health_probe(void)
         return;   /* reports flowed since the probe was queued */
     }
 
+    if (usb_restart_is_stopped(&s_restart, s_kb_handle)) {
+        return;   /* given up after transfer errors: wait for a new connect */
+    }
+
     usb_health_action_t action;
     if (s_kb_handle == NULL || s_kb_lost) {
         action = usb_health_on_missing(&s_health);
@@ -992,7 +1195,9 @@ static void usb_on_health_probe(void)
         return;
     } else {
         hid_report_protocol_t proto;
+        uint32_t started_ms = now_ms();
         esp_err_t err = hid_class_request_get_protocol(s_kb_handle, &proto);
+        uint32_t took_ms = now_ms() - started_ms;
         if (s_kb_lost) {
             return;  /* unplugged while GET_PROTOCOL blocked */
         }
@@ -1010,9 +1215,19 @@ static void usb_on_health_probe(void)
                          esp_err_to_name(err), (unsigned)(s_health.fails + 1u),
                          (unsigned)s_health.cycles);
             }
+        } else {
+            usb_probe_stats_ok(&s_probe_stats, took_ms, last_report_ms);
+            if (s_baseline_due && last_report_ms == s_health.last_report_ms) {
+                s_baseline_due = false;
+                usb_log_evidence("USB_BASELINE");
+            }
         }
         action = usb_health_on_probe_result(&s_health, err == ESP_OK,
                                             last_report_ms);
+    }
+
+    if (action != USB_HEALTH_NONE) {
+        usb_log_evidence("USB_FREEZE");   /* the cycle destroys it */
     }
 
     switch (action) {
@@ -1068,6 +1283,7 @@ static void usb_check_lifecycle_overflow(void)
             s_kb_handle = NULL;
             s_kb_lost = false;
         }
+        usb_iface_remove(handle);
         esp_err_t err = hid_host_device_close(handle);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "close of dropped-DISCONNECTED iface failed: %s",
@@ -1084,40 +1300,49 @@ static void usb_check_lifecycle_overflow(void)
 /* -------------------------------------------------------------------------
  * usb_event_task -- the single owner of interface lifecycle (see top).
  * ------------------------------------------------------------------------- */
+static void usb_handle_event(const usb_event_t *evt)
+{
+    switch (evt->kind) {
+    case USB_EVT_CONNECTED:
+        usb_on_connected(evt->handle);
+        break;
+    case USB_EVT_DISCONNECTED:
+        usb_on_disconnected(evt);
+        break;
+    case USB_EVT_TRANSFER_ERROR:
+        usb_on_transfer_error(evt);
+        break;
+    case USB_EVT_DIAG_RECOVER:
+        usb_on_diag_recover();
+        break;
+    case USB_EVT_HEALTH_PROBE:
+        usb_on_health_probe();
+        break;
+    }
+}
+
 static void usb_event_task(void *arg)
 {
     (void)arg;
     usb_event_t evt;
 
     usb_health_init(&s_health);
+    usb_restart_init(&s_restart);
 
     while (true) {
-        /* Bounded wait so a lifecycle overflow is acted on even if the
-         * backlog drained before the flag was seen. */
-        if (xQueueReceive(s_event_queue, &evt,
-                          pdMS_TO_TICKS(USB_HEALTH_POLL_MS)) != pdTRUE) {
-            usb_check_lifecycle_overflow();
-            continue;
-        }
+        /* Bounded wait, so a lifecycle overflow is acted on even if the
+         * backlog drained before the flag was seen. It ends early when a
+         * restart is due; rounded up to whole ticks, or the last few ms
+         * before a deadline would be a busy loop. */
+        uint32_t wait_ms = usb_restart_wait_ms(&s_restart, now_ms(), USB_HEALTH_POLL_MS);
+        TickType_t ticks = (wait_ms + portTICK_PERIOD_MS - 1) / portTICK_PERIOD_MS;
+        bool received = xQueueReceive(s_event_queue, &evt, ticks) == pdTRUE;
 
-        switch (evt.kind) {
-        case USB_EVT_CONNECTED:
-            usb_on_connected(evt.handle);
-            break;
-        case USB_EVT_DISCONNECTED:
-            usb_on_disconnected(&evt);
-            break;
-        case USB_EVT_TRANSFER_ERROR:
-            usb_on_transfer_error(&evt);
-            break;
-        case USB_EVT_DIAG_RECOVER:
-            usb_on_diag_recover();
-            break;
-        case USB_EVT_HEALTH_PROBE:
-            usb_on_health_probe();
-            break;
+        usb_sync_reports();
+        if (received) {
+            usb_handle_event(&evt);
         }
-
+        usb_restart_due_iface();
         usb_check_lifecycle_overflow();
     }
 }

@@ -171,10 +171,56 @@ so no single corrupt report can buy seconds of scrolling to pay out afterwards.
 ## BOOT button recovery
 
 While OmniHID is running, press and release **BOOT** (GPIO 0) in under 1.5 seconds
-to log USB and BLE state and a live keyboard GET_PROTOCOL probe over serial.
+to log USB and BLE state, the USB controller's registers and a live keyboard
+GET_PROTOCOL probe over serial.
 OmniHID then cycles the USB root port so devices re-enumerate. If the keyboard
 stays missing, the watchdog can escalate to a reboot. Hold BOOT for 1.5 seconds
 or longer to restart the board directly.
+
+## When the keyboard fails or freezes
+
+**Failed transfers.** When a read from the keyboard or trackball fails, OmniHID
+restarts that interface after 20, 50, 100, 250, 500 and 500 ms. If it fails a
+seventh time without delivering any input, OmniHID cycles the USB root port.
+After two such cycles in a row it logs `left stopped until it is connected
+again` and leaves the interface alone; replug the keyboard. It does not reboot
+for this.
+
+**Freezes.** Sometimes input stops with no error at all. Before OmniHID cycles
+the port or reboots for that, it logs what the USB controller looked like, on
+lines that contain `USB_FREEZE`. Lines with `USB_BASELINE` show the same thing
+on a healthy, idle bus, once after each keyboard connect. A keyboard that does
+not support GET_PROTOCOL gets no such baseline. The BOOT button dump also uses
+`USB_BASELINE`, whatever state the bus is in, so do not take that one as
+healthy if you pressed BOOT because of a freeze.
+
+```sh
+grep -E "USB_(FREEZE|BASELINE)" logs/latest.log
+```
+
+Each set has the uptime, the health probes that succeeded since the last input
+and the slowest of them since the connect, the time since the last input per
+interface, and two register snapshots (`snap=1`, `snap=2`) at least 20 ms apart.
+`t_us` is the exact time of each. Compare the two snapshots with each other,
+then with the last baseline:
+
+| Look at | What it shows |
+|---------|---------------|
+| `HFNUM`, low 16 bits | Frame number. It should advance by about 1 per ms between the snapshots; if it stands still, the controller sends no frames |
+| `HPRT` | Bit 0: device connected. Bit 2: port enabled. Bit 7: suspended. Bit 12: port power on |
+| `HCFG` bit 26, `HFLBADDR` | Periodic schedule on, and the address of its frame list. Without them no interrupt endpoint is polled |
+| `HCCHAR` | Whose channel it is: bits 0-10 max packet size, 11-14 endpoint, 15 IN, 18-19 type (3 = interrupt), 22-28 USB address. Bit 31: enabled, bit 30: being disabled |
+| `HCDMA`, bits 3-8 | Current place in the channel's descriptor list |
+| `HCINT` and `HCINTMSK`, `HAINT`, `GINTSTS` and `GINTMSK` | An event that is set and unmasked in both snapshots was raised but never handled |
+
+USB addresses and channel numbers can change with each connect, so match
+channels by endpoint and type, not by number.
+
+These lines cannot prove by themselves whether the keyboard answers every poll
+with NAK ("nothing to report") or never receives an IN token at all. An enabled
+channel looks much the same in both cases. They can rule out a stopped
+controller, a disabled port or channel, and a lost interrupt; telling the other
+two apart takes a USB analyzer on the wire.
 
 ## Building and flashing
 
