@@ -254,6 +254,310 @@ void test_external_cycle_escalates_if_keyboard_stays_missing(void)
     TEST_ASSERT_EQUAL(USB_HEALTH_REBOOT, usb_health_on_missing(&h));
 }
 
+/* ==================================================================
+ * Transfer errors: bounded restarts.
+ * ================================================================== */
+
+static usb_restart_t x;
+static const char dev_a, dev_b, dev_c;   /* addresses stand in for handles */
+#define ID_A 0x100000001ull
+#define ID_B 0x100000002ull
+
+static const uint32_t delays[USB_RESTART_MAX] = { 20, 50, 100, 250, 500, 500 };
+
+/* Fail at t, then fail again right after every restart, until the policy
+ * asks for something else. Checks each delay. *t ends at the last error. */
+static usb_restart_action_t storm(const void *handle, uint32_t *t)
+{
+    int slot = usb_restart_find(&x, handle);
+    for (int n = 0; n < USB_RESTART_MAX; n++) {
+        TEST_ASSERT_EQUAL(USB_RESTART_LATER, usb_restart_on_error(&x, handle, *t));
+        TEST_ASSERT_EQUAL_UINT32(delays[n], usb_restart_wait_ms(&x, *t, 2000));
+        TEST_ASSERT_EQUAL(-1, usb_restart_take_due(&x, *t + delays[n] - 1));
+        *t += delays[n];
+        TEST_ASSERT_EQUAL(slot, usb_restart_take_due(&x, *t));
+        TEST_ASSERT_EQUAL(-1, usb_restart_take_due(&x, *t));
+    }
+    return usb_restart_on_error(&x, handle, *t);
+}
+
+/* What a port cycle does to an interface: gone, then back as a new one. */
+static void reconnect(const void *handle, uint64_t id)
+{
+    usb_restart_disconnect(&x, handle);
+    TEST_ASSERT_TRUE(usb_restart_connect(&x, handle, id) >= 0);
+}
+
+/* Use up the cycles, ending with the interface connected again. */
+static void storm_through_all_cycles(uint32_t *t)
+{
+    for (int i = 0; i < USB_HEALTH_MAX_CYCLES; i++) {
+        TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, storm(&dev_a, t));
+        reconnect(&dev_a, ID_A);
+        *t += 1000;
+    }
+}
+
+void test_restart_six_times_then_one_cycle(void)
+{
+    uint32_t t = 5000;
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, storm(&dev_a, &t));
+    TEST_ASSERT_EQUAL_UINT32(5000 + 1420, t);
+    /* the seventh error leaves nothing to restart */
+    TEST_ASSERT_EQUAL_UINT32(2000, usb_restart_wait_ms(&x, t, 2000));
+    TEST_ASSERT_EQUAL(-1, usb_restart_take_due(&x, t + 10000));
+}
+
+void test_restart_survives_clock_wraparound(void)
+{
+    uint32_t t = 0xFFFFFFFFu - 200;   /* wraps inside the fourth delay */
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, storm(&dev_a, &t));
+    TEST_ASSERT_TRUE(t < 2000);
+}
+
+void test_restart_overdue_deadline_means_no_wait(void)
+{
+    usb_restart_init(&x);
+    int a = usb_restart_connect(&x, &dev_a, ID_A);
+    usb_restart_on_error(&x, &dev_a, 0xFFFFFFF0u);   /* due at 0x00000004 */
+    TEST_ASSERT_EQUAL_UINT32(4, usb_restart_wait_ms(&x, 0, 2000));
+    TEST_ASSERT_EQUAL_UINT32(0, usb_restart_wait_ms(&x, 4, 2000));
+    TEST_ASSERT_EQUAL_UINT32(0, usb_restart_wait_ms(&x, 5000, 2000));
+    TEST_ASSERT_EQUAL(a, usb_restart_take_due(&x, 5000));
+}
+
+void test_restart_wait_never_exceeds_the_limit(void)
+{
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    TEST_ASSERT_EQUAL_UINT32(2000, usb_restart_wait_ms(&x, 1000, 2000));
+    usb_restart_on_error(&x, &dev_a, 1000);
+    TEST_ASSERT_EQUAL_UINT32(5, usb_restart_wait_ms(&x, 1000, 5));
+}
+
+void test_restart_report_clears_the_count(void)
+{
+    usb_restart_init(&x);
+    int a = usb_restart_connect(&x, &dev_a, ID_A);
+    for (int n = 0; n < USB_RESTART_MAX; n++) {
+        usb_restart_on_error(&x, &dev_a, 1000);
+    }
+    usb_restart_on_reports(&x, a, 1);
+    uint32_t t = 3000;
+    TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, storm(&dev_a, &t));   /* all six again */
+}
+
+void test_restart_unchanged_report_count_clears_nothing(void)
+{
+    usb_restart_init(&x);
+    int a = usb_restart_connect(&x, &dev_a, ID_A);
+    usb_restart_on_reports(&x, a, 7);
+    usb_restart_on_error(&x, &dev_a, 1000);
+    usb_restart_on_reports(&x, a, 7);
+    usb_restart_on_error(&x, &dev_a, 1100);
+    TEST_ASSERT_EQUAL_UINT32(50, usb_restart_wait_ms(&x, 1100, 2000));
+}
+
+void test_restart_new_connect_clears_the_count(void)
+{
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    for (int n = 0; n < USB_RESTART_MAX; n++) {
+        usb_restart_on_error(&x, &dev_a, 1000);
+    }
+    reconnect(&dev_a, ID_A);
+    TEST_ASSERT_EQUAL(USB_RESTART_LATER, usb_restart_on_error(&x, &dev_a, 2000));
+    TEST_ASSERT_EQUAL_UINT32(20, usb_restart_wait_ms(&x, 2000, 2000));
+}
+
+void test_restart_disconnect_cancels_it(void)
+{
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    usb_restart_on_error(&x, &dev_a, 1000);
+    usb_restart_disconnect(&x, &dev_a);
+    TEST_ASSERT_EQUAL_UINT32(2000, usb_restart_wait_ms(&x, 1000, 2000));
+    TEST_ASSERT_EQUAL(-1, usb_restart_take_due(&x, 9000));
+}
+
+void test_restart_error_after_disconnect_is_ignored(void)
+{
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    usb_restart_disconnect(&x, &dev_a);
+    TEST_ASSERT_EQUAL(USB_RESTART_IGNORE, usb_restart_on_error(&x, &dev_a, 1000));
+    TEST_ASSERT_EQUAL(USB_RESTART_IGNORE, usb_restart_on_error(&x, NULL, 1000));
+    TEST_ASSERT_EQUAL(-1, usb_restart_take_due(&x, 9000));
+}
+
+void test_restart_interfaces_are_independent(void)
+{
+    usb_restart_init(&x);
+    int a = usb_restart_connect(&x, &dev_a, ID_A);
+    int b = usb_restart_connect(&x, &dev_b, ID_B);
+    usb_restart_on_error(&x, &dev_a, 1000);
+    usb_restart_on_error(&x, &dev_a, 1000);          /* a: second, due 1050 */
+    usb_restart_on_error(&x, &dev_b, 1010);          /* b: first, due 1030 */
+    TEST_ASSERT_EQUAL_UINT32(20, usb_restart_wait_ms(&x, 1010, 2000));
+    TEST_ASSERT_EQUAL(b, usb_restart_take_due(&x, 1030));
+    TEST_ASSERT_EQUAL_UINT32(20, usb_restart_wait_ms(&x, 1030, 2000));
+    /* b reports, then goes away: a's restart is untouched */
+    usb_restart_on_reports(&x, b, 1);
+    usb_restart_disconnect(&x, &dev_b);
+    TEST_ASSERT_EQUAL(a, usb_restart_take_due(&x, 1050));
+}
+
+void test_restart_oldest_deadline_first(void)
+{
+    usb_restart_init(&x);
+    int a = usb_restart_connect(&x, &dev_a, ID_A);
+    int b = usb_restart_connect(&x, &dev_b, ID_B);
+    usb_restart_on_error(&x, &dev_a, 1010);
+    usb_restart_on_error(&x, &dev_b, 1000);
+    TEST_ASSERT_EQUAL(b, usb_restart_take_due(&x, 2000));
+    TEST_ASSERT_EQUAL(a, usb_restart_take_due(&x, 2000));
+}
+
+void test_restart_gives_up_once_after_the_last_cycle(void)
+{
+    uint32_t t = 1000;
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    storm_through_all_cycles(&t);
+    TEST_ASSERT_FALSE(usb_restart_is_stopped(&x, &dev_a));
+    TEST_ASSERT_EQUAL(USB_RESTART_GIVE_UP, storm(&dev_a, &t));
+    TEST_ASSERT_TRUE(usb_restart_is_stopped(&x, &dev_a));
+    TEST_ASSERT_EQUAL(USB_RESTART_IGNORE, usb_restart_on_error(&x, &dev_a, t));
+    /* and time alone does not start it again */
+    TEST_ASSERT_EQUAL(-1, usb_restart_take_due(&x, t + USB_RESTART_FORGET_MS));
+    TEST_ASSERT_TRUE(usb_restart_is_stopped(&x, &dev_a));
+}
+
+/* Someone else's port cycle reconnects it: no new round of cycles. */
+void test_restart_reconnect_after_giving_up_gives_up_again(void)
+{
+    uint32_t t = 1000;
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    storm_through_all_cycles(&t);
+    for (int i = 0; i < 5; i++) {
+        TEST_ASSERT_EQUAL(USB_RESTART_GIVE_UP, storm(&dev_a, &t));
+        reconnect(&dev_a, ID_A);
+        TEST_ASSERT_FALSE(usb_restart_is_stopped(&x, &dev_a));
+    }
+}
+
+void test_restart_report_clears_the_cycles(void)
+{
+    uint32_t t = 1000;
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    storm_through_all_cycles(&t);
+    usb_restart_on_reports(&x, usb_restart_find(&x, &dev_a), 1);
+    TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, storm(&dev_a, &t));
+}
+
+void test_restart_report_elsewhere_keeps_the_cycles(void)
+{
+    uint32_t t = 1000;
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    int b = usb_restart_connect(&x, &dev_b, ID_B);
+    storm_through_all_cycles(&t);
+    usb_restart_on_reports(&x, b, 1);
+    TEST_ASSERT_EQUAL(USB_RESTART_GIVE_UP, storm(&dev_a, &t));
+}
+
+/* The time runs from the last error, not from the cycle, and across a wrap. */
+void test_restart_a_minute_without_errors_clears_the_cycles(void)
+{
+    uint32_t t = 0xFFFFFFFFu - 10000;
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    storm_through_all_cycles(&t);
+    usb_restart_on_error(&x, &dev_a, t);
+    TEST_ASSERT_TRUE(usb_restart_take_due(&x, t + USB_RESTART_FORGET_MS - 1) >= 0);
+    t += USB_RESTART_FORGET_MS - 1;
+    reconnect(&dev_a, ID_A);
+    TEST_ASSERT_EQUAL(USB_RESTART_GIVE_UP, storm(&dev_a, &t));
+
+    reconnect(&dev_a, ID_A);
+    t += USB_RESTART_FORGET_MS;
+    usb_restart_take_due(&x, t);
+    TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, storm(&dev_a, &t));
+}
+
+/* A queued error can be handled after one with a later time. */
+void test_restart_older_error_time_does_not_clear_the_cycles(void)
+{
+    uint32_t t = 1000;
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    usb_restart_connect(&x, &dev_b, ID_B);
+    storm_through_all_cycles(&t);
+    usb_restart_on_error(&x, &dev_a, t);
+    usb_restart_on_error(&x, &dev_b, t - 5);
+    usb_restart_disconnect(&x, &dev_b);
+    reconnect(&dev_a, ID_A);
+    TEST_ASSERT_EQUAL(USB_RESTART_GIVE_UP, storm(&dev_a, &t));
+}
+
+/* A dropped keyboard fails on every interface: they share the cycles. */
+void test_restart_cycle_counts_for_every_failing_interface(void)
+{
+    uint32_t t = 1000;
+    usb_restart_init(&x);
+    usb_restart_connect(&x, &dev_a, ID_A);
+    usb_restart_connect(&x, &dev_b, ID_B);
+    usb_restart_connect(&x, &dev_c, 3);
+    for (int i = 0; i < USB_HEALTH_MAX_CYCLES; i++) {
+        TEST_ASSERT_EQUAL(USB_RESTART_LATER, usb_restart_on_error(&x, &dev_b, t));
+        for (int n = 0; n < USB_RESTART_MAX; n++) {
+            usb_restart_on_error(&x, &dev_a, t);
+        }
+        TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, usb_restart_on_error(&x, &dev_a, t));
+        reconnect(&dev_a, ID_A);
+        reconnect(&dev_b, ID_B);
+        reconnect(&dev_c, 3);
+    }
+    TEST_ASSERT_EQUAL(USB_RESTART_GIVE_UP, storm(&dev_b, &t));
+    /* c never failed, so it still has its own */
+    TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, storm(&dev_c, &t));
+}
+
+void test_restart_slots_are_limited_and_reused(void)
+{
+    static const char dev[USB_RESTART_SLOTS + 1];
+    usb_restart_init(&x);
+    for (int i = 0; i < USB_RESTART_SLOTS; i++) {
+        TEST_ASSERT_EQUAL(i, usb_restart_connect(&x, &dev[i], (uint64_t)i));
+    }
+    TEST_ASSERT_EQUAL(-1, usb_restart_connect(&x, &dev[USB_RESTART_SLOTS], 99));
+    /* the same handle again takes its own slot, not a second one */
+    TEST_ASSERT_EQUAL(3, usb_restart_connect(&x, &dev[3], 3));
+    usb_restart_disconnect(&x, &dev[5]);
+    TEST_ASSERT_EQUAL(5, usb_restart_connect(&x, &dev[USB_RESTART_SLOTS], 99));
+}
+
+void test_probe_stats_count_since_the_last_report(void)
+{
+    usb_probe_stats_t s = { 0 };
+    usb_probe_stats_ok(&s, 4, 1000);
+    usb_probe_stats_ok(&s, 9, 1000);
+    usb_probe_stats_ok(&s, 3, 1000);
+    TEST_ASSERT_EQUAL_UINT32(3, usb_probe_stats_ok_count(&s, 1000));
+    TEST_ASSERT_EQUAL_UINT32(9, s.slowest_ms);
+    /* a report arrived: no probe has succeeded since */
+    TEST_ASSERT_EQUAL_UINT32(0, usb_probe_stats_ok_count(&s, 8000));
+    usb_probe_stats_ok(&s, 2, 8000);
+    TEST_ASSERT_EQUAL_UINT32(1, usb_probe_stats_ok_count(&s, 8000));
+    TEST_ASSERT_EQUAL_UINT32(9, s.slowest_ms);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -281,5 +585,25 @@ int main(void)
     RUN_TEST(test_health_report_during_probe_prevents_reboot);
     RUN_TEST(test_health_probe_result_without_new_report_counts_normally);
     RUN_TEST(test_health_ok_connect_probe_clears_past_cycles);
+    RUN_TEST(test_restart_six_times_then_one_cycle);
+    RUN_TEST(test_restart_survives_clock_wraparound);
+    RUN_TEST(test_restart_overdue_deadline_means_no_wait);
+    RUN_TEST(test_restart_wait_never_exceeds_the_limit);
+    RUN_TEST(test_restart_report_clears_the_count);
+    RUN_TEST(test_restart_unchanged_report_count_clears_nothing);
+    RUN_TEST(test_restart_new_connect_clears_the_count);
+    RUN_TEST(test_restart_disconnect_cancels_it);
+    RUN_TEST(test_restart_error_after_disconnect_is_ignored);
+    RUN_TEST(test_restart_interfaces_are_independent);
+    RUN_TEST(test_restart_oldest_deadline_first);
+    RUN_TEST(test_restart_gives_up_once_after_the_last_cycle);
+    RUN_TEST(test_restart_reconnect_after_giving_up_gives_up_again);
+    RUN_TEST(test_restart_report_clears_the_cycles);
+    RUN_TEST(test_restart_report_elsewhere_keeps_the_cycles);
+    RUN_TEST(test_restart_a_minute_without_errors_clears_the_cycles);
+    RUN_TEST(test_restart_older_error_time_does_not_clear_the_cycles);
+    RUN_TEST(test_restart_cycle_counts_for_every_failing_interface);
+    RUN_TEST(test_restart_slots_are_limited_and_reused);
+    RUN_TEST(test_probe_stats_count_since_the_last_report);
     return UNITY_END();
 }

@@ -122,4 +122,114 @@ usb_health_action_t usb_health_on_probe_result(usb_health_t *h, bool ok,
 /* The keyboard to probe is not on the bus (see above). */
 usb_health_action_t usb_health_on_missing(usb_health_t *h);
 
+/* What the health probes said, for the freeze log. Zero-initialise it for
+ * each keyboard connect. Takes no part in any decision. */
+typedef struct {
+    uint32_t ok_count;     /* successful probes since the last report */
+    uint32_t slowest_ms;   /* slowest successful probe since the connect */
+    uint32_t report_ms;    /* report timestamp ok_count belongs to */
+} usb_probe_stats_t;
+
+void usb_probe_stats_ok(usb_probe_stats_t *s, uint32_t took_ms,
+                        uint32_t last_report_ms);
+
+/* Successful probes since the report at last_report_ms. */
+uint32_t usb_probe_stats_ok_count(const usb_probe_stats_t *s,
+                                  uint32_t last_report_ms);
+
+/* =========================================================================
+ * Transfer errors: restart an interface's IN transfer, but not for ever.
+ *
+ * The HID driver does not resubmit an IN transfer that failed, so the
+ * adapter has to restart the interface. In the field a keyboard that dropped
+ * off its hub failed every transfer at once, and restarting it without a
+ * pause starved the idle task until the watchdog rebooted the board.
+ *
+ *   - Errors are counted per interface. An input report on that interface,
+ *     or a new connect, starts the count again.
+ *   - Errors 1..USB_RESTART_MAX: restart after 20, 50, 100, 250, 500, 500 ms.
+ *     The caller waits for the nearest deadline (usb_restart_wait_ms) and
+ *     then takes what is due (usb_restart_take_due). A disconnect in between
+ *     cancels the restart.
+ *   - The next error in a row: USB_RESTART_CYCLE, power-cycle the root port.
+ *   - After USB_HEALTH_MAX_CYCLES such cycles in a row: USB_RESTART_GIVE_UP,
+ *     once. The interface stays stopped until its next connect.
+ *
+ * There is no reboot for transfer errors. A reboot does to the keyboard only
+ * what the port cycles already did (VBUS stays on), it drops the BLE link,
+ * and doing it just once would need a flag that survives it.
+ *
+ * The cycles in a row must outlive the interface, because each one makes it
+ * enumerate again. They are kept under an id the caller builds from the
+ * device and interface number, and are forgotten after an input report on
+ * that interface or USB_RESTART_FORGET_MS without a transfer error on it. A
+ * keyboard that merely answers GET_PROTOCOL again does not clear them. A
+ * cycle counts for every interface that was failing at the time, so several
+ * interfaces of one bad device share the limit instead of each using it up.
+ *
+ * Owned by a single task; no locking.
+ * ========================================================================= */
+#define USB_RESTART_MAX         6
+#define USB_RESTART_FORGET_MS   60000
+#define USB_RESTART_SLOTS       8       /* the controller has 8 host channels */
+
+typedef enum {
+    USB_RESTART_IGNORE,     /* not a live interface, or already given up */
+    USB_RESTART_LATER,      /* deadline stored: wait for usb_restart_take_due */
+    USB_RESTART_CYCLE,      /* power-cycle the root port now */
+    USB_RESTART_GIVE_UP,    /* returned once: leave the interface stopped */
+} usb_restart_action_t;
+
+typedef struct {
+    const void *handle;     /* NULL: free slot */
+    uint64_t    id;
+    uint32_t    reports;    /* report count seen at the previous check */
+    uint32_t    due_ms;     /* restart deadline, valid while pending */
+    uint8_t     errors;     /* consecutive errors with no report since */
+    bool        pending;
+    bool        stopped;    /* given up */
+} usb_restart_slot_t;
+
+typedef struct {
+    uint64_t id;
+    uint32_t last_error_ms;
+    uint8_t  cycles;        /* 0: free entry */
+} usb_restart_history_t;
+
+typedef struct {
+    usb_restart_slot_t    slots[USB_RESTART_SLOTS];
+    usb_restart_history_t history[USB_RESTART_SLOTS];
+} usb_restart_t;
+
+void usb_restart_init(usb_restart_t *r);
+
+/* A new interface is about to start. Its report count starts at 0. Returns
+ * its slot number, or -1 if all are taken. */
+int usb_restart_connect(usb_restart_t *r, const void *handle, uint64_t id);
+
+/* The interface is gone: forget it and any restart it was waiting for. */
+void usb_restart_disconnect(usb_restart_t *r, const void *handle);
+
+/* Slot number of a live interface, or -1. */
+int usb_restart_find(const usb_restart_t *r, const void *handle);
+
+/* Feed the number of input reports the interface has delivered since its
+ * connect. Call it before usb_restart_on_error(). */
+void usb_restart_on_reports(usb_restart_t *r, int slot, uint32_t reports);
+
+/* An IN transfer failed at at_ms, or an attempted restart did. */
+usb_restart_action_t usb_restart_on_error(usb_restart_t *r, const void *handle,
+                                          uint32_t at_ms);
+
+/* How long the caller may sleep: ms to the nearest deadline, at most max_ms. */
+uint32_t usb_restart_wait_ms(const usb_restart_t *r, uint32_t now_ms,
+                             uint32_t max_ms);
+
+/* The slot whose restart is due (the oldest deadline first), or -1. Each
+ * deadline is returned once. Call it regularly: it also ages the cycles. */
+int usb_restart_take_due(usb_restart_t *r, uint32_t now_ms);
+
+/* The interface was given up and is waiting for its next connect. */
+bool usb_restart_is_stopped(const usb_restart_t *r, const void *handle);
+
 #endif /* USB_RECOVERY_H */
