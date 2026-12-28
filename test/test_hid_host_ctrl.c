@@ -38,15 +38,31 @@ static bool s_inflight;
 static usb_transfer_t *s_submitted;
 static int s_submits;
 static TickType_t s_lock_wait;      /* timeout of the last lock take */
+static esp_err_t s_submit_ctrl_err; /* non-OK: reject next control submit */
+static bool s_inject_stale_give_on_submit;
+static esp_err_t s_submit_in_err;
+static int s_in_submits;
+static int s_transfer_frees;
+static int s_transfer_allocs;
+static int s_cb_input_reports;
+static int s_cb_transfer_errors;
+static bool s_cb_stop_iface;
+static TickType_t s_ticks;
 
 static sem_t_ s_done, s_busy;
 static uint8_t s_buffer[HID_MIN_REPORT_DESC_LEN];
 static usb_transfer_t s_xfer;
+static usb_transfer_t s_in_xfer;
 static hid_driver_t s_driver;
 static hid_device_t s_device;
 static hid_iface_t s_iface;
 static uint8_t s_desc[4];
 static const usb_device_desc_t s_dev_desc = { .bMaxPacketSize0 = 8 };
+
+TickType_t xTaskGetTickCount(void)
+{
+    return s_ticks;
+}
 
 int xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
 {
@@ -85,16 +101,61 @@ esp_err_t usb_host_transfer_submit_control(usb_host_client_handle_t client,
                                            usb_transfer_t *transfer)
 {
     (void)client;
+    if (s_submit_ctrl_err != ESP_OK) {
+        esp_err_t err = s_submit_ctrl_err;
+        s_submit_ctrl_err = ESP_OK;
+        return err;
+    }
     if (s_inflight) {
         return ESP_ERR_NOT_FINISHED;
     }
     s_submits++;
     s_inflight = true;
     s_submitted = transfer;
+    if (s_inject_stale_give_on_submit) {
+        s_inject_stale_give_on_submit = false;
+        xSemaphoreGive(&s_done);
+    }
     if (s_reply.answers) {
         complete();
     }
     return ESP_OK;
+}
+
+esp_err_t usb_host_transfer_submit(usb_transfer_t *transfer)
+{
+    (void)transfer;
+    s_in_submits++;
+    return s_submit_in_err;
+}
+
+esp_err_t usb_host_transfer_alloc(size_t s, int i, usb_transfer_t **t)
+{
+    (void)s; (void)i; (void)t;
+    s_transfer_allocs++;
+    return ESP_ERR_NO_MEM;
+}
+
+esp_err_t usb_host_transfer_free(usb_transfer_t *t)
+{
+    (void)t;
+    s_transfer_frees++;
+    return ESP_OK;
+}
+
+static void test_iface_cb(hid_host_device_handle_t dev,
+                          const hid_host_interface_event_t event,
+                          void *arg)
+{
+    (void)arg;
+    if (event == HID_HOST_INTERFACE_EVENT_INPUT_REPORT) {
+        s_cb_input_reports++;
+        if (s_cb_stop_iface) {
+            ((hid_iface_t *)dev)->state = HID_INTERFACE_STATE_READY;
+        }
+    } else if (event == HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR) {
+        s_cb_transfer_errors++;
+    }
 }
 
 esp_err_t usb_host_get_device_descriptor(usb_device_handle_t dev, const usb_device_desc_t **desc)
@@ -128,9 +189,6 @@ UNUSED_FAKE(esp_err_t, usb_host_interface_release, (usb_host_client_handle_t c U
 UNUSED_FAKE(esp_err_t, usb_host_endpoint_halt, (usb_device_handle_t d U, uint8_t e U))
 UNUSED_FAKE(esp_err_t, usb_host_endpoint_flush, (usb_device_handle_t d U, uint8_t e U))
 UNUSED_FAKE(esp_err_t, usb_host_endpoint_clear, (usb_device_handle_t d U, uint8_t e U))
-UNUSED_FAKE(esp_err_t, usb_host_transfer_alloc, (size_t s U, int i U, usb_transfer_t **t U))
-UNUSED_FAKE(esp_err_t, usb_host_transfer_free, (usb_transfer_t *t U))
-UNUSED_FAKE(esp_err_t, usb_host_transfer_submit, (usb_transfer_t *t U))
 UNUSED_FAKE(const usb_standard_desc_t *, usb_parse_next_descriptor_of_type, (const usb_standard_desc_t *d U, uint16_t t U, uint8_t y U, int *o U))
 UNUSED_FAKE(const usb_ep_desc_t *, usb_parse_endpoint_descriptor_by_index, (const usb_intf_desc_t *d U, int i U, uint16_t t U, int *o U))
 
@@ -153,10 +211,23 @@ void setUp(void)
     s_busy = (sem_t_){ .count = 1 };
     s_inflight = false;
     s_submits = 0;
+    s_submit_ctrl_err = ESP_OK;
+    s_inject_stale_give_on_submit = false;
+    s_submit_in_err = ESP_OK;
+    s_in_submits = 0;
+    s_transfer_frees = 0;
+    s_transfer_allocs = 0;
+    s_cb_input_reports = 0;
+    s_cb_transfer_errors = 0;
+    s_cb_stop_iface = false;
+    s_ticks = 0;
+    memset(s_buffer, 0, sizeof(s_buffer));
     s_xfer = (usb_transfer_t){ .data_buffer = s_buffer, .data_buffer_size = sizeof(s_buffer) };
+    s_in_xfer = (usb_transfer_t){ .context = &s_iface };
     s_device = (hid_device_t){ .device_busy = &s_busy, .ctrl_xfer_done = &s_done,
                                .ctrl_xfer = &s_xfer };
-    s_iface = (hid_iface_t){ .parent = &s_device, .state = HID_INTERFACE_STATE_ACTIVE };
+    s_iface = (hid_iface_t){ .parent = &s_device, .state = HID_INTERFACE_STATE_ACTIVE,
+                             .user_cb = test_iface_cb };
     memset(s_desc, 0xee, sizeof(s_desc));
     s_hid_driver = &s_driver;
     STAILQ_INIT(&s_driver.hid_devices_tailq);
@@ -308,6 +379,109 @@ void test_late_completion_is_not_taken_for_the_next_answer(void)
     TEST_ASSERT_EQUAL(UNTOUCHED, s_proto);
 }
 
+void test_pending_transfer_leaves_buffer_metadata_and_alloc_untouched(void)
+{
+    no_reply();
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, get_protocol());
+
+    uint8_t saved_buf[32];
+    memcpy(saved_buf, s_buffer, sizeof(saved_buf));
+    usb_transfer_t saved_xfer = s_xfer;
+
+    uint8_t payload[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FINISHED,
+                      hid_class_request_set_report(&s_iface, 2, 1, payload, sizeof(payload)));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FINISHED, get_protocol());
+
+    /* Even a descriptor request larger than data_buffer_size must not free/realloc. */
+    uint8_t big_desc[HID_MIN_REPORT_DESC_LEN + 16];
+    const hid_class_request_t big_req = {
+        .bRequest = USB_B_REQUEST_GET_DESCRIPTOR,
+        .wLength = sizeof(big_desc),
+        .data = big_desc,
+    };
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FINISHED,
+                      usb_class_request_get_descriptor(&s_device, &big_req));
+
+    TEST_ASSERT_EQUAL(1, s_submits);
+    TEST_ASSERT_EQUAL(0, s_transfer_frees);
+    TEST_ASSERT_EQUAL(0, s_transfer_allocs);
+    TEST_ASSERT_EQUAL_MEMORY(saved_buf, s_buffer, sizeof(saved_buf));
+    TEST_ASSERT_EQUAL_MEMORY(&saved_xfer, &s_xfer, sizeof(saved_xfer));
+}
+
+void test_late_give_between_drain_and_submit_cannot_satisfy_next_request(void)
+{
+    /* First request times out and later finishes; simulate its xSemaphoreGive
+     * arriving after the next request already drained the semaphore and submitted. */
+    no_reply();
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, get_protocol());
+    reply(USB_TRANSFER_STATUS_COMPLETED, 9, HID_REPORT_PROTOCOL_REPORT);
+    complete();
+    /* Consume the token as if Request 1 had not yet run xSemaphoreGive when
+     * Request 2 started, then inject the stale give during Request 2's submit. */
+    xSemaphoreTake(&s_done, 0);
+    s_inject_stale_give_on_submit = true;
+
+    no_reply();
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, get_protocol());
+    TEST_ASSERT_EQUAL(2, s_submits);
+    TEST_ASSERT_EQUAL(UNTOUCHED, s_proto);
+    TEST_ASSERT_TRUE(s_device.ctrl_xfer_inflight);
+}
+
+void test_rejected_submission_rolls_back_ownership_and_allows_retry(void)
+{
+    s_submit_ctrl_err = ESP_ERR_INVALID_STATE;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, get_protocol());
+    TEST_ASSERT_FALSE(s_device.ctrl_xfer_inflight);
+    TEST_ASSERT_EQUAL(0, s_submits);
+
+    reply(USB_TRANSFER_STATUS_COMPLETED, 9, HID_REPORT_PROTOCOL_BOOT);
+    TEST_ASSERT_EQUAL(ESP_OK, get_protocol());
+    TEST_ASSERT_EQUAL(HID_REPORT_PROTOCOL_BOOT, s_proto);
+    TEST_ASSERT_EQUAL(1, s_submits);
+}
+
+void test_in_xfer_done_resubmit_failure_emits_single_transfer_error(void)
+{
+    s_in_xfer.status = USB_TRANSFER_STATUS_COMPLETED;
+    s_submit_in_err = ESP_ERR_INVALID_STATE;
+    in_xfer_done(&s_in_xfer);
+    TEST_ASSERT_EQUAL(1, s_cb_input_reports);
+    TEST_ASSERT_EQUAL(1, s_in_submits);
+    TEST_ASSERT_EQUAL(1, s_cb_transfer_errors);
+}
+
+void test_in_xfer_done_completed_ok_and_inactive_and_cancel(void)
+{
+    /* Normal completed + resubmit ok */
+    s_in_xfer.status = USB_TRANSFER_STATUS_COMPLETED;
+    s_submit_in_err = ESP_OK;
+    in_xfer_done(&s_in_xfer);
+    TEST_ASSERT_EQUAL(1, s_cb_input_reports);
+    TEST_ASSERT_EQUAL(1, s_in_submits);
+    TEST_ASSERT_EQUAL(0, s_cb_transfer_errors);
+
+    /* Interface stopped during input callback: do not resubmit or emit error */
+    s_cb_stop_iface = true;
+    s_submit_in_err = ESP_FAIL;
+    in_xfer_done(&s_in_xfer);
+    TEST_ASSERT_EQUAL(2, s_cb_input_reports);
+    TEST_ASSERT_EQUAL(1, s_in_submits);
+    TEST_ASSERT_EQUAL(0, s_cb_transfer_errors);
+
+    /* Canceled / no-device: no input report, no resubmit, no transfer error */
+    s_iface.state = HID_INTERFACE_STATE_ACTIVE;
+    s_in_xfer.status = USB_TRANSFER_STATUS_CANCELED;
+    in_xfer_done(&s_in_xfer);
+    s_in_xfer.status = USB_TRANSFER_STATUS_NO_DEVICE;
+    in_xfer_done(&s_in_xfer);
+    TEST_ASSERT_EQUAL(2, s_cb_input_reports);
+    TEST_ASSERT_EQUAL(1, s_in_submits);
+    TEST_ASSERT_EQUAL(0, s_cb_transfer_errors);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -322,5 +496,10 @@ int main(void)
     RUN_TEST(test_timeout_is_the_callers_or_5000);
     RUN_TEST(test_request_while_one_is_pending_is_not_finished);
     RUN_TEST(test_late_completion_is_not_taken_for_the_next_answer);
+    RUN_TEST(test_pending_transfer_leaves_buffer_metadata_and_alloc_untouched);
+    RUN_TEST(test_late_give_between_drain_and_submit_cannot_satisfy_next_request);
+    RUN_TEST(test_rejected_submission_rolls_back_ownership_and_allows_retry);
+    RUN_TEST(test_in_xfer_done_resubmit_failure_emits_single_transfer_error);
+    RUN_TEST(test_in_xfer_done_completed_ok_and_inactive_and_cancel);
     return UNITY_END();
 }

@@ -55,6 +55,7 @@
  */
 #include "adapters/usb_hid_adapter.h"
 #include "adapters/usb_snapshot.h"
+#include "adapters/usb_hub_probe.h"
 #include "adapters/vial_rgb_adapter.h"
 #include "core/vial_rgb.h"
 #include <inttypes.h>
@@ -804,9 +805,12 @@ static void usb_lib_task(void *arg)
  * It cannot cut the keyboard's power -- VBUS is wired to 5V -- but it drops
  * every device on the port and makes the hub and keyboard enumerate again.
  * ------------------------------------------------------------------------- */
-static void cycle_root_port(void)
+static void cycle_root_port_with_hook(void (*after_power_off)(void))
 {
     esp_err_t off = usb_host_lib_set_root_port_power(false);
+    if (after_power_off != NULL) {
+        after_power_off();
+    }
     vTaskDelay(pdMS_TO_TICKS(500));
 
     /* A port left off means a dark keyboard, so do not stop at one try. */
@@ -829,6 +833,11 @@ static void cycle_root_port(void)
     } else if (tries > 1) {
         ESP_LOGW(TAG, "USB port powered on after %u tries", tries);
     }
+}
+
+static void cycle_root_port(void)
+{
+    cycle_root_port_with_hook(NULL);
 }
 
 /* Every cycle after boot, on usb_event_task (the owner of s_health): the
@@ -1289,6 +1298,7 @@ static void usb_on_health_probe(void)
 
     if (action != USB_HEALTH_NONE) {
         usb_log_evidence("USB_FREEZE");   /* the cycle destroys it */
+        (void)usb_hub_probe_run();        /* after register capture, before recovery */
     }
 
     switch (action) {
@@ -1298,7 +1308,12 @@ static void usb_on_health_probe(void)
         ESP_LOGW(TAG, "USB keyboard unresponsive -- power-cycling the USB port "
                       "(cycle %u of %u)",
                  (unsigned)s_health.cycles, (unsigned)USB_HEALTH_MAX_CYCLES);
-        cycle_port_at_runtime();
+        if (usb_hub_probe_is_inflight()) {
+            cycle_root_port_with_hook(usb_hub_probe_after_power_off);
+            usb_health_port_powered(&s_health, now_ms());
+        } else {
+            cycle_port_at_runtime();
+        }
         break;
     case USB_HEALTH_REBOOT:
         ESP_LOGE(TAG, "USB keyboard still unresponsive after %u port power cycles "
@@ -1401,6 +1416,7 @@ static void usb_event_task(void *arg)
         bool received = xQueueReceive(s_event_queue, &evt, ticks) == pdTRUE;
 
         usb_sync_reports();
+        usb_hub_probe_poll();
         if (received) {
             usb_handle_event(&evt);
         }
@@ -1535,6 +1551,9 @@ void usb_hid_adapter_init(void)
                  esp_err_to_name(err));
         return;
     }
+
+    /* Dedicated diagnostic client for external-hub EP0 GET_STATUS on USB_FREEZE. */
+    usb_hub_probe_init();
 
     /* Start the event processing task that handles device open/start */
     created = xTaskCreatePinnedToCore(

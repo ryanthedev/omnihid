@@ -15,8 +15,10 @@ typedef struct mock_usb_client *usb_host_client_handle_t;
 
 /* ---- Descriptors ---- */
 #define USB_CLASS_HID                          0x03
+#define USB_CLASS_HUB                          0x09
 #define USB_STANDARD_DESC_SIZE                 2
 #define USB_B_DESCRIPTOR_TYPE_INTERFACE        0x04
+#define USB_B_REQUEST_GET_STATUS               0x00
 #define USB_B_REQUEST_GET_DESCRIPTOR           0x06
 #define USB_BM_ATTRIBUTES_WAKEUP               (1 << 5)
 #define USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK     0x80
@@ -30,6 +32,7 @@ typedef struct {
 typedef struct {
     uint8_t  bLength;
     uint8_t  bDescriptorType;
+    uint8_t  bDeviceClass;
     uint8_t  bMaxPacketSize0;
     uint16_t idVendor;
     uint16_t idProduct;
@@ -92,6 +95,7 @@ typedef struct __attribute__((packed)) {
 #define USB_BM_REQUEST_TYPE_DIR_IN          (1 << 7)
 #define USB_BM_REQUEST_TYPE_TYPE_STANDARD   (0 << 5)
 #define USB_BM_REQUEST_TYPE_TYPE_CLASS      (1 << 5)
+#define USB_BM_REQUEST_TYPE_RECIP_DEVICE    (0 << 0)
 #define USB_BM_REQUEST_TYPE_RECIP_INTERFACE (1 << 0)
 
 /* ---- Transfers ---- */
@@ -157,6 +161,26 @@ esp_err_t usb_host_client_unblock(usb_host_client_handle_t client);
 esp_err_t usb_host_device_open(usb_host_client_handle_t client, uint8_t addr,
                                usb_device_handle_t *dev);
 esp_err_t usb_host_device_close(usb_host_client_handle_t client, usb_device_handle_t dev);
+esp_err_t usb_host_device_addr_list_fill(int list_len, uint8_t *dev_addr_list, int *num_dev_ret);
+
+typedef struct {
+    bool skip_phy_setup;
+    int  intr_flags;
+} usb_host_config_t;
+
+typedef struct {
+    int num_devices;
+} usb_host_lib_info_t;
+
+#define ESP_INTR_FLAG_LEVEL1 0
+#define USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS (1u << 0)
+
+esp_err_t usb_host_install(const usb_host_config_t *config);
+esp_err_t usb_host_uninstall(void);
+esp_err_t usb_host_lib_handle_events(TickType_t timeout_ticks, uint32_t *event_flags_ret);
+esp_err_t usb_host_device_free_all(void);
+esp_err_t usb_host_lib_info(usb_host_lib_info_t *info_ret);
+esp_err_t usb_host_lib_set_root_port_power(bool enable);
 esp_err_t usb_host_device_info(usb_device_handle_t dev, usb_device_info_t *info);
 esp_err_t usb_host_get_device_descriptor(usb_device_handle_t dev, const usb_device_desc_t **desc);
 esp_err_t usb_host_get_active_config_descriptor(usb_device_handle_t dev,

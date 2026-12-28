@@ -125,9 +125,38 @@ target_include_directories(test_vial_rgb PRIVATE ${CORE_INCLUDES})
 target_compile_options(test_vial_rgb PRIVATE -pedantic)
 target_link_libraries(test_vial_rgb PRIVATE unity)
 
+add_executable(test_vial_rgb_adapter test_vial_rgb_adapter.c "${MAIN_DIR}/core/vial_rgb.c")
+target_include_directories(test_vial_rgb_adapter PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES})
+target_link_libraries(test_vial_rgb_adapter PRIVATE unity)
+
+add_executable(test_usb_dwc_diag test_usb_dwc_diag.c "${MAIN_DIR}/core/usb_dwc_diag.c")
+target_include_directories(test_usb_dwc_diag PRIVATE ${CORE_INCLUDES})
+target_compile_options(test_usb_dwc_diag PRIVATE -pedantic)
+target_link_libraries(test_usb_dwc_diag PRIVATE unity)
+
+add_executable(test_usb_hub_probe test_usb_hub_probe.c)
+target_include_directories(test_usb_hub_probe PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES})
+target_link_libraries(test_usb_hub_probe PRIVATE unity)
+
+add_executable(test_usb_freeze_path
+    test_usb_freeze_path.c
+    "${MAIN_DIR}/core/usb_recovery.c"
+    "${MAIN_DIR}/core/hid_desc_filter.c"
+    "${MAIN_DIR}/core/mouse_settings.c"
+    "${MAIN_DIR}/core/scroll_filter.c"
+    "${MAIN_DIR}/core/diag.c"
+)
+target_include_directories(test_usb_freeze_path PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES} ${HID_HOST_DIR}/include)
+target_compile_options(test_usb_freeze_path PRIVATE -Wno-unused-function -Wno-unused-parameter)
+target_link_libraries(test_usb_freeze_path PRIVATE unity)
+
 # Convenience target: run all tests
 add_custom_target(run_tests
     COMMAND test_vial_rgb
+    COMMAND test_vial_rgb_adapter
+    COMMAND test_usb_dwc_diag
+    COMMAND test_usb_hub_probe
+    COMMAND test_usb_freeze_path
     COMMAND test_boot_button
     COMMAND test_target_switcher
     COMMAND test_settings
@@ -139,6 +168,6 @@ add_custom_target(run_tests
     COMMAND test_usb_recovery
     COMMAND test_hid_desc_filter
     COMMAND test_hid_host_ctrl
-    DEPENDS test_vial_rgb test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_mic_chords test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter test_hid_host_ctrl
+    DEPENDS test_vial_rgb test_vial_rgb_adapter test_usb_dwc_diag test_usb_hub_probe test_usb_freeze_path test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_mic_chords test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter test_hid_host_ctrl
     COMMENT "Running all omnihid tests"
 )

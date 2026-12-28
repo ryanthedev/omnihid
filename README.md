@@ -218,17 +218,24 @@ then with the last baseline:
 | `HPRT` | Bit 0: device connected. Bit 2: port enabled. Bit 7: suspended. Bit 12: port power on |
 | `HCFG` bit 26, `HFLBADDR` | Periodic schedule on, and the address of its frame list. Without them no interrupt endpoint is polled |
 | `HCCHAR` | Whose channel it is: bits 0-10 max packet size, 11-14 endpoint, 15 IN, 18-19 type (3 = interrupt), 22-28 USB address. Bit 31: enabled, bit 30: being disabled |
-| `HCDMA`, bits 3-8 | Current place in the channel's descriptor list |
-| `HCINT` and `HCINTMSK`, `HAINT`, `GINTSTS` and `GINTMSK` | An event that is set and unmasked in both snapshots was raised but never handled |
+| `HCDMA`, bits 3-8, and `HCDMAB` | Current place in the channel's descriptor list and current DMA buffer address |
+| `GNPTXSTS`, `HPTXSTS`, `GRSTCTL`, `GAHBCFG`, `HAINTMSK`, `HFIR` | Non-periodic/periodic TX FIFO queue status, reset/AHB state, channel interrupt mask, and frame interval |
+| `flist` | Summary of the periodic scheduling frame list (`HFLBADDR`), including scheduled channel mask and per-channel slot counts |
+| `trace` | Per-channel `CHENA` activation frame phase (`hf_b`/`hf_a`, `hfir`, `xcross` frame-boundary crossings, `seq`), HCD descriptor list pointer/bounds, and last `HCINT` sampled before W1C (`last_hcint`, `iseq`) |
+| `qtd` | Raw QTD status and buffer words for `CHENA=1` channels whose HCD descriptor list passes internal-RAM, alignment, and index validation |
+| `HCINT` and `HCINTMSK`, `HAINT`, `GINTSTS` and `GINTMSK` | An event that is set and unmasked in both snapshots was raised and remained pending across the gap |
+| `USB_FREEZE hub_probe=` | On `USB_FREEZE` only (after snapshot capture and before port cycle), standard EP0 `GET_STATUS` to the external hub (`ok status=XX YY`, `timeout`, `unavail`, or `err=...`) to distinguish a wedged host controller from a downstream device hang |
 
 USB addresses and channel numbers can change with each connect, so match
 channels by endpoint and type, not by number.
 
 These lines cannot prove by themselves whether the keyboard answers every poll
 with NAK ("nothing to report") or never receives an IN token at all. An enabled
-channel looks much the same in both cases. They can rule out a stopped
-controller, a disabled port or channel, and a lost interrupt; telling the other
-two apart takes a USB analyzer on the wire.
+channel looks much the same in both cases. Likewise, paired `HCINT=0` snapshots
+cannot exclude lost or intervening interrupts (the ISR clears `HCINT` via W1C
+between samples; `trace` `last_hcint`/`iseq` only shows interrupts that reached
+`usb_dwc_hal_chan_decode_intr()`). Telling wire-level NAKs from missing tokens
+still takes a USB analyzer on the wire.
 
 ## Building and flashing
 

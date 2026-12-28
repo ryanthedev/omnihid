@@ -1,0 +1,203 @@
+/*
+ * test_usb_dwc_diag.c -- pure C tests for DWC2 per-channel trace isolation,
+ * QTD descriptor-list validation, and periodic frame-list summary.
+ */
+
+#include "unity.h"
+#include "core/usb_dwc_diag.h"
+
+#include <stdint.h>
+#include <string.h>
+
+void setUp(void) {}
+void tearDown(void) {}
+
+void test_trace_preserves_independent_ch2_and_ch4_histories(void)
+{
+    usb_dwc_trace_chan_t traces[USB_DWC_HOST_CHANNELS];
+    memset(traces, 0, sizeof(traces));
+
+    usb_dwc_trace_record_activate(traces, 2, 0x00100100u, 0x00080100u, 0x0000BB80u,
+                                  1000, 0x80800008u, 0x3FC90000u, 3, 0);
+    usb_dwc_trace_record_intr(traces, 2, 0x00000003u);
+
+    /* ch4 crosses frame boundary (0x0101 -> 0x0102) */
+    usb_dwc_trace_record_activate(traces, 4, 0x00010101u, 0xBB700102u, 0x0000BB80u,
+                                  2000, 0x80C80040u, 0x3FC90200u, 1, 0);
+    usb_dwc_trace_record_intr(traces, 4, 0x00000002u);
+
+    /* Second activation on ch4 must not perturb ch2 */
+    usb_dwc_trace_record_activate(traces, 4, 0x00200103u, 0x00100103u, 0x0000BB80u,
+                                  3000, 0x80C80040u, 0x3FC90200u, 1, 0);
+
+    TEST_ASSERT_EQUAL_UINT32(1, traces[2].activate_seq);
+    TEST_ASSERT_EQUAL_UINT32(0, traces[2].frame_cross_count);
+    TEST_ASSERT_EQUAL_HEX32(0x00100100u, traces[2].hfnum_before);
+    TEST_ASSERT_EQUAL_HEX32(0x00080100u, traces[2].hfnum_after);
+    TEST_ASSERT_EQUAL_HEX32(0x00000003u, traces[2].last_hcint);
+    TEST_ASSERT_EQUAL_UINT32(1, traces[2].intr_seq);
+    TEST_ASSERT_EQUAL_HEX32(0x3FC90000u, (uint32_t)traces[2].xfer_desc_list);
+
+    TEST_ASSERT_EQUAL_UINT32(2, traces[4].activate_seq);
+    TEST_ASSERT_EQUAL_UINT32(1, traces[4].frame_cross_count);
+    TEST_ASSERT_EQUAL_HEX32(0x00200103u, traces[4].hfnum_before);
+    TEST_ASSERT_EQUAL_HEX32(0x00100103u, traces[4].hfnum_after);
+    TEST_ASSERT_EQUAL_HEX32(0x00000002u, traces[4].last_hcint);
+    TEST_ASSERT_EQUAL_UINT32(1, traces[4].intr_seq);
+    TEST_ASSERT_EQUAL_HEX32(0x3FC90200u, (uint32_t)traces[4].xfer_desc_list);
+
+    /* Out-of-range channel indices are ignored safely */
+    usb_dwc_trace_record_activate(traces, 8, 1, 2, 3, 4, 5, 6, 1, 0);
+    usb_dwc_trace_record_intr(traces, 9, 0xFFu);
+}
+
+void test_qtd_capture_valid_chena1_channel(void)
+{
+    /* Create a 512-byte aligned QTD list inside a simulated internal-RAM window. */
+    static uint32_t raw_mem[512];
+    uintptr_t base = ((uintptr_t)raw_mem + 511u) & ~(uintptr_t)511u;
+    uintptr_t dram_low = (uintptr_t)raw_mem;
+    uintptr_t dram_high = (uintptr_t)(raw_mem + 512);
+
+    uint32_t *qtds = (uint32_t *)base;
+    qtds[0] = 0x80000008u; qtds[1] = 0x3FCA1000u; /* SETUP */
+    qtds[2] = 0x80000001u; qtds[3] = 0x3FCA1008u; /* DATA */
+    qtds[4] = 0x86000000u; qtds[5] = 0x00000000u; /* STATUS */
+
+    usb_dwc_trace_chan_t tr = {
+        .activate_seq = 1,
+        .xfer_desc_list = base,
+        .desc_list_len = 3,
+        .start_idx = 0,
+    };
+    uint32_t hcdma = ((uint32_t)base & 0xFFFFFE00u) | (1u << 3); /* cur_idx = 1 */
+    usb_dwc_qtd_capture_t cap;
+
+    usb_dwc_capture_qtds(USB_DWC_HCCHAR_CHENA_MASK | 0x40u, hcdma, &tr,
+                         dram_low, dram_high, &cap);
+
+    TEST_ASSERT_TRUE(cap.valid);
+    TEST_ASSERT_EQUAL_UINT8(1, cap.cur_idx);
+    TEST_ASSERT_EQUAL_UINT8(3, cap.captured_count);
+    TEST_ASSERT_EQUAL_HEX32(0x80000001u, cap.cur_status);
+    TEST_ASSERT_EQUAL_HEX32(0x3FCA1008u, cap.cur_buf);
+    TEST_ASSERT_EQUAL_HEX32(0x80000008u, cap.status[0]);
+    TEST_ASSERT_EQUAL_HEX32(0x3FCA1000u, cap.buf[0]);
+    TEST_ASSERT_EQUAL_HEX32(0x86000000u, cap.status[2]);
+}
+
+void test_qtd_capture_skips_closed_channel_and_invalid_pointers(void)
+{
+    static uint32_t raw_mem[512];
+    uintptr_t base = ((uintptr_t)raw_mem + 511u) & ~(uintptr_t)511u;
+    uintptr_t dram_low = (uintptr_t)raw_mem;
+    uintptr_t dram_high = (uintptr_t)(raw_mem + 512);
+
+    usb_dwc_trace_chan_t tr = {
+        .activate_seq = 1,
+        .xfer_desc_list = base,
+        .desc_list_len = 3,
+        .start_idx = 0,
+    };
+    uint32_t hcdma = ((uint32_t)base & 0xFFFFFE00u);
+    usb_dwc_qtd_capture_t cap;
+
+    /* 1. Closed channel (CHENA=0, e.g. ch7): must skip */
+    usb_dwc_capture_qtds(0x00000040u, hcdma, &tr, dram_low, dram_high, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+
+    /* 2. HCDMA base mismatch (stale trace pointer): must skip */
+    usb_dwc_capture_qtds(USB_DWC_HCCHAR_CHENA_MASK, hcdma ^ 0x200u, &tr,
+                         dram_low, dram_high, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+
+    /* 3. Unaligned descriptor list (not 512B aligned): must skip */
+    tr.xfer_desc_list = base + 8u;
+    usb_dwc_capture_qtds(USB_DWC_HCCHAR_CHENA_MASK, hcdma, &tr,
+                         dram_low, dram_high, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+
+    /* 4. Out of internal DRAM range: must skip without dereferencing */
+    tr.xfer_desc_list = 0xDEADB000u;
+    usb_dwc_capture_qtds(USB_DWC_HCCHAR_CHENA_MASK, 0xDEADB000u, &tr,
+                         dram_low, dram_high, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+
+    /* 5. Out-of-bounds cur_idx (>= desc_list_len): must skip */
+    tr.xfer_desc_list = base;
+    usb_dwc_capture_qtds(USB_DWC_HCCHAR_CHENA_MASK, hcdma | (3u << 3), &tr,
+                         dram_low, dram_high, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+
+    /* 6. Invalid desc_list_len (0 or >64) or start_idx: must skip */
+    tr.desc_list_len = 0;
+    usb_dwc_capture_qtds(USB_DWC_HCCHAR_CHENA_MASK, hcdma, &tr,
+                         dram_low, dram_high, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+
+    tr.desc_list_len = 65;
+    usb_dwc_capture_qtds(USB_DWC_HCCHAR_CHENA_MASK, hcdma, &tr,
+                         dram_low, dram_high, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+
+    tr.desc_list_len = 3;
+    tr.start_idx = 3;
+    usb_dwc_capture_qtds(USB_DWC_HCCHAR_CHENA_MASK, hcdma, &tr,
+                         dram_low, dram_high, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+}
+
+void test_frame_list_summary_valid_and_invalid(void)
+{
+    uint32_t flist[16];
+    memset(flist, 0, sizeof(flist));
+    flist[0] = (1u << 3) | (1u << 4);
+    flist[4] = (1u << 4);
+    flist[8] = (1u << 3);
+    flist[12] = (1u << 4);
+
+    uintptr_t dram_low = (uintptr_t)flist;
+    uintptr_t dram_high = (uintptr_t)(flist + 16);
+    /* PERSCHEDENA=1, FRLISTEN=1 (16 entries) */
+    uint32_t hcfg = USB_DWC_HCFG_PERSCHEDENA | (1u << USB_DWC_HCFG_FRLISTEN_SHIFT);
+    usb_dwc_frame_list_summary_t sum;
+
+    usb_dwc_summarize_frame_list(hcfg, 0x00100014u, (uintptr_t)flist,
+                                 dram_low, dram_high, &sum);
+    TEST_ASSERT_TRUE(sum.valid);
+    TEST_ASSERT_EQUAL_UINT8(16, sum.len);
+    TEST_ASSERT_EQUAL_UINT8(4, sum.nonzero_entries);
+    TEST_ASSERT_EQUAL_HEX32((1u << 3) | (1u << 4), sum.or_mask);
+    TEST_ASSERT_EQUAL_HEX32((1u << 3) | (1u << 4), sum.first_entry);
+    TEST_ASSERT_EQUAL_UINT8(4, sum.cur_frame_idx); /* 0x14 & 15 == 4 */
+    TEST_ASSERT_EQUAL_HEX32((1u << 4), sum.cur_entry);
+    TEST_ASSERT_EQUAL_UINT8(2, sum.ch_slots[3]);
+    TEST_ASSERT_EQUAL_UINT8(3, sum.ch_slots[4]);
+    TEST_ASSERT_EQUAL_UINT8(0, sum.ch_slots[2]);
+
+    /* Periodic schedule disabled -> invalid */
+    usb_dwc_summarize_frame_list(0u, 0u, (uintptr_t)flist, dram_low, dram_high, &sum);
+    TEST_ASSERT_FALSE(sum.valid);
+
+    /* Unaligned or out-of-bounds address -> invalid (no dereference) */
+    usb_dwc_summarize_frame_list(hcfg, 0u, (uintptr_t)flist + 2u, dram_low, dram_high, &sum);
+    TEST_ASSERT_FALSE(sum.valid);
+
+    usb_dwc_summarize_frame_list(hcfg, 0u, 0xDEADBEE0u, dram_low, dram_high, &sum);
+    TEST_ASSERT_FALSE(sum.valid);
+
+    /* Length exceeds DRAM high -> invalid */
+    uint32_t hcfg64 = USB_DWC_HCFG_PERSCHEDENA | (3u << USB_DWC_HCFG_FRLISTEN_SHIFT);
+    usb_dwc_summarize_frame_list(hcfg64, 0u, (uintptr_t)flist, dram_low, dram_high, &sum);
+    TEST_ASSERT_FALSE(sum.valid);
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(test_trace_preserves_independent_ch2_and_ch4_histories);
+    RUN_TEST(test_qtd_capture_valid_chena1_channel);
+    RUN_TEST(test_qtd_capture_skips_closed_channel_and_invalid_pointers);
+    RUN_TEST(test_frame_list_summary_valid_and_invalid);
+    return UNITY_END();
+}

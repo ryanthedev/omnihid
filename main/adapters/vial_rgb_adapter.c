@@ -17,12 +17,16 @@ static atomic_uint s_attach;
 static atomic_int s_slot = -1;
 static atomic_bool s_attached;
 
-/* Exclusively owned by vial_rgb_task, including both USB callbacks. */
+/* Exclusively owned by vial_rgb_task, including both USB callbacks.
+ * Separate OUT and IN transfers keep an unacknowledged IN drain armed without
+ * blocking on usb_host_endpoint_halt() or mutating an in-flight transfer. */
 static usb_device_handle_t s_dev;
-static usb_transfer_t *s_transfer;
+static usb_transfer_t *s_out_transfer;
+static usb_transfer_t *s_in_transfer;
 static uint8_t s_iface, s_out, s_in;
-static bool s_busy, s_claimed, s_saved;
-static uint8_t s_cancel_ep, s_restore_attempts;
+static bool s_out_busy, s_in_busy, s_claimed, s_saved;
+static bool s_out_timed_out, s_in_needs_clear;
+static uint8_t s_restore_attempts;
 static vial_rgb_state_t s_baseline;
 
 static bool checked(const char *op, esp_err_t err)
@@ -64,10 +68,20 @@ static void client_event(const usb_host_client_event_msg_t *msg, void *arg)
     }
 }
 
-static void transfer_done(usb_transfer_t *transfer)
+static void out_transfer_done(usb_transfer_t *transfer)
 {
     (void)transfer;
-    s_busy = false;
+    s_out_busy = false;
+}
+
+static void in_transfer_done(usb_transfer_t *transfer)
+{
+    s_in_busy = false;
+    if (transfer->status != USB_TRANSFER_STATUS_COMPLETED &&
+        transfer->status != USB_TRANSFER_STATUS_CANCELED &&
+        transfer->status != USB_TRANSFER_STATUS_NO_DEVICE) {
+        s_in_needs_clear = true;
+    }
 }
 
 static void pump(TickType_t ticks)
@@ -115,45 +129,88 @@ static void attach(uint8_t addr, uint8_t iface)
              addr, iface, s_out, s_in);
 }
 
-/* IDF doesn't implement transfer timeouts. Keep dispatching DEV_GONE even
- * during cancellation. Only the completion callback returns buffer ownership. */
-static bool transfer(uint8_t ep, unsigned timeout_ms)
+/* IDF doesn't implement transfer timeouts, and usb_host_endpoint_halt() can
+ * block forever if DWC2 is wedged and never raises CHHLTD. On timeout, leave
+ * the transfer owned by usb_host and keep pumping for late completion or
+ * DEV_GONE without mutating, reusing, or freeing the transfer. */
+static bool wait_transfer(const bool *busy, unsigned timeout_ms)
 {
-    if (!s_attached) return false;
-    usb_transfer_t *t = s_transfer;
-    t->device_handle = s_dev;
-    t->bEndpointAddress = ep;
-    t->num_bytes = VIAL_RGB_PACKET_SIZE;
-    t->callback = transfer_done;
-    if (!checked("submit", usb_host_transfer_submit(t))) return false;
-    s_busy = true;
     TickType_t start = xTaskGetTickCount();
     TickType_t limit = pdMS_TO_TICKS(timeout_ms);
-    while (s_busy && s_attached) {
+    while (*busy && s_attached) {
         TickType_t elapsed = xTaskGetTickCount() - start;
         if (elapsed >= limit) break;
         pump(limit - elapsed);
     }
-    if (s_busy) {
-        if (s_attached) ESP_LOGW(TAG, "timeout ep=0x%02x", ep);
-        for (int attempt = 0; attempt < 10 && s_busy; attempt++) {
-            checked("halt", usb_host_endpoint_halt(s_dev, ep));
-            checked("flush", usb_host_endpoint_flush(s_dev, ep));
-            pump(pdMS_TO_TICKS(50));
-        }
-        if (s_busy) {
-            s_cancel_ep = ep;
-            ESP_LOGW(TAG, "cancellation pending ep=0x%02x", ep);
-            return false;
-        }
-        if (s_attached) checked("clear", usb_host_endpoint_clear(s_dev, ep));
+    return !*busy;
+}
+
+static bool send_out(unsigned timeout_ms)
+{
+    if (!s_attached || s_out_busy) return false;
+    usb_transfer_t *t = s_out_transfer;
+    t->device_handle = s_dev;
+    t->bEndpointAddress = s_out;
+    t->num_bytes = VIAL_RGB_PACKET_SIZE;
+    t->callback = out_transfer_done;
+    s_out_busy = true;
+    if (!checked("submit_out", usb_host_transfer_submit(t))) {
+        s_out_busy = false;
+        return false;
+    }
+    if (!wait_transfer(&s_out_busy, timeout_ms)) {
+        s_out_timed_out = true;
+        if (s_attached) ESP_LOGW(TAG, "timeout ep=0x%02x (waiting for late completion or disconnect)", s_out);
         return false;
     }
     if (!s_attached) return false;
     if (t->status != USB_TRANSFER_STATUS_COMPLETED || t->actual_num_bytes != t->num_bytes) {
-        ESP_LOGW(TAG, "ep=0x%02x status=%d bytes=%d", ep, t->status, t->actual_num_bytes);
+        ESP_LOGW(TAG, "ep=0x%02x status=%d bytes=%d", s_out, t->status, t->actual_num_bytes);
         if (t->status != USB_TRANSFER_STATUS_COMPLETED) {
-            checked("clear", usb_host_endpoint_clear(s_dev, ep));
+            checked("clear", usb_host_endpoint_clear(s_dev, s_out));
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool arm_in(void)
+{
+    if (!s_attached) return false;
+    if (s_in_busy) return true;
+    if (s_in_needs_clear) {
+        s_in_needs_clear = false;
+        checked("clear", usb_host_endpoint_clear(s_dev, s_in));
+    }
+    usb_transfer_t *t = s_in_transfer;
+    t->device_handle = s_dev;
+    t->bEndpointAddress = s_in;
+    t->num_bytes = VIAL_RGB_PACKET_SIZE;
+    t->callback = in_transfer_done;
+    s_in_busy = true;
+    if (!checked("submit_in", usb_host_transfer_submit(t))) {
+        s_in_busy = false;
+        return false;
+    }
+    return true;
+}
+
+static bool recv_in(unsigned timeout_ms, bool required)
+{
+    if (!arm_in()) return false;
+    if (!wait_transfer(&s_in_busy, timeout_ms)) {
+        if (required && s_attached) {
+            ESP_LOGW(TAG, "timeout ep=0x%02x (waiting for late completion or disconnect)", s_in);
+        }
+        return false;
+    }
+    if (!s_attached) return false;
+    usb_transfer_t *t = s_in_transfer;
+    if (t->status != USB_TRANSFER_STATUS_COMPLETED || t->actual_num_bytes != t->num_bytes) {
+        ESP_LOGW(TAG, "ep=0x%02x status=%d bytes=%d", s_in, t->status, t->actual_num_bytes);
+        if (s_in_needs_clear) {
+            s_in_needs_clear = false;
+            checked("clear", usb_host_endpoint_clear(s_dev, s_in));
         }
         return false;
     }
@@ -162,12 +219,17 @@ static bool transfer(uint8_t ep, unsigned timeout_ms)
 
 static bool set_mode(const vial_rgb_state_t *state, TickType_t *sent_at)
 {
-    vial_rgb_build_set_mode(s_transfer->data_buffer, state);
-    if (!transfer(s_out, 250)) return false;
+    if (!s_attached || s_out_busy) return false;
+    vial_rgb_build_set_mode(s_out_transfer->data_buffer, state);
+    if (!send_out(250)) return false;
     if (sent_at) *sent_at = xTaskGetTickCount();
-    /* Some keyboards don't echo SET. OUT completion determines success. */
-    transfer(s_in, 250);
-    return s_attached && !s_busy;
+    /* Some keyboards don't echo SET. OUT completion determines success; if an
+     * IN drain is not already armed, arm it and wait briefly for an echo
+     * without halting the pipe if none arrives. */
+    if (!s_in_busy) {
+        recv_in(250, false);
+    }
+    return s_attached && !s_out_busy;
 }
 
 static bool show_phase(const vial_rgb_state_t *state, unsigned duration_ms)
@@ -186,7 +248,7 @@ static bool show_phase(const vial_rgb_state_t *state, unsigned duration_ms)
 static bool restore_baseline(void)
 {
     /* Retain the original state across a failed restore until success or unplug. */
-    while (s_attached && !s_busy && s_restore_attempts < 2) {
+    while (s_attached && !s_out_busy && s_restore_attempts < 2) {
         s_restore_attempts++;
         if (set_mode(&s_baseline, NULL)) {
             s_saved = false;
@@ -200,9 +262,10 @@ static bool restore_baseline(void)
 static bool flash(int slot)
 {
     if (!s_saved) {
-        vial_rgb_build_get_mode(s_transfer->data_buffer);
-        if (!transfer(s_out, 250) || !transfer(s_in, 250)) return false;
-        if (!vial_rgb_parse_get_mode(s_transfer->data_buffer, &s_baseline)) {
+        if (s_out_busy) return false;
+        vial_rgb_build_get_mode(s_out_transfer->data_buffer);
+        if (!send_out(250) || !recv_in(250, true)) return false;
+        if (!vial_rgb_parse_get_mode(s_in_transfer->data_buffer, &s_baseline)) {
             ESP_LOGW(TAG, "invalid GET_MODE reply");
             return false;
         }
@@ -226,6 +289,72 @@ static bool flash(int slot)
     return restore_baseline() && shown;
 }
 
+static void vial_rgb_step(usb_host_client_handle_t client)
+{
+    /* Clear any pending IN error once idle on a live device. */
+    if (!s_in_busy && s_in_needs_clear) {
+        s_in_needs_clear = false;
+        if (s_attached) checked("clear", usb_host_endpoint_clear(s_dev, s_in));
+    }
+
+    /* Handle late completion of a timed-out OUT transfer once idle. */
+    if (s_out_timed_out && !s_out_busy) {
+        s_out_timed_out = false;
+        if (s_attached) {
+            if (s_out_transfer->status != USB_TRANSFER_STATUS_COMPLETED) {
+                checked("clear", usb_host_endpoint_clear(s_dev, s_out));
+            }
+            if (s_saved && s_restore_attempts < 2) restore_baseline();
+        }
+        return;
+    }
+
+    /* Never reuse a transfer or tear down an in-flight interrupt pipe. */
+    if (s_out_busy) {
+        pump(portMAX_DELAY);
+        return;
+    }
+
+    if (s_dev && !s_attached) {
+        /* Wait for any in-flight IN transfer to finish before release/close. */
+        if (s_in_busy) {
+            pump(portMAX_DELAY);
+            return;
+        }
+        if (s_claimed) {
+            if (!checked("release", usb_host_interface_release(client, s_dev, s_iface))) {
+                pump(pdMS_TO_TICKS(50));
+                return;
+            }
+            s_claimed = false;
+        }
+        if (!checked("close", usb_host_device_close(client, s_dev))) {
+            pump(pdMS_TO_TICKS(50));
+            return;
+        }
+        s_dev = NULL;
+        s_in_needs_clear = false;
+        s_out_timed_out = false;
+    }
+
+    if (!s_dev) {
+        unsigned request = atomic_exchange(&s_attach, 0);
+        if (request) {
+            attach(request >> 8, request & 0xff);
+            return;
+        }
+    }
+
+    int slot = atomic_exchange(&s_slot, -1);
+    if (slot >= 0) {
+        bool done = s_attached && flash(slot);
+        ESP_LOGI(TAG, "flash %s", done ? "complete" : "skipped or interrupted");
+        return;
+    }
+
+    pump(portMAX_DELAY);
+}
+
 static void vial_rgb_task(void *arg)
 {
     (void)arg;
@@ -235,62 +364,27 @@ static void vial_rgb_task(void *arg)
         .async.client_event_callback = client_event,
     };
     usb_host_client_handle_t client;
-    if (!checked("allocate", usb_host_transfer_alloc(VIAL_RGB_PACKET_SIZE, 0, &s_transfer))) {
+    if (!checked("allocate_out", usb_host_transfer_alloc(VIAL_RGB_PACKET_SIZE, 0, &s_out_transfer))) {
+        vTaskDelete(NULL);
+        return;
+    }
+    if (!checked("allocate_in", usb_host_transfer_alloc(VIAL_RGB_PACKET_SIZE, 0, &s_in_transfer))) {
+        usb_host_transfer_free(s_out_transfer);
+        s_out_transfer = NULL;
         vTaskDelete(NULL);
         return;
     }
     if (!checked("register", usb_host_client_register(&cfg, &client))) {
-        usb_host_transfer_free(s_transfer);
+        usb_host_transfer_free(s_in_transfer);
+        usb_host_transfer_free(s_out_transfer);
+        s_in_transfer = NULL;
+        s_out_transfer = NULL;
         vTaskDelete(NULL);
         return;
     }
     s_client = client;
     for (;;) {
-        /* Never reuse the buffer or tear down an in-flight interrupt pipe.
-         * A late completion can still leave a temporary color to restore. */
-        if (s_cancel_ep) {
-            pump(portMAX_DELAY);
-            if (s_busy) continue;
-            uint8_t ep = s_cancel_ep;
-            s_cancel_ep = 0;
-            if (s_attached) {
-                checked("clear", usb_host_endpoint_clear(s_dev, ep));
-                if (s_saved && s_restore_attempts < 2) restore_baseline();
-            }
-            continue;
-        }
-        if (s_busy) {
-            pump(portMAX_DELAY);
-            continue;
-        }
-        if (s_dev && !s_attached) {
-            if (s_claimed) {
-                if (!checked("release", usb_host_interface_release(client, s_dev, s_iface))) {
-                    pump(pdMS_TO_TICKS(50));
-                    continue;
-                }
-                s_claimed = false;
-            }
-            if (!checked("close", usb_host_device_close(client, s_dev))) {
-                pump(pdMS_TO_TICKS(50));
-                continue;
-            }
-            s_dev = NULL;
-        }
-        if (!s_dev) {
-            unsigned request = atomic_exchange(&s_attach, 0);
-            if (request) {
-                attach(request >> 8, request & 0xff);
-                continue;
-            }
-        }
-        int slot = atomic_exchange(&s_slot, -1);
-        if (slot >= 0) {
-            bool done = s_attached && flash(slot);
-            ESP_LOGI(TAG, "flash %s", done ? "complete" : "skipped or interrupted");
-            continue;
-        }
-        pump(portMAX_DELAY);
+        vial_rgb_step(client);
     }
 }
 

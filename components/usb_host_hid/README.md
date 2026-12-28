@@ -4,13 +4,22 @@
 > place of the registry version because it is a component of this project. We changed
 > `hid_host.c` and `include/usb/hid_host.h`:
 >
-> - A control transfer discards a stale completion before it is submitted, and checks
->   the status afterwards: a STALL is `ESP_ERR_INVALID_RESPONSE`, any other failure
->   `ESP_FAIL`. Both used to look like success with 0 bytes.
+> - A control transfer tracks in-flight ownership per device: ownership is reserved
+>   before submission, rolled back if submission is rejected, and released only in
+>   `ctrl_xfer_done()`. While `usb_host` owns `ctrl_xfer` (including after a caller
+>   timeout), new control requests return `ESP_ERR_NOT_FINISHED` immediately before
+>   modifying SETUP, payload, metadata, or buffer allocation. Completion signaling
+>   is sequenced so a late callback cannot satisfy a subsequent request.
+> - A control transfer checks the status afterwards: a STALL is
+>   `ESP_ERR_INVALID_RESPONSE`, any other failure `ESP_FAIL`. Both used to look like
+>   success with 0 bytes.
 > - A reply shorter than the setup packet is `ESP_ERR_INVALID_SIZE`, never a copy with
 >   a negative length. `hid_class_request_get_protocol()` also returns it for an empty
 >   reply.
 > - New: `hid_class_request_get_protocol_timeout()`, with a timeout in ms.
+> - `in_xfer_done()` checks `usb_host_transfer_submit(in_xfer)` on live interfaces;
+>   resubmission failure logs the error and emits `HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR`
+>   so the caller's recovery policy can restart the interface.
 >
 > `test/test_hid_host_ctrl.c` in this repository tests these changes.
 

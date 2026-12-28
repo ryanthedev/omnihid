@@ -93,6 +93,9 @@ typedef struct hid_host_device {
     usb_transfer_t *ctrl_xfer;                  /**< Pointer to control transfer buffer */
     usb_device_handle_t dev_hdl;                /**< USB device handle */
     uint8_t dev_addr;                           /**< USB device address */
+    bool ctrl_xfer_inflight;                    /**< True while usb_host owns ctrl_xfer */
+    uint32_t ctrl_xfer_seq;                     /**< Monotonic control transfer submission sequence */
+    uint32_t ctrl_xfer_done_seq;                /**< Sequence last completed by ctrl_xfer_done() */
 #ifdef HID_HOST_REMOTE_WAKE_SUPPORTED
     bool remote_wakeup_enabled;                 /**< To indicate whether remote wakeup is currently enabled */
 #endif // HID_HOST_REMOTE_WAKE_SUPPORTED
@@ -954,8 +957,14 @@ static void in_xfer_done(usb_transfer_t *in_xfer)
     case USB_TRANSFER_STATUS_COMPLETED:
         // Notify user
         hid_host_user_interface_callback(iface, HID_HOST_INTERFACE_EVENT_INPUT_REPORT);
-        // Relaunch transfer
-        usb_host_transfer_submit(in_xfer);
+        // Relaunch transfer only while the interface is still live
+        if (iface->state == HID_INTERFACE_STATE_ACTIVE) {
+            esp_err_t err = usb_host_transfer_submit(in_xfer);
+            if (err != ESP_OK && iface->state == HID_INTERFACE_STATE_ACTIVE) {
+                ESP_LOGE(TAG, "Unable to resubmit IN transfer: %s", esp_err_to_name(err));
+                hid_host_user_interface_callback(iface, HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR);
+            }
+        }
         return;
     case USB_TRANSFER_STATUS_NO_DEVICE:
     case USB_TRANSFER_STATUS_CANCELED:
@@ -996,6 +1005,15 @@ static inline void hid_device_unlock(hid_device_t *hid_device)
     xSemaphoreGive(hid_device->device_busy);
 }
 
+/** Check whether usb_host currently owns this device's control transfer. */
+static inline bool hid_ctrl_xfer_is_inflight(hid_device_t *hid_device)
+{
+    HID_ENTER_CRITICAL();
+    bool inflight = hid_device->ctrl_xfer_inflight;
+    HID_EXIT_CRITICAL();
+    return inflight;
+}
+
 /**
  * @brief HID Control transfer complete callback
  *
@@ -1005,6 +1023,10 @@ static void ctrl_xfer_done(usb_transfer_t *ctrl_xfer)
 {
     assert(ctrl_xfer);
     hid_device_t *hid_device = (hid_device_t *)ctrl_xfer->context;
+    HID_ENTER_CRITICAL();
+    hid_device->ctrl_xfer_done_seq = hid_device->ctrl_xfer_seq;
+    hid_device->ctrl_xfer_inflight = false;
+    HID_EXIT_CRITICAL();
     xSemaphoreGive(hid_device->ctrl_xfer_done);
 }
 
@@ -1025,6 +1047,9 @@ static esp_err_t hid_control_transfer(hid_device_t *hid_device,
                                       size_t len,
                                       uint32_t timeout_ms)
 {
+    if (hid_ctrl_xfer_is_inflight(hid_device)) {
+        return ESP_ERR_NOT_FINISHED;
+    }
 
     usb_transfer_t *ctrl_xfer = hid_device->ctrl_xfer;
 
@@ -1036,16 +1061,45 @@ static esp_err_t hid_control_transfer(hid_device_t *hid_device,
     ctrl_xfer->num_bytes = len;
 
     // A transfer that timed out earlier may have completed since then and given the semaphore.
-    // That must not pass for the completion of the transfer submitted below.
+    // Drain it before reserving ownership; the sequence check below also guards against a late
+    // xSemaphoreGive() arriving between this drain and our submission.
     xSemaphoreTake(hid_device->ctrl_xfer_done, 0);
 
-    HID_RETURN_ON_ERROR( usb_host_transfer_submit_control(s_hid_driver->client_handle, ctrl_xfer),
-                         "Unable to submit control transfer");
+    HID_ENTER_CRITICAL();
+    if (hid_device->ctrl_xfer_inflight) {
+        HID_EXIT_CRITICAL();
+        return ESP_ERR_NOT_FINISHED;
+    }
+    const uint32_t seq = ++hid_device->ctrl_xfer_seq;
+    hid_device->ctrl_xfer_inflight = true;
+    HID_EXIT_CRITICAL();
 
-    BaseType_t received = xSemaphoreTake(hid_device->ctrl_xfer_done, pdMS_TO_TICKS(ctrl_xfer->timeout_ms));
+    esp_err_t submit_err = usb_host_transfer_submit_control(s_hid_driver->client_handle, ctrl_xfer);
+    if (submit_err != ESP_OK) {
+        HID_ENTER_CRITICAL();
+        hid_device->ctrl_xfer_inflight = false;
+        HID_EXIT_CRITICAL();
+        ESP_LOGE(TAG, "Unable to submit control transfer: %s", esp_err_to_name(submit_err));
+        return submit_err;
+    }
+
+    const TickType_t start_ticks = xTaskGetTickCount();
+    const TickType_t timeout_ticks = pdMS_TO_TICKS(ctrl_xfer->timeout_ms);
+    bool completed = false;
+    while (true) {
+        TickType_t elapsed = xTaskGetTickCount() - start_ticks;
+        TickType_t wait_ticks = (elapsed < timeout_ticks) ? (timeout_ticks - elapsed) : 0;
+        BaseType_t received = xSemaphoreTake(hid_device->ctrl_xfer_done, wait_ticks);
+        HID_ENTER_CRITICAL();
+        completed = (hid_device->ctrl_xfer_done_seq == seq);
+        HID_EXIT_CRITICAL();
+        if (completed || received != pdTRUE || wait_ticks == 0) {
+            break;
+        }
+    }
 
     // In case transfer was not finished, error in USB LIB. This is EP0, USBH will reset the endpoint.
-    HID_RETURN_ON_FALSE(received == pdTRUE, ESP_ERR_TIMEOUT, "Control transfer timeout");
+    HID_RETURN_ON_FALSE(completed, ESP_ERR_TIMEOUT, "Control transfer timeout");
     // Check transfer status
     HID_RETURN_ON_FALSE(ctrl_xfer->status != USB_TRANSFER_STATUS_STALL, ESP_ERR_INVALID_RESPONSE, "Control transfer stalled");
     if (ctrl_xfer->status != USB_TRANSFER_STATUS_COMPLETED) {
@@ -1081,6 +1135,11 @@ static esp_err_t usb_class_request_get_descriptor(hid_device_t *hid_device, cons
 
     HID_RETURN_ON_ERROR( hid_device_try_lock(hid_device, DEFAULT_TIMEOUT_MS),
                          "HID Device is busy by other task");
+
+    if (hid_ctrl_xfer_is_inflight(hid_device)) {
+        hid_device_unlock(hid_device);
+        return ESP_ERR_NOT_FINISHED;
+    }
 
     esp_err_t ret;
     const size_t ctrl_size = hid_device->ctrl_xfer->data_buffer_size;
@@ -1189,12 +1248,17 @@ static esp_err_t hid_class_request_set(hid_device_t *hid_device,
                                        const hid_class_request_t *req)
 {
     esp_err_t ret;
-    usb_transfer_t *ctrl_xfer = hid_device->ctrl_xfer;
     HID_RETURN_ON_INVALID_ARG(hid_device);
     HID_RETURN_ON_INVALID_ARG(hid_device->ctrl_xfer);
+    usb_transfer_t *ctrl_xfer = hid_device->ctrl_xfer;
 
     HID_RETURN_ON_ERROR( hid_device_try_lock(hid_device, DEFAULT_TIMEOUT_MS),
                          "HID Device is busy by other task");
+
+    if (hid_ctrl_xfer_is_inflight(hid_device)) {
+        hid_device_unlock(hid_device);
+        return ESP_ERR_NOT_FINISHED;
+    }
 
     usb_setup_packet_t *setup = (usb_setup_packet_t *)ctrl_xfer->data_buffer;
     setup->bmRequestType = USB_BM_REQUEST_TYPE_DIR_OUT |
@@ -1240,6 +1304,11 @@ static esp_err_t hid_class_request_get(hid_device_t *hid_device,
 
     HID_RETURN_ON_ERROR( hid_device_try_lock(hid_device, timeout_ms),
                          "HID Device is busy by other task");
+
+    if (hid_ctrl_xfer_is_inflight(hid_device)) {
+        hid_device_unlock(hid_device);
+        return ESP_ERR_NOT_FINISHED;
+    }
 
     usb_setup_packet_t *setup = (usb_setup_packet_t *)ctrl_xfer->data_buffer;
 
@@ -1792,7 +1861,15 @@ esp_err_t hid_host_enable_remote_wakeup(hid_host_device_handle_t hid_dev_handle,
     }
 
     usb_transfer_t *ctrl_xfer = hid_device->ctrl_xfer;
-    HID_RETURN_ON_INVALID_ARG(ctrl_xfer);
+    if (ctrl_xfer == NULL) {
+        hid_device_unlock(hid_device);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (hid_ctrl_xfer_is_inflight(hid_device)) {
+        hid_device_unlock(hid_device);
+        return ESP_ERR_NOT_FINISHED;
+    }
 
     usb_setup_packet_t *setup = (usb_setup_packet_t *)ctrl_xfer->data_buffer;
     if (enable) {
