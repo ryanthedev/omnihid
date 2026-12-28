@@ -134,11 +134,13 @@ void usb_snapshot_print(const char *prefix)
                               " hf_b=%08" PRIx32 " hf_a=%08" PRIx32 " hfir=%08" PRIx32
                               " t_us=%" PRId64 " hcchar=%08" PRIx32 " list=%08" PRIx32
                               " len=%" PRId32 " start=%" PRId32
-                              " last_hcint=%08" PRIx32 " iseq=%" PRIu32,
+                              " last_hcint=%08" PRIx32 " iseq=%" PRIu32
+                              " gw=%" PRIu32 " gt=%" PRIu32 " gmax=%" PRIu32,
                          prefix, n + 1, i, tr->activate_seq, tr->frame_cross_count,
                          tr->hfnum_before, tr->hfnum_after, tr->hfir, tr->t_us,
                          tr->hcchar, (uint32_t)tr->xfer_desc_list, tr->desc_list_len,
-                         tr->start_idx, tr->last_hcint, tr->intr_seq);
+                         tr->start_idx, tr->last_hcint, tr->intr_seq,
+                         tr->guard_waits, tr->guard_timeouts, tr->guard_max_wait_us);
             }
             if (c->qtd.valid) {
                 const usb_dwc_qtd_capture_t *q = &c->qtd;

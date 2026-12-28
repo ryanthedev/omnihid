@@ -229,6 +229,19 @@ then with the last baseline:
 USB addresses and channel numbers can change with each connect, so match
 channels by endpoint and type, not by number.
 
+Only interrupt endpoints use the frame guard before `CHENA`. At 48 MHz the
+safe window starts 960 clocks (20 µs) after SOF and ends 1920 clocks (40 µs)
+before EOF, inclusive. Outside that window the wrapper polls `HFNUM` for up
+to 96 µs or 4096 reads, whichever comes first. An `HFIR` interval below 4800
+clocks skips polling and counts as a timeout. Activation always proceeds,
+even on timeout.
+
+Each `USB_BASELINE` and `USB_FREEZE` channel trace reports activations that
+waited (`gw`, including timed-out waits), timeouts (`gt`, including invalid
+intervals), and the longest observed wait in microseconds (`gmax`). The
+`hf_b` and `hf_a` samples bracket the HAL call after the guard, so `xcross`
+excludes rollovers during polling.
+
 These lines cannot prove by themselves whether the keyboard answers every poll
 with NAK ("nothing to report") or never receives an IN token at all. An enabled
 channel looks much the same in both cases. Likewise, paired `HCINT=0` snapshots

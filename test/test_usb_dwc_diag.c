@@ -9,7 +9,151 @@
 #include <stdint.h>
 #include <string.h>
 
-void setUp(void) {}
+#include "adapters/usb_dwc_trace.c"
+
+#define INTR (3u << 18)
+#define HFNUM(rem, frame) (((rem) << 16) | (frame))
+
+static mock_dwc_t dwc;
+static mock_chan_regs_t regs;
+static usb_dwc_hal_chan_t chan;
+static uint32_t list[6];
+static unsigned accesses, calls, ticks, tick_us;
+static uint32_t rollover_read, after;
+
+void setUp(void)
+{
+    memset(s_trace, 0, sizeof(s_trace));
+    dwc.hfir_reg.val = 48000u;
+    dwc.hfnum_reg.val = HFNUM(100u, 7u);
+    regs.hcchar_reg.val = INTR;
+    chan.regs = &regs;
+    chan.flags.chan_idx = 2;
+    accesses = calls = ticks = tick_us = rollover_read = after = 0;
+}
+
+mock_dwc_t *mock_dwc_read(void)
+{
+    // First access reads HFIR. Subsequent accesses read HFNUM.
+    accesses++;
+    TEST_ASSERT_TRUE(accesses <= 4099u);
+    if (rollover_read && accesses == rollover_read + 1u) {
+        dwc.hfnum_reg.val = HFNUM(48000u, 8u);
+    } else if (rollover_read && accesses == rollover_read + 2u) {
+        dwc.hfnum_reg.val = HFNUM(47040u, 8u);
+    }
+    return &dwc;
+}
+
+int64_t esp_timer_get_time(void)
+{
+    return 1000000 + ticks++ * tick_us;
+}
+
+void __real_usb_dwc_hal_chan_activate(usb_dwc_hal_chan_t *obj, void *desc, int len, int idx)
+{
+    TEST_ASSERT_EQUAL_PTR(&chan, obj);
+    TEST_ASSERT_EQUAL_PTR(list, desc);
+    TEST_ASSERT_EQUAL_INT(3, len);
+    TEST_ASSERT_EQUAL_INT(1, idx);
+    calls++;
+    if (after) {
+        dwc.hfnum_reg.val = after;
+    }
+}
+
+usb_dwc_hal_chan_event_t __real_usb_dwc_hal_chan_decode_intr(usb_dwc_hal_chan_t *obj)
+{
+    obj->regs->hcint_reg.val = 0;
+    return 7;
+}
+
+static void activate(unsigned guard_reads)
+{
+    accesses = calls = ticks = 0;
+    __wrap_usb_dwc_hal_chan_activate(&chan, list, 3, 1);
+    TEST_ASSERT_EQUAL_UINT32(1, calls);
+    TEST_ASSERT_EQUAL_UINT32(guard_reads + 3u, accesses);
+}
+
+void test_guard_policy(void)
+{
+    for (unsigned type = 0; type < 4; type++) {
+        regs.hcchar_reg.val = (type << 18) | 0xFFF3FFFFu;
+        TEST_ASSERT_EQUAL_INT(type == 3, usb_dwc_guard_interrupt(regs.hcchar_reg.val));
+        if (type != 3) {
+            activate(0);
+        }
+    }
+    TEST_ASSERT_FALSE(usb_dwc_guard_safe(48000u, HFNUM(1919u, 1u)));
+    TEST_ASSERT_TRUE(usb_dwc_guard_safe(48000u, HFNUM(1920u, 1u)));
+    TEST_ASSERT_TRUE(usb_dwc_guard_safe(0x80000000u | 48000u, HFNUM(47040u, 1u)));
+    TEST_ASSERT_FALSE(usb_dwc_guard_safe(48000u, HFNUM(47041u, 1u)));
+    dwc.hfir_reg.val = 4800u;
+    dwc.hfnum_reg.val = HFNUM(1920u, 1u);
+    activate(1);
+    TEST_ASSERT_EQUAL_UINT32(0, s_trace[2].guard_waits);
+    TEST_ASSERT_EQUAL_UINT32(0, s_trace[2].guard_timeouts);
+    TEST_ASSERT_EQUAL_UINT32(0, s_trace[2].guard_max_wait_us);
+}
+
+void test_guard_invalid_interval(void)
+{
+    const uint32_t intervals[] = {0u, 1u, 4799u, 0x80000001u};
+    for (unsigned i = 0; i < sizeof(intervals) / sizeof(intervals[0]); i++) {
+        dwc.hfir_reg.val = intervals[i];
+        activate(0);
+        TEST_ASSERT_EQUAL_UINT32(1, ticks); // trace timestamp only
+        TEST_ASSERT_EQUAL_UINT32(i + 1, s_trace[2].guard_timeouts);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, s_trace[2].guard_waits);
+    TEST_ASSERT_EQUAL_UINT32(0, s_trace[2].guard_max_wait_us);
+}
+
+void test_guard_rollover_and_limits(void)
+{
+    rollover_read = 2;
+    tick_us = 12;
+    activate(3);
+    TEST_ASSERT_EQUAL_UINT32(1, s_trace[2].guard_waits);
+    TEST_ASSERT_EQUAL_UINT32(0, s_trace[2].guard_timeouts);
+    TEST_ASSERT_EQUAL_UINT32(24, s_trace[2].guard_max_wait_us);
+    TEST_ASSERT_EQUAL_HEX32(HFNUM(47040u, 8u), s_trace[2].hfnum_before);
+    TEST_ASSERT_EQUAL_UINT32(0, s_trace[2].frame_cross_count);
+
+    rollover_read = 0;
+    dwc.hfnum_reg.val = HFNUM(100u, 8u);
+    after = HFNUM(47990u, 9u);
+    activate(9); // initial sample plus eight 12 us polls
+    TEST_ASSERT_EQUAL_UINT32(2, s_trace[2].guard_waits);
+    TEST_ASSERT_EQUAL_UINT32(1, s_trace[2].guard_timeouts);
+    TEST_ASSERT_EQUAL_UINT32(96, s_trace[2].guard_max_wait_us);
+    TEST_ASSERT_EQUAL_UINT32(1, s_trace[2].frame_cross_count);
+
+    tick_us = 0;
+    activate(4096);
+    TEST_ASSERT_EQUAL_UINT32(3, s_trace[2].guard_waits);
+    TEST_ASSERT_EQUAL_UINT32(2, s_trace[2].guard_timeouts);
+    TEST_ASSERT_EQUAL_UINT32(96, s_trace[2].guard_max_wait_us);
+
+    chan.flags.chan_idx = 4;
+    tick_us = 5;
+    rollover_read = 2;
+    after = 0;
+    activate(3);
+    regs.hcint_reg.val = 42;
+    TEST_ASSERT_EQUAL_INT(7, __wrap_usb_dwc_hal_chan_decode_intr(&chan));
+    usb_dwc_trace_chan_t copy[USB_DWC_HOST_CHANNELS];
+    usb_dwc_trace_read_all(copy);
+    TEST_ASSERT_EQUAL_UINT32(42, copy[4].last_hcint);
+    TEST_ASSERT_EQUAL_UINT32(1, copy[4].guard_waits);
+    TEST_ASSERT_EQUAL_UINT32(0, copy[4].guard_timeouts);
+    TEST_ASSERT_EQUAL_UINT32(10, copy[4].guard_max_wait_us);
+    TEST_ASSERT_EQUAL_UINT32(3, copy[2].guard_waits);
+    TEST_ASSERT_EQUAL_UINT32(2, copy[2].guard_timeouts);
+    TEST_ASSERT_EQUAL_UINT32(96, copy[2].guard_max_wait_us);
+}
+
 void tearDown(void) {}
 
 void test_trace_preserves_independent_ch2_and_ch4_histories(void)
@@ -195,6 +339,9 @@ void test_frame_list_summary_valid_and_invalid(void)
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_guard_policy);
+    RUN_TEST(test_guard_invalid_interval);
+    RUN_TEST(test_guard_rollover_and_limits);
     RUN_TEST(test_trace_preserves_independent_ch2_and_ch4_histories);
     RUN_TEST(test_qtd_capture_valid_chena1_channel);
     RUN_TEST(test_qtd_capture_skips_closed_channel_and_invalid_pointers);

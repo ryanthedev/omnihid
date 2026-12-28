@@ -1,5 +1,5 @@
 /*
- * usb_dwc_diag.h -- pure C DWC2 trace structures and read-only validation
+ * usb_dwc_diag.h -- pure C DWC2 activation guard, trace structures and validation
  * helpers for QTD descriptor lists and the periodic frame list.
  */
 #ifndef USB_DWC_DIAG_H
@@ -20,6 +20,15 @@
 #define USB_DWC_HCFG_FRLISTEN_SHIFT 24u
 #define USB_DWC_HCFG_FRLISTEN_MASK  (3u << USB_DWC_HCFG_FRLISTEN_SHIFT)
 
+#define USB_DWC_GUARD_MAX_WAIT_US   96u
+#define USB_DWC_GUARD_MAX_READS     4096u
+#define USB_DWC_GUARD_EOF_CLKS      1920u
+#define USB_DWC_GUARD_SOF_CLKS      960u
+
+bool usb_dwc_guard_interrupt(uint32_t hcchar);
+bool usb_dwc_guard_interval_valid(uint32_t hfir);
+bool usb_dwc_guard_safe(uint32_t hfir, uint32_t hfnum);
+
 typedef struct {
     uint32_t hfnum_before;
     uint32_t hfnum_after;
@@ -33,6 +42,9 @@ typedef struct {
     int32_t  start_idx;
     uint32_t last_hcint;
     uint32_t intr_seq;
+    uint32_t guard_waits;
+    uint32_t guard_timeouts;
+    uint32_t guard_max_wait_us;
 } usb_dwc_trace_chan_t;
 
 typedef struct {

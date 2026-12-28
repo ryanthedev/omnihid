@@ -6,6 +6,24 @@
 
 #include <string.h>
 
+bool usb_dwc_guard_interrupt(uint32_t hcchar)
+{
+    return ((hcchar >> 18) & 3u) == 3u;
+}
+
+bool usb_dwc_guard_interval_valid(uint32_t hfir)
+{
+    return (hfir & 0xFFFFu) >= 4800u;
+}
+
+bool usb_dwc_guard_safe(uint32_t hfir, uint32_t hfnum)
+{
+    const uint32_t frint = hfir & 0xFFFFu;
+    const uint32_t frrem = hfnum >> 16;
+    return usb_dwc_guard_interval_valid(hfir) &&
+           frrem >= USB_DWC_GUARD_EOF_CLKS && frrem <= frint - USB_DWC_GUARD_SOF_CLKS;
+}
+
 void usb_dwc_trace_record_activate(usb_dwc_trace_chan_t traces[USB_DWC_HOST_CHANNELS],
                                    unsigned ch,
                                    uint32_t hfnum_before,

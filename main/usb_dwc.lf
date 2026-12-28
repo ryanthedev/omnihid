@@ -1,0 +1,7 @@
+[mapping:usb_dwc_activation]
+archive: libmain.a
+entries:
+    usb_dwc_diag:usb_dwc_guard_interrupt (noflash)
+    usb_dwc_diag:usb_dwc_guard_interval_valid (noflash)
+    usb_dwc_diag:usb_dwc_guard_safe (noflash)
+    usb_dwc_diag:usb_dwc_trace_record_activate (noflash)

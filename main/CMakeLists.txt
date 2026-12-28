@@ -18,6 +18,7 @@ idf_component_register(
           "adapters/usb_hub_probe.c"
           "adapters/usb_dwc_trace.c"
           "adapters/usb_snapshot.c"
+    LDFRAGMENTS "usb_dwc.lf"
     INCLUDE_DIRS "."
     REQUIRES esp_driver_gpio esp_hid nvs_flash usb usb_host_hid
 )

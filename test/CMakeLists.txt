@@ -130,7 +130,7 @@ target_include_directories(test_vial_rgb_adapter PRIVATE ${MOCKS_DIR} ${CORE_INC
 target_link_libraries(test_vial_rgb_adapter PRIVATE unity)
 
 add_executable(test_usb_dwc_diag test_usb_dwc_diag.c "${MAIN_DIR}/core/usb_dwc_diag.c")
-target_include_directories(test_usb_dwc_diag PRIVATE ${CORE_INCLUDES})
+target_include_directories(test_usb_dwc_diag PRIVATE "${MOCKS_DIR}/dwc" ${MOCKS_DIR} ${CORE_INCLUDES})
 target_compile_options(test_usb_dwc_diag PRIVATE -pedantic)
 target_link_libraries(test_usb_dwc_diag PRIVATE unity)
 
