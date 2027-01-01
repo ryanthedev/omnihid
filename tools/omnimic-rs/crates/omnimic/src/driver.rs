@@ -2661,6 +2661,11 @@ mod tests {
         atomic::{AtomicBool, AtomicU32, Ordering},
     };
 
+    /// Generous mock-restart verification deadline: under macOS `taskpolicy -b` background
+    /// scheduling, a 5-10 ms `verify_poll` sleep can coalesce to 60-100 ms, which would exhaust
+    /// tight sub-second budgets before `restart_coreaudiod` sees two stable polls and probes HAL.
+    const TEST_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+
     type MockHandler = Box<dyn Fn(&Call) -> io::Result<Reply> + Sync + Send>;
     struct MockRunner {
         calls: Mutex<Vec<Call>>,
@@ -2937,7 +2942,7 @@ mod tests {
             stage_dir: tmp.path().join("stage"),
             lock_file: tmp.path().join("driver.lock"),
             require_root: false,
-            verify_timeout: Duration::from_millis(80),
+            verify_timeout: TEST_VERIFY_TIMEOUT,
             verify_poll: Duration::from_millis(10),
             term_grace: Duration::from_millis(20),
         };
@@ -3414,7 +3419,7 @@ mod tests {
             stage_dir: tmp.path().join("stage"),
             lock_file: tmp.path().join("driver.lock"),
             require_root: false,
-            verify_timeout: Duration::from_millis(60),
+            verify_timeout: TEST_VERIFY_TIMEOUT,
             verify_poll: Duration::from_millis(10),
             term_grace: Duration::from_millis(20),
         };
@@ -3525,7 +3530,7 @@ mod tests {
             stage_dir: tmp.path().join("stage"),
             lock_file: tmp.path().join("driver.lock"),
             require_root: false,
-            verify_timeout: Duration::from_millis(60),
+            verify_timeout: TEST_VERIFY_TIMEOUT,
             verify_poll: Duration::from_millis(10),
             term_grace: Duration::from_millis(20),
         };
@@ -4963,7 +4968,7 @@ mod tests {
             stage_dir: tmp.path().join("stage"),
             lock_file: tmp.path().join("driver.lock"),
             require_root: false,
-            verify_timeout: Duration::from_millis(80),
+            verify_timeout: TEST_VERIFY_TIMEOUT,
             verify_poll: Duration::from_millis(10),
             term_grace: Duration::from_millis(20),
         };
@@ -5012,7 +5017,7 @@ mod tests {
             stage_dir: root.join("stage"),
             lock_file: root.join("driver.lock"),
             require_root: false,
-            verify_timeout: Duration::from_millis(80),
+            verify_timeout: TEST_VERIFY_TIMEOUT,
             verify_poll: Duration::from_millis(5),
             term_grace: Duration::from_millis(30),
         }

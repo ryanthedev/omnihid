@@ -11,7 +11,7 @@ use omnimic::{
         capture::{BufferRef, CaptureIo},
         hal::MachClock,
         playback::{BufferMut, PlaybackIo},
-        rt::has_time_constraint,
+        rt::{has_time_constraint, set_time_constraint},
     },
     config::Config,
     control::{request, watch},
@@ -101,12 +101,19 @@ impl<T: Send + 'static> Pump<T> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = thread::spawn(move || {
+            // Real CoreAudio I/O threads run with a Mach real-time policy, which prevents macOS
+            // utility-QoS timer coalescing from stretching 10 ms callback sleeps to 40-90 ms.
+            let _ = set_time_constraint(PERIOD, Duration::from_millis(2), Duration::from_millis(5));
             let (start, start_ns) = (Instant::now(), MachClock::new().now_ns());
             let mut elapsed = Duration::ZERO;
             while !stopped.load(Ordering::Relaxed) {
                 callback(&mut io, start_ns + elapsed.as_nanos() as u64);
                 elapsed += PERIOD;
-                thread::sleep((start + elapsed).saturating_duration_since(Instant::now()));
+                let target = start + elapsed;
+                let now = Instant::now();
+                if target > now {
+                    thread::sleep(target - now);
+                }
             }
             io
         });
@@ -181,7 +188,9 @@ impl AudioBackend for Backend {
         let device = Arc::clone(&self.device);
         Ok(Pump::start(io, move |io, _| {
             let stall = device.stall.swap(0, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(stall.into()));
+            if stall > 0 {
+                thread::sleep(Duration::from_millis(stall.into()));
+            }
             let mut data = [0.; 960];
             io.render(&mut [BufferMut {
                 data: &mut data,
@@ -233,7 +242,10 @@ fn loopback(lan: Arc<AtomicBool>) -> Discover {
 /// Discovery that blocks for as long as `slow` says, in milliseconds.
 fn slowly(discover: Discover, slow: Arc<AtomicU32>) -> Discover {
     Arc::new(move |overlay| {
-        thread::sleep(Duration::from_millis(slow.load(Ordering::SeqCst).into()));
+        let ms = slow.load(Ordering::SeqCst);
+        if ms > 0 {
+            thread::sleep(Duration::from_millis(ms.into()));
+        }
         discover(overlay)
     })
 }
@@ -871,8 +883,8 @@ fn both_ends_mark_their_lan_and_overlay_packets_with_dscp_ef() {
         let both = |messages| Wire::offered(messages).len() == 2;
         wires.len() == 2 && wires.iter().all(|w| both(&w.studio) && both(&w.sink))
     };
-    rig.until("both ends offer a LAN and an overlay socket", |_| {
-        connected()
+    rig.until("both ends offer a LAN and an overlay socket", |s| {
+        s["connected"].as_array().unwrap().len() == 2 && connected()
     });
     let wires = rig.wires.lock().unwrap().clone();
     for (side, messages) in wires
