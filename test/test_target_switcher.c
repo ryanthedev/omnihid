@@ -64,11 +64,11 @@ void test_DW_1_1_keyboard_report_is_8_bytes(void)
     TEST_ASSERT_EQUAL(8, sizeof(hid_keyboard_report_t));
 }
 
-/* hid_mouse_report_t is deliberately NOT the 4-byte wire report. The USB mouse
+/* hid_mouse_report_t is deliberately NOT the 5-byte wire report. The USB mouse
  * reports faster than BLE can transmit, so the output adapter combines several
  * input reports into one packet, and a combined delta overflows a signed byte.
  * The internal type therefore carries full-resolution axes; ble_mouse_wire_t is
- * what must stay 4 bytes (asserted in test_ble_hid_adapter). */
+ * what must stay 5 bytes (asserted in test_ble_hid_adapter). */
 void test_DW_1_1_mouse_axes_exceed_wire_range(void)
 {
     hid_mouse_report_t r;
@@ -76,6 +76,8 @@ void test_DW_1_1_mouse_axes_exceed_wire_range(void)
 
     r.x = 1000;
     r.y = -1000;
+    r.pan = -1000;
+    TEST_ASSERT_EQUAL_INT16(-1000, r.pan);
 
     TEST_ASSERT_EQUAL_INT16(1000, r.x);
     TEST_ASSERT_EQUAL_INT16(-1000, r.y);

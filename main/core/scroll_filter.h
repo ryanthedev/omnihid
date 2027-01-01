@@ -1,5 +1,5 @@
 /*
- * scroll_filter.h -- Conditions the scroll axis between USB in and BLE out.
+ * scroll_filter.h -- Conditions both scroll axes between USB in and BLE out.
  *
  * THE INPUT IS A TRACKBALL, NOT A NOTCHED WHEEL. That is the fact the earlier
  * design got wrong and it changes everything downstream. A detented wheel emits
@@ -75,10 +75,13 @@ void scroll_filter_step_level(int delta);
 void scroll_filter_reset_level(void);
 
 /*
- * Feed one report's wheel byte, get back the scroll units to send.
+ * Feed both axes with the same timestamp. They share the speed level and
+ * keep independent remainders, gesture timers and rejection counts.
+ * scroll_filter_step handles vertical wheel. Positive pan moves right.
  * now_ms is a millisecond clock; only differences matter, so any epoch works.
  */
 int16_t scroll_filter_step(int8_t raw_wheel, uint32_t now_ms);
+int16_t scroll_filter_step_pan(int8_t raw_pan, uint32_t now_ms);
 
 /* Drop carry. For disconnect and target switch: banked motion belongs to the
  * target that produced it and must not land on the next one. */
@@ -87,5 +90,6 @@ void scroll_filter_reset(void);
 /* Reports rejected as implausible -- the diagnostic that says whether corrupt
  * wheel bytes are actually arriving. */
 uint32_t scroll_filter_rejected(void);
+uint32_t scroll_filter_pan_rejected(void);
 
 #endif /* SCROLL_FILTER_H */

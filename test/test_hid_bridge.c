@@ -10,6 +10,7 @@
 #include "unity.h"
 #include "core/hid_event.h"
 #include "core/hid_bridge.h"
+#include "core/scroll_filter.h"
 #include <string.h>
 
 /* ---- Unity required hooks ---- */
@@ -86,6 +87,7 @@ static hid_mouse_report_t make_mouse(uint8_t buttons, int8_t x, int8_t y)
     r.x = x;
     r.y = y;
     r.wheel = 0;
+    r.pan = 0;
     return r;
 }
 
@@ -346,6 +348,7 @@ void test_DW_2_5_mouse_content_forwarded_unchanged(void)
     report.x       = 42;
     report.y       = -42;
     report.wheel   = 1;
+    report.pan     = -300;
 
     hid_bridge_on_mouse(&report);
 
@@ -353,6 +356,7 @@ void test_DW_2_5_mouse_content_forwarded_unchanged(void)
     TEST_ASSERT_EQUAL_INT8(42,   m.last_mouse_report.x);
     TEST_ASSERT_EQUAL_INT8(-42,  m.last_mouse_report.y);
     TEST_ASSERT_EQUAL_INT8(1,    m.last_mouse_report.wheel);
+    TEST_ASSERT_EQUAL_INT16(-300, m.last_mouse_report.pan);
 }
 
 /* ---- DW-2.6: initial_target parameter ---- */
@@ -482,9 +486,28 @@ void test_DW_2_8_null_on_target_switch_does_not_crash(void)
 
 /* ---- Test runner ---- */
 
+static void test_switch_discards_both_fractional_scroll_axes(void)
+{
+    mock_output_t output;
+    hid_output_port_t port = make_port(&output);
+    hid_bridge_init(&port, 0);
+    scroll_filter_init(6, NULL, NULL);
+    TEST_ASSERT_EQUAL(0, scroll_filter_step(1, 10));
+    TEST_ASSERT_EQUAL(0, scroll_filter_step_pan(-1, 10));
+    hid_keyboard_report_t combo = make_kb(HID_MOD_LEFT_ALT, HID_KEY_2);
+    hid_bridge_on_keyboard(&combo);
+    TEST_ASSERT_EQUAL(1, output.mouse_calls);
+    TEST_ASSERT_EQUAL(0, output.last_mouse_report.pan);
+    TEST_ASSERT_EQUAL(0, output.last_mouse_report.wheel);
+    TEST_ASSERT_EQUAL(0, scroll_filter_step(1, 11));
+    TEST_ASSERT_EQUAL(0, scroll_filter_step_pan(-1, 11));
+    scroll_filter_init(SCROLL_LEVEL_DEFAULT, NULL, NULL);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_switch_discards_both_fractional_scroll_axes);
 
     /* DW-2.1: init */
     RUN_TEST(test_DW_2_1_init_accepts_output_port);

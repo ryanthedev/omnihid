@@ -229,7 +229,8 @@ static bool set_mode(const vial_rgb_state_t *state, TickType_t *sent_at)
     if (!s_in_busy) {
         recv_in(250, false);
     }
-    return s_attached && !s_out_busy;
+    /* send_out completed. The IN drain cannot submit an OUT transfer. */
+    return s_attached;
 }
 
 static bool show_phase(const vial_rgb_state_t *state, unsigned duration_ms)
@@ -284,7 +285,9 @@ static bool flash(int slot)
         if (shown && s_slot < 0) shown = show_phase(&color, 1200);
         if (!shown) break;
         slot = atomic_exchange(&s_slot, -1);
-    } while (slot >= 0 && s_attached);
+        /* A successful phase ended attached. Only pumping USB events can
+         * deliver DEV_GONE, and the slot exchange does not pump. */
+    } while (slot >= 0);
 
     return restore_baseline() && shown;
 }

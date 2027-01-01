@@ -150,8 +150,20 @@ target_include_directories(test_usb_freeze_path PRIVATE ${MOCKS_DIR} ${CORE_INCL
 target_compile_options(test_usb_freeze_path PRIVATE -Wno-unused-function -Wno-unused-parameter)
 target_link_libraries(test_usb_freeze_path PRIVATE unity)
 
+add_executable(test_main test_main.c ${CORE_SOURCES})
+target_include_directories(test_main PRIVATE ${MOCKS_DIR} ${CORE_INCLUDES})
+# The FreeRTOS entry point has a required, unused argument.
+target_compile_options(test_main PRIVATE -Wno-unused-parameter)
+target_link_libraries(test_main PRIVATE unity)
+
+add_executable(test_usb_snapshot test_usb_snapshot.c "${MAIN_DIR}/core/usb_dwc_diag.c")
+target_include_directories(test_usb_snapshot PRIVATE "${MOCKS_DIR}/snapshot" "${MOCKS_DIR}/dwc" ${MOCKS_DIR} ${CORE_INCLUDES})
+target_link_libraries(test_usb_snapshot PRIVATE unity)
+
 # Convenience target: run all tests
 add_custom_target(run_tests
+    COMMAND test_usb_snapshot
+    COMMAND test_main
     COMMAND test_vial_rgb
     COMMAND test_vial_rgb_adapter
     COMMAND test_usb_dwc_diag
@@ -168,6 +180,6 @@ add_custom_target(run_tests
     COMMAND test_usb_recovery
     COMMAND test_hid_desc_filter
     COMMAND test_hid_host_ctrl
-    DEPENDS test_vial_rgb test_vial_rgb_adapter test_usb_dwc_diag test_usb_hub_probe test_usb_freeze_path test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_mic_chords test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter test_hid_host_ctrl
+    DEPENDS test_usb_snapshot test_main test_vial_rgb test_vial_rgb_adapter test_usb_dwc_diag test_usb_hub_probe test_usb_freeze_path test_boot_button test_target_switcher test_settings test_scroll_filter test_hid_bridge test_mic_chords test_ble_hid_adapter test_nvs_bond_manager test_usb_recovery test_hid_desc_filter test_hid_host_ctrl
     COMMENT "Running all omnihid tests"
 )

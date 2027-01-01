@@ -419,9 +419,17 @@ void test_key_released_in_settings_mode_is_no_longer_hidden(void)
     expect_commands(1, "OMNIMIC cmd=pin slot=0");
 }
 
+static void test_duplicate_chord_usage_fires_once_and_hides_both(void)
+{
+    send2(CHORD, HID_KEY_M, HID_KEY_M);
+    expect_commands(1, "OMNIMIC cmd=mute-toggle");
+    expect_computer(CHORD, 0, 0);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_duplicate_chord_usage_fires_once_and_hides_both);
     RUN_TEST(test_each_chord_announces_once_with_any_shift);
     RUN_TEST(test_payloads_never_look_like_a_slot_change);
     RUN_TEST(test_chord_needs_left_alt_and_shift);

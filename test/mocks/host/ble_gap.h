@@ -57,6 +57,9 @@ static int mock_fields_rc __attribute__((unused));
 static int mock_adv_rc __attribute__((unused));
 static const int *mock_adv_lock_depth __attribute__((unused));
 static int mock_unlocked_adv_calls __attribute__((unused));
+static int mock_adv_stop_rc;
+static int mock_terminate_rc;
+static int mock_register_rc;
 static inline int ble_gap_adv_set_fields(void *fields)
 {
     (void)fields;
@@ -80,7 +83,7 @@ static inline int ble_gap_adv_start(int own_addr, void *direct_addr, int dur,
     mock_adv_cb = cb;
     return mock_adv_rc;
 }
-static inline int ble_gap_adv_stop(void) { mock_adv_stop_calls++; return 0; }
+static inline int ble_gap_adv_stop(void) { mock_adv_stop_calls++; return mock_adv_stop_rc; }
 /* Settable so tests can model a link that dropped before CONNECT was handled. */
 static int      mock_conn_find_rc   __attribute__((unused)) = 0;
 static uint16_t mock_conn_itvl      __attribute__((unused)) = 0;
@@ -99,7 +102,7 @@ static inline int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *d
 }
 static inline int ble_gap_terminate(uint16_t handle, int reason) {
     mock_terminate_calls++;
-    (void)handle; (void)reason; return 0;
+    (void)handle; (void)reason; return mock_terminate_rc;
 }
 static inline int ble_gap_security_initiate(uint16_t handle) {
     (void)handle;
@@ -109,7 +112,7 @@ static inline int ble_gap_security_initiate(uint16_t handle) {
 typedef int (*ble_gap_event_fn)(struct ble_gap_event *event, void *arg);
 static inline int ble_gap_event_listener_register(struct ble_gap_event_listener *l,
                                                     ble_gap_event_fn cb, void *arg) {
-    (void)l; (void)cb; (void)arg; return 0;
+    (void)l; (void)cb; (void)arg; return mock_register_rc;
 }
 
 int ble_gap_event_listener_unregister(struct ble_gap_event_listener *l);

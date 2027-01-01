@@ -167,7 +167,7 @@ static void boot_button_task(void *arg)
             ESP_LOGW(TAG, "BOOT long press -- restarting");
             esp_restart();
             break;
-        case BOOT_NONE:
+        default:  /* BOOT_NONE */
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(50));

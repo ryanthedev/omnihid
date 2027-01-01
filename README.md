@@ -47,6 +47,8 @@ captured, so a stray key during adjustment cannot land in whatever is open.
 | `-` | Mouse sensitivity down one step |
 | `=` | Mouse sensitivity up one step |
 | `0` | Reset sensitivity to default (5x) |
+| `[` and `]` | Decrease or increase speed for both scroll axes |
+| `9` | Reset both scroll axes to 1× |
 | `L` | Toggle verbose diagnostic logging |
 | `K` | Key identify — report each keystroke to the serial log |
 | `Backspace` `Backspace` | Forget this target's pairings and reboot (see below) |
@@ -130,8 +132,8 @@ every experiment cost a rebuild and a reflash and the moment had usually passed.
 | Line | Means |
 |---|---|
 | `MOUSE GLITCH suppressed` + 2s ring | Optical-sensor burst caught by the jerk filter |
-| `scroll: rejected wheel=… iface=…` | A wheel byte too large to be a physical detent |
-| `scroll: merged wheel=…` | Regression tripwire: more than one scroll notch in one BLE packet. Should never appear |
+| `scroll: rejected wheel=…` or `scroll: rejected pan=…` | The named USB axis exceeded ±8. Its delta was discarded. |
+| `scroll: merged wheel=…` or `scroll: merged pan=…` | The named BLE axis exceeded ±12 in one packet. This should never appear. |
 | `raw iface=N len=… […]` | Rate-limited dump of a report entering the mouse parser |
 
 The state is announced on the same wire it controls (`=== DIAGNOSTICS ON ===`)
@@ -145,28 +147,24 @@ thrown by hand rather than left running.
 
 ### Scrolling
 
-The scroll wheel is treated differently from the pointer, and the difference is
-deliberate. Pointer motion is **coalesced**: several USB reports are summed into
-one BLE packet, because two 5-pixel moves and one 10-pixel move put the cursor
-in the same place, and the link only transmits once per connection interval.
+Cyboard sends vertical wheel and horizontal pan together. OmniHID forwards
+them as native HID Wheel and Consumer AC Pan. Positive pan moves right.
+Moving both axes produces one diagonal scroll report.
 
-A scroll notch is not like that. It is a discrete event, and hosts apply scroll
-acceleration to the magnitude of a single event non-linearly — so a packet
-carrying `wheel=-3` is not "three notches, slightly late", it is one large kick.
-Measured on hardware: detents arrive every 4-8ms while the link has a slot every
-15ms, so notches were merging routinely and arriving as `wheel=-2` / `wheel=-3`.
-That is what made scrolling feel lumpy and occasionally send a page to its end.
+In settings mode, `[` and `]` adjust both axes in steps of 1/12×. Press `9`
+to return to 1×. The shared level is saved across reboots. Each axis keeps
+its own fractional motion. Reversing or pausing for more than 200 ms clears
+that axis’s remainder. A pointer spike suppresses movement and both scroll
+deltas while preserving button state.
 
-So the wheel is **paced, not summed**: at most one notch leaves per packet and
-the rest stays banked. It is lossless — the remainder goes out on the next
-interval, and there is headroom (~41 notches/sec generated against ~66
-packets/sec at a 15ms interval). The bank is small and *drops* once full rather
-than carrying, because scroll delivered seconds late is not the same scroll.
+Each BLE packet can carry **up to 12 units per axis**. A diagonal packet
+can carry 12 on both axes. Each axis banks up to 36 units and drops excess.
+The timer drains the remainder as connection intervals become available.
+Switching targets clears both scroll balances.
 
-Upstream of that, `core/scroll_filter.c` divides raw detents down to emitted
-notches and bounds the carry. The carry cap is what makes a runaway impossible:
-a stream of legitimate detents never leaves more than one notch's worth banked,
-so no single corrupt report can buy seconds of scrolling to pay out afterwards.
+A previously paired computer may still expect four mouse bytes. Check
+pointer, buttons and scrolling before changing pairings. See the
+[compatibility assessment and hardware checklist](docs/scroll-compatibility.md).
 
 ## BOOT button recovery
 
@@ -286,6 +284,12 @@ Host-side tests build with plain gcc — no ESP-IDF, no hardware:
 cd test && cmake -S . -B build && cmake --build build
 for t in build/test_*; do "$t"; done
 ```
+
+For host and changed-line branch coverage, run `python3 test/host_coverage.py --base d018ccb` from the repo
+root with CMake, Clang, llvm-profdata and llvm-cov installed. It builds and
+runs the suite in a fresh directory under `FLOOR_SCRATCH` or the system temp
+directory and prints the report path. See the [baseline and coverage
+limits](docs/host-coverage.md).
 
 ## Reading the serial log
 

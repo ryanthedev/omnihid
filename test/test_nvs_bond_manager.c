@@ -194,6 +194,15 @@ typedef struct {
 #define NVS_READONLY  0
 #define NVS_READWRITE 1
 
+static int fail_alloc, fail_data_read;
+static esp_err_t source_error, destination_error, erase_error;
+
+static void *test_alloc(size_t size)
+{
+    if (fail_alloc > 0 && --fail_alloc == 0) return NULL;
+    return malloc(size);
+}
+
 /* NVS function implementations */
 esp_err_t nvs_open(const char *ns, int open_mode, nvs_handle_t *out_handle)
 {
@@ -201,6 +210,8 @@ esp_err_t nvs_open(const char *ns, int open_mode, nvs_handle_t *out_handle)
     strncpy(mock_nvs_open_last_ns, ns, sizeof(mock_nvs_open_last_ns) - 1);
     mock_nvs_open_last_mode = open_mode;
     if (mock_nvs_open_return != ESP_OK) return mock_nvs_open_return;
+    if (open_mode == NVS_READONLY && source_error) return source_error;
+    if (open_mode == NVS_READWRITE && destination_error) return destination_error;
     *out_handle = mock_handle_counter++;
     strncpy(fake_handle_ns[*out_handle & 0xFF], ns, 15);
     fake_ns_t *f = fake_find(ns, 1);
@@ -216,6 +227,7 @@ esp_err_t nvs_commit(nvs_handle_t h) { (void)h; mock_nvs_commit_calls++; return 
 esp_err_t nvs_erase_all(nvs_handle_t h)
 {
     mock_nvs_erase_all_calls++;
+    if (erase_error) return erase_error;
     fake_ns_t *ns = fake_ns_of(h);
     ns->n = 0;
     ns->seeded = 1;
@@ -228,6 +240,12 @@ esp_err_t nvs_get_u8(nvs_handle_t h, const char *key, uint8_t *out)
     (void)h; (void)key;
     mock_nvs_get_u8_calls++;
     if (mock_nvs_get_u8_return != ESP_OK) return mock_nvs_get_u8_return;
+    if (strcmp(key, "scalar") == 0) {
+        fake_entry_t *entry = fake_entry(fake_ns_of(h), key);
+        if (!entry || entry->type != NVS_TYPE_U8) return ESP_ERR_NVS_NOT_FOUND;
+        *out = entry->val[0];
+        return ESP_OK;
+    }
     *out = mock_stored_slot;
     return ESP_OK;
 }
@@ -238,26 +256,53 @@ esp_err_t nvs_set_u8(nvs_handle_t h, const char *key, uint8_t val)
     mock_nvs_set_u8_calls++;
     strncpy(mock_set_u8_last_key, key, sizeof(mock_set_u8_last_key) - 1);
     mock_set_u8_last_val = val;
+    if (strcmp(key, "scalar") == 0 && mock_nvs_set_u8_return == ESP_OK)
+        fake_put(fake_ns_of(h), key, NVS_TYPE_U8, &val, sizeof(val));
     return mock_nvs_set_u8_return;
 }
 
-/* Unused NVS functions -- stubs for compilation */
-esp_err_t nvs_get_i8(nvs_handle_t h, const char *key, int8_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
-esp_err_t nvs_set_i8(nvs_handle_t h, const char *key, int8_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
-esp_err_t nvs_get_u16(nvs_handle_t h, const char *key, uint16_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
-esp_err_t nvs_set_u16(nvs_handle_t h, const char *key, uint16_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
-esp_err_t nvs_get_i16(nvs_handle_t h, const char *key, int16_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
-esp_err_t nvs_set_i16(nvs_handle_t h, const char *key, int16_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
-esp_err_t nvs_get_u32(nvs_handle_t h, const char *key, uint32_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
-esp_err_t nvs_set_u32(nvs_handle_t h, const char *key, uint32_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
-esp_err_t nvs_get_i32(nvs_handle_t h, const char *key, int32_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
-esp_err_t nvs_set_i32(nvs_handle_t h, const char *key, int32_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
-esp_err_t nvs_get_u64(nvs_handle_t h, const char *key, uint64_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
-esp_err_t nvs_set_u64(nvs_handle_t h, const char *key, uint64_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
-esp_err_t nvs_get_i64(nvs_handle_t h, const char *key, int64_t *out) { (void)h; (void)key; (void)out; return ESP_FAIL; }
-esp_err_t nvs_set_i64(nvs_handle_t h, const char *key, int64_t val) { (void)h; (void)key; (void)val; return ESP_OK; }
-esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) { (void)h; (void)key; (void)out; (void)len; return ESP_FAIL; }
-esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *val) { (void)h; (void)key; (void)val; return ESP_OK; }
+#define FAKE_SCALAR(suffix, type_name, kind)                                \
+    esp_err_t nvs_get_##suffix(nvs_handle_t h, const char *key, type_name *v) \
+    {                                                                        \
+        fake_entry_t *e = fake_entry(fake_ns_of(h), key);                    \
+        if (!e || e->type != kind || e->len != sizeof(*v))                   \
+            return ESP_ERR_NVS_NOT_FOUND;                                    \
+        memcpy(v, e->val, sizeof(*v));                                       \
+        return ESP_OK;                                                       \
+    }                                                                        \
+    esp_err_t nvs_set_##suffix(nvs_handle_t h, const char *key, type_name v)   \
+    {                                                                        \
+        fake_put(fake_ns_of(h), key, kind, &v, sizeof(v));                    \
+        return ESP_OK;                                                       \
+    }
+
+FAKE_SCALAR(i8, int8_t, NVS_TYPE_I8)
+FAKE_SCALAR(u16, uint16_t, NVS_TYPE_U16)
+FAKE_SCALAR(i16, int16_t, NVS_TYPE_I16)
+FAKE_SCALAR(u32, uint32_t, NVS_TYPE_U32)
+FAKE_SCALAR(i32, int32_t, NVS_TYPE_I32)
+FAKE_SCALAR(u64, uint64_t, NVS_TYPE_U64)
+FAKE_SCALAR(i64, int64_t, NVS_TYPE_I64)
+#undef FAKE_SCALAR
+
+esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len)
+{
+    fake_entry_t *e = fake_entry(fake_ns_of(h), key);
+    if (!e || e->type != NVS_TYPE_STR) return ESP_ERR_NVS_NOT_FOUND;
+    if (out) {
+        if (fail_data_read || *len < e->len) return ESP_FAIL;
+        memcpy(out, e->val, e->len);
+    }
+    *len = e->len;
+    return ESP_OK;
+}
+
+esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *val)
+{
+    fake_put(fake_ns_of(h), key, NVS_TYPE_STR, val, strlen(val) + 1);
+    return ESP_OK;
+}
+
 esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
 {
     mock_get_blob_calls++;
@@ -268,7 +313,7 @@ esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
     fake_entry_t *e = fake_entry(fake_ns_of(h), key);
     if (!e || e->type != NVS_TYPE_BLOB) return ESP_ERR_NVS_NOT_FOUND;
     if (out) {
-        if (*len < e->len) return ESP_FAIL;
+        if (fail_data_read || *len < e->len) return ESP_FAIL;
         memcpy(out, e->val, e->len);
     }
     *len = e->len;
@@ -360,7 +405,11 @@ esp_err_t esp_base_mac_addr_set(const uint8_t *mac)
 /* ---- Include the source under test ---- */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#define malloc test_alloc
+#include "checked_format.h"
 #include "adapters/nvs_bond_manager.c"
+#undef snprintf
+#undef malloc
 #pragma GCC diagnostic pop
 
 /* ---- Unity ---- */
@@ -370,6 +419,8 @@ esp_err_t esp_base_mac_addr_set(const uint8_t *mac)
 
 void setUp(void)
 {
+    fail_alloc = fail_data_read = 0;
+    source_error = destination_error = erase_error = ESP_OK;
     mock_nvs_open_calls    = 0;
     mock_nvs_close_calls   = 0;
     mock_nvs_commit_calls  = 0;
@@ -893,9 +944,169 @@ void test_comparing_never_writes_while_iterating(void)
     TEST_ASSERT_EQUAL_INT(0, mock_wrote_while_iterating);
 }
 
+static void test_settings_storage_and_failure_paths(void)
+{
+    mock_stored_slot = 13;
+    TEST_ASSERT_EQUAL(13, nvs_bond_manager_get_scroll_level());
+    TEST_ASSERT_EQUAL(13, nvs_bond_manager_get_mouse_sens());
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_set_scroll_level(17));
+    TEST_ASSERT_EQUAL_STRING("scroll_lvl1", mock_set_u8_last_key);
+    TEST_ASSERT_EQUAL(17, mock_set_u8_last_val);
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_set_mouse_sens(12));
+    TEST_ASSERT_EQUAL_STRING("mouse_sens3", mock_set_u8_last_key);
+    mock_nvs_set_u8_return = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_FAIL, nvs_bond_manager_set_scroll_level(8));
+    TEST_ASSERT_EQUAL(ESP_FAIL, nvs_bond_manager_set_mouse_sens(9));
+    mock_nvs_open_return = ESP_ERR_NO_MEM;
+    TEST_ASSERT_EQUAL(0, nvs_bond_manager_get_scroll_level());
+    TEST_ASSERT_EQUAL(0, nvs_bond_manager_get_mouse_sens());
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, nvs_bond_manager_set_scroll_level(8));
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, nvs_bond_manager_set_mouse_sens(9));
+    TEST_ASSERT_EQUAL(2, mock_nvs_commit_calls);
+    mock_set_mac_return = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_FAIL, nvs_bond_manager_set_slot_mac(1));
+}
+
+static void test_one_shot_requires_successful_persistence(void)
+{
+    mock_nvs_open_return = ESP_FAIL;
+    TEST_ASSERT_FALSE(nvs_bond_manager_take_once("once"));
+    mock_nvs_open_return = ESP_OK;
+    mock_stored_slot = 1;
+    TEST_ASSERT_FALSE(nvs_bond_manager_take_once("once"));
+    TEST_ASSERT_EQUAL(0, mock_nvs_set_u8_calls);
+    mock_stored_slot = 0;
+    mock_nvs_set_u8_return = ESP_FAIL;
+    TEST_ASSERT_FALSE(nvs_bond_manager_take_once("once"));
+    TEST_ASSERT_EQUAL(0, mock_nvs_commit_calls);
+    mock_nvs_set_u8_return = ESP_OK;
+    mock_nvs_commit_return = ESP_FAIL;
+    TEST_ASSERT_FALSE(nvs_bond_manager_take_once("once"));
+    mock_nvs_commit_return = ESP_OK;
+    TEST_ASSERT_TRUE(nvs_bond_manager_take_once("once"));
+    TEST_ASSERT_EQUAL_STRING("once", mock_set_u8_last_key);
+    TEST_ASSERT_EQUAL(1, mock_set_u8_last_val);
+}
+
+static void test_clear_inactive_preserves_live_store_and_protection(void)
+{
+    s_protected_slot = 0;
+    fake_seed(NIMBLE_BOND_NS, 1);
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_clear_bonds(1));
+    TEST_ASSERT_EQUAL(1, fake_find(NIMBLE_BOND_NS, 0)->n);
+    TEST_ASSERT_EQUAL(0, s_protected_slot);
+    destination_error = ESP_ERR_NVS_NOT_FOUND;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_bond_manager_clear_bonds(1));
+    destination_error = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_FAIL, nvs_bond_manager_clear_bonds(1));
+    destination_error = ESP_OK;
+    erase_error = ESP_ERR_NO_MEM;
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, nvs_bond_manager_clear_bonds(1));
+    TEST_ASSERT_EQUAL(1, mock_nvs_commit_calls);
+}
+
+static void test_copy_handles_missing_source_and_destination_faults(void)
+{
+    destination_error = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_FAIL, copy_nvs_namespace("source", "dest"));
+    TEST_ASSERT_EQUAL(1, mock_nvs_close_calls);
+    source_error = ESP_ERR_NVS_NOT_FOUND;
+    TEST_ASSERT_EQUAL(ESP_FAIL, copy_nvs_namespace("source", "dest"));
+    TEST_ASSERT_EQUAL(1, mock_nvs_close_calls);
+    destination_error = ESP_OK;
+    fake_seed("dest", 1);
+    erase_error = ESP_ERR_INVALID_STATE;
+    TEST_ASSERT_EQUAL(erase_error, copy_nvs_namespace("source", "dest"));
+    TEST_ASSERT_EQUAL(1, fake_find("dest", 0)->n);
+    erase_error = ESP_OK;
+    TEST_ASSERT_EQUAL(ESP_OK, copy_nvs_namespace("source", "dest"));
+    TEST_ASSERT_EQUAL(0, fake_find("dest", 0)->n);
+}
+
+static void test_copy_capacity_and_first_error(void)
+{
+    fake_seed("source", COPY_MAX_ENTRIES + 1);
+    fake_seed("dest", 1);
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, copy_nvs_namespace("source", "dest"));
+    TEST_ASSERT_FALSE(mock_iterating);
+    fail_alloc = 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, copy_nvs_namespace("source", "dest"));
+    TEST_ASSERT_EQUAL(0, mock_nvs_erase_all_calls);
+    fake_find("source", 0)->n = 1;
+    fail_alloc = 2;
+    TEST_ASSERT_EQUAL(ESP_OK, copy_nvs_namespace("source", "dest"));
+    TEST_ASSERT_EQUAL(1, mock_nvs_erase_all_calls);
+    erase_error = ESP_ERR_INVALID_STATE;
+    mock_get_blob_fail_at = 0;
+    mock_nvs_commit_return = ESP_FAIL;
+    TEST_ASSERT_EQUAL(erase_error, copy_nvs_namespace("source", "dest"));
+}
+
+static void test_copy_and_compare_scalar_types(void)
+{
+    const nvs_type_t kinds[] = { NVS_TYPE_U8, NVS_TYPE_I8, NVS_TYPE_U16, NVS_TYPE_I16,
+                                 NVS_TYPE_U32, NVS_TYPE_I32, NVS_TYPE_U64, NVS_TYPE_I64 };
+    nvs_handle_t a, b;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_open("a", NVS_READWRITE, &a));
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_open("b", NVS_READWRITE, &b));
+    const uint8_t bytes[] = { 0xff, 1, 2, 3, 4, 5, 6, 7 };
+    for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        nvs_entry_info_t info = { .key = "scalar", .type = kinds[i] };
+        size_t width = 1u << (i / 2);
+        fake_ns_of(a)->n = fake_ns_of(b)->n = 0;
+        TEST_ASSERT_FALSE(entry_equal(a, b, &info));
+        TEST_ASSERT_EQUAL(ESP_ERR_NVS_NOT_FOUND, copy_entry(a, b, &info));
+        fake_put(fake_ns_of(a), info.key, info.type, bytes, width);
+        TEST_ASSERT_FALSE(entry_equal(a, b, &info));
+        TEST_ASSERT_EQUAL(ESP_OK, copy_entry(a, b, &info));
+        TEST_ASSERT_EQUAL_MEMORY(bytes, fake_ns_of(b)->e[0].val, width);
+        TEST_ASSERT_TRUE(entry_equal(a, b, &info));
+        fake_ns_of(b)->e[0].val[0] ^= 1;
+        TEST_ASSERT_FALSE(entry_equal(a, b, &info));
+    }
+    nvs_entry_info_t unknown = { .key = "scalar", .type = NVS_TYPE_ANY };
+    TEST_ASSERT_FALSE(entry_equal(a, b, &unknown));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, copy_entry(a, b, &unknown));
+}
+
+static void test_variable_values_allocation_and_second_read_faults(void)
+{
+    nvs_handle_t a, b;
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_open("a", NVS_READWRITE, &a));
+    TEST_ASSERT_EQUAL(ESP_OK, nvs_open("b", NVS_READWRITE, &b));
+    nvs_entry_info_t info = { .key = "k0", .type = NVS_TYPE_STR };
+    TEST_ASSERT_EQUAL(ESP_ERR_NVS_NOT_FOUND, copy_entry(a, b, &info));
+    for (int i = 0; i < 2; i++) {
+        info.type = i ? NVS_TYPE_BLOB : NVS_TYPE_STR;
+        fake_put(fake_ns_of(a), info.key, info.type, "abc", 4);
+        TEST_ASSERT_FALSE(entry_equal(a, b, &info));
+        fail_alloc = 1;
+        TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, copy_entry(a, b, &info));
+        fail_alloc = 1;
+        TEST_ASSERT_FALSE(entry_equal(a, b, &info));
+        fail_data_read = 1;
+        TEST_ASSERT_EQUAL(ESP_FAIL, copy_entry(a, b, &info));
+        TEST_ASSERT_FALSE(entry_equal(a, b, &info));
+        fail_data_read = 0;
+        TEST_ASSERT_EQUAL(ESP_OK, copy_entry(a, b, &info));
+        TEST_ASSERT_TRUE(entry_equal(a, b, &info));
+    }
+    fake_put(fake_ns_of(a), info.key, info.type, "", 0);
+    fake_put(fake_ns_of(b), info.key, info.type, "", 0);
+    TEST_ASSERT_TRUE(entry_equal(a, b, &info));
+    TEST_ASSERT_EQUAL(ESP_OK, copy_entry(a, b, &info));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_settings_storage_and_failure_paths);
+    RUN_TEST(test_one_shot_requires_successful_persistence);
+    RUN_TEST(test_clear_inactive_preserves_live_store_and_protection);
+    RUN_TEST(test_copy_handles_missing_source_and_destination_faults);
+    RUN_TEST(test_copy_capacity_and_first_error);
+    RUN_TEST(test_copy_and_compare_scalar_types);
+    RUN_TEST(test_variable_values_allocation_and_second_read_faults);
 
     /* get_active_slot */
     RUN_TEST(test_get_active_slot_returns_stored_value);

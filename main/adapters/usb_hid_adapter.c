@@ -273,8 +273,8 @@ static usb_iface_t *usb_iface_find(hid_host_device_handle_t handle)
  * reference stays frozen at the last good delta, so every garbage report in
  * the burst is caught; the first normal report (small jerk) ends it cleanly.
  *
- * On a spike the caller zeroes X/Y (freezing the cursor) but still forwards
- * buttons and wheel, so clicks/scroll keep working through a glitch. A safety
+ * On a spike the caller zeroes X/Y and both scroll deltas while still
+ * forwarding buttons to preserve presses and releases. A safety
  * cap prevents freezing movement for longer than MOUSE_GLITCH_MAX reports in
  * case a genuinely sustained fast motion ever trips the filter.
  *
@@ -312,7 +312,7 @@ static int      s_log_cd     = 0;   /* dump rate-limit counter */
 static inline int iabs_i(int v) { return v < 0 ? -v : v; }
 
 /* Returns true if this report's X/Y is a sensor-glitch spike and its movement
- * should be dropped (zeroed) before forwarding. Buttons/wheel are unaffected. */
+ * should be dropped (zeroed) before forwarding. Button state is preserved. */
 static bool mouse_glitch_filter(int8_t x, int8_t y, int8_t w)
 {
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
@@ -402,6 +402,17 @@ static mouse_accel_state_t s_accel;
  * the BLE host holding that button down until something releases it. Same
  * single-task access as s_accel. */
 static uint8_t s_prev_mouse_buttons = 0;
+
+/* Only called for mouse reports, which have at least four bytes. */
+static void log_scroll_rejection(const char *axis, int raw, unsigned iface, int off,
+                                 const uint8_t *data, size_t len, uint32_t total)
+{
+    ESP_LOGW(TAG, "scroll: rejected %s=%d iface=%u off=%d "
+                  "len=%u raw=[%02x %02x %02x %02x %02x %02x] total=%lu",
+             axis, raw, iface, off, (unsigned)len,
+             data[0], data[1], data[2], data[3],
+             len > 4 ? data[4] : 0, len > 5 ? data[5] : 0, (unsigned long)total);
+}
 
 /* -------------------------------------------------------------------------
  * hid_host_interface_callback -- fires from HID background task on each
@@ -519,9 +530,11 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
                 off = 1;
             }
 
+            /* At least four bytes remain after either offset. */
             int8_t raw_x     = (int8_t)data[off + 1];
             int8_t raw_y     = (int8_t)data[off + 2];
-            int8_t raw_wheel = (data_len > (size_t)(off + 3)) ? (int8_t)data[off + 3] : 0;
+            int8_t raw_wheel = (int8_t)data[off + 3];
+            int8_t raw_pan   = (data[0] == 0x02 && data_len >= 6) ? (int8_t)data[5] : 0;
 
             /* Sensor-glitch filter: on a spike burst, zero the movement so the
              * cursor freezes instead of flying. Buttons still forward -- a held
@@ -538,6 +551,7 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
                 raw_x     = 0;
                 raw_y     = 0;
                 raw_wheel = 0;
+                raw_pan   = 0;
             }
 
             /* Sensitivity: scale the raw deltas. Full resolution -- the output
@@ -566,38 +580,18 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             (void)was_spike;
 #endif
 
-            /* Divide raw detents down to emitted ticks. The carry this keeps
-             * is bounded, so a corrupt report can no longer bank seconds of
-             * scrolling to pay out later (see core/scroll_filter.h). */
-            int16_t emit_wheel = scroll_filter_step(
-                raw_wheel, (uint32_t)(esp_timer_get_time() / 1000));
-
-            /* The measurement this path never had. A rejection here is a
-             * corrupt wheel byte that arrived WITHOUT tripping the X/Y spike
-             * filter -- the case the glitch dump cannot see. If the runaway
-             * scrolling stops and this line never prints, the bad bytes were
-             * riding in on glitch bursts instead, and the dump above will show
-             * them in its w= column. Either way it stops being a guess. */
-            {
-                static uint32_t s_last_rej = 0;
-                uint32_t rej = scroll_filter_rejected();
-                if (rej != s_last_rej && diag_enabled()) {
-                    /* iface and the raw bytes matter: this device exposes
-                     * three non-keyboard interfaces and the mouse branch is a
-                     * catch-all, so a bad wheel may not be the trackball at
-                     * all -- it may be another interface's report being read
-                     * as a mouse. The raw dump says which. */
-                    ESP_LOGW(TAG, "scroll: rejected wheel=%d iface=%u off=%d "
-                                  "len=%u raw=[%02x %02x %02x %02x %02x %02x] "
-                                  "total=%lu",
-                             (int)raw_wheel, (unsigned)params.iface_num, off,
-                             (unsigned)data_len,
-                             data[0], data[1], data[2], data[3],
-                             data_len > 4 ? data[4] : 0,
-                             data_len > 5 ? data[5] : 0,
-                             (unsigned long)rej);
-                }
-                s_last_rej = rej;
+            uint32_t now = now_ms();
+            uint32_t wheel_bad = scroll_filter_rejected();
+            uint32_t pan_bad = scroll_filter_pan_rejected();
+            int16_t emit_wheel = scroll_filter_step(raw_wheel, now);
+            int16_t emit_pan = scroll_filter_step_pan(raw_pan, now);
+            if (wheel_bad != scroll_filter_rejected() && diag_enabled()) {
+                log_scroll_rejection("wheel", raw_wheel, params.iface_num, off,
+                                     data, data_len, scroll_filter_rejected());
+            }
+            if (pan_bad != scroll_filter_pan_rejected() && diag_enabled()) {
+                log_scroll_rejection("pan", raw_pan, params.iface_num, off,
+                                     data, data_len, scroll_filter_pan_rejected());
             }
 
             hid_mouse_report_t mouse;
@@ -605,8 +599,9 @@ static void hid_host_interface_callback(hid_host_device_handle_t handle,
             mouse.x       = accel_x;
             mouse.y       = accel_y;
             mouse.wheel   = emit_wheel;
+            mouse.pan     = emit_pan;
 
-            if (mouse.buttons || mouse.x || mouse.y || mouse.wheel ||
+            if (mouse.buttons || mouse.x || mouse.y || mouse.wheel || mouse.pan ||
                 s_prev_mouse_buttons != mouse.buttons) {
                 hid_bridge_on_mouse(&mouse);
             }
@@ -1142,7 +1137,7 @@ static void usb_transfer_failed(const usb_iface_t *iface, uint32_t at_ms)
 {
     switch (usb_restart_on_error(&s_restart, iface->handle, at_ms)) {
     case USB_RESTART_IGNORE:
-    case USB_RESTART_LATER:     /* usb_event_task wakes up for the deadline */
+    default:  /* LATER: usb_event_task wakes up for the deadline */
         break;
     case USB_RESTART_CYCLE:
         ESP_LOGW(TAG, "iface %u: still failing after %u restarts -- power-cycling "
@@ -1302,7 +1297,7 @@ static void usb_on_health_probe(void)
     }
 
     switch (action) {
-    case USB_HEALTH_NONE:
+    default:  /* USB_HEALTH_NONE */
         break;
     case USB_HEALTH_CYCLE:
         ESP_LOGW(TAG, "USB keyboard unresponsive -- power-cycling the USB port "
@@ -1455,7 +1450,7 @@ static void usb_watchdog_task(void *arg)
         }
 
         switch (usb_recovery_poll(&rec, now_ms(), s_hid_seen, n)) {
-        case USB_RECOVERY_WAIT:
+        default:  /* USB_RECOVERY_WAIT */
             break;
         case USB_RECOVERY_CYCLE:
             ESP_LOGW(TAG, "%d USB device(s) on the bus but no keyboard after %u ms "

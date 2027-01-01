@@ -746,9 +746,54 @@ void test_probe_stats_count_since_the_last_report(void)
     TEST_ASSERT_EQUAL_UINT32(9, s.slowest_ms);
 }
 
+static void test_probe_failure_counter_saturates_at_reboot(void)
+{
+    usb_health_t health = { .cycles = USB_HEALTH_MAX_CYCLES };
+    for (int i = 0; i < USB_HEALTH_PROBE_FAILS + 1; i++) {
+        usb_health_on_probe(&health, false);
+    }
+    TEST_ASSERT_EQUAL(USB_HEALTH_REBOOT, usb_health_on_probe(&health, false));
+    TEST_ASSERT_EQUAL(USB_HEALTH_PROBE_FAILS, health.fails);
+}
+
+static void test_history_exhaustion_stops_new_identity(void)
+{
+    uint32_t t = 0;
+    usb_restart_init(&x);
+    for (unsigned i = 0; i < USB_RESTART_SLOTS; i++) {
+        reconnect(&dev_a, ID_A + i);
+        TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, storm(&dev_a, &t));
+    }
+    reconnect(&dev_a, ID_A + USB_RESTART_SLOTS);
+    TEST_ASSERT_EQUAL(USB_RESTART_GIVE_UP, storm(&dev_a, &t));
+    TEST_ASSERT_TRUE(usb_restart_is_stopped(&x, &dev_a));
+    usb_restart_disconnect(&x, &dev_a);
+    usb_restart_on_reports(&x, 0, 1);
+    TEST_ASSERT_EQUAL(0, x.slots[0].reports);
+    TEST_ASSERT_FALSE(usb_restart_is_stopped(&x, &dev_a));
+}
+
+static void test_same_identity_shares_cycle_and_equal_deadlines_are_stable(void)
+{
+    usb_restart_init(&x);
+    TEST_ASSERT_EQUAL(0, usb_restart_connect(&x, &dev_a, ID_A));
+    TEST_ASSERT_EQUAL(1, usb_restart_connect(&x, &dev_b, ID_A));
+    for (int i = 0; i < USB_RESTART_MAX; i++) {
+        TEST_ASSERT_EQUAL(USB_RESTART_LATER, usb_restart_on_error(&x, &dev_a, 0));
+        TEST_ASSERT_EQUAL(USB_RESTART_LATER, usb_restart_on_error(&x, &dev_b, 0));
+        TEST_ASSERT_EQUAL(0, usb_restart_take_due(&x, delays[i]));
+        TEST_ASSERT_EQUAL(1, usb_restart_take_due(&x, delays[i]));
+    }
+    TEST_ASSERT_EQUAL(USB_RESTART_CYCLE, usb_restart_on_error(&x, &dev_a, 600));
+    TEST_ASSERT_EQUAL(1, x.history[0].cycles);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_probe_failure_counter_saturates_at_reboot);
+    RUN_TEST(test_history_exhaustion_stops_new_identity);
+    RUN_TEST(test_same_identity_shares_cycle_and_equal_deadlines_are_stable);
     RUN_TEST(test_external_cycle_escalates_if_keyboard_stays_missing);
     RUN_TEST(test_keyboard_arriving_finishes_without_a_cycle);
     RUN_TEST(test_hub_without_keyboard_is_given_the_full_wait);

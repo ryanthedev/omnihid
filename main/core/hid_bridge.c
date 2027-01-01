@@ -12,6 +12,7 @@
  */
 #include "core/hid_bridge.h"
 #include "core/target_switcher.h"
+#include "core/scroll_filter.h"
 #include "core/mic_chords.h"
 #include "core/settings_mode.h"
 #include <string.h>
@@ -24,6 +25,7 @@ static const hid_output_port_t *s_output;
 static void bridge_on_switch(uint8_t old_target, uint8_t new_target, void *ctx)
 {
     (void)ctx;
+    scroll_filter_reset();
 
     if (s_output == NULL) {
         return;

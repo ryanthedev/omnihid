@@ -2,6 +2,8 @@
 #ifndef MOCK_BLE_SVC_GAP_H
 #define MOCK_BLE_SVC_GAP_H
 #include <stdint.h>
-static inline int ble_svc_gap_device_name_set(const char *name) { (void)name; return 0; }
-static inline int ble_svc_gap_device_appearance_set(uint16_t appearance) { (void)appearance; return 0; }
+static int mock_name_rc;
+static int mock_appearance_rc;
+static inline int ble_svc_gap_device_name_set(const char *name) { (void)name; return mock_name_rc; }
+static inline int ble_svc_gap_device_appearance_set(uint16_t appearance) { (void)appearance; return mock_appearance_rc; }
 #endif

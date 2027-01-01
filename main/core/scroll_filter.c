@@ -3,10 +3,14 @@
 #include "core/scroll_filter.h"
 #include <stddef.h>
 
-static uint8_t  s_level    = SCROLL_LEVEL_DEFAULT;
-static int32_t  s_carry    = 0;   /* sub-unit remainder, bounded */
-static uint32_t s_last_ms  = 0;   /* last accepted report, 0 = none */
-static uint32_t s_rejected = 0;
+typedef struct {
+    int32_t carry;
+    uint32_t last_ms;
+    uint32_t rejected;
+} scroll_axis_t;
+
+static uint8_t s_level = SCROLL_LEVEL_DEFAULT;
+static scroll_axis_t s_wheel, s_pan;
 
 static scroll_filter_save_cb_t s_save;
 static void                   *s_save_ctx;
@@ -22,8 +26,7 @@ static uint8_t clamp_level(uint8_t level)
 void scroll_filter_init(uint8_t level, scroll_filter_save_cb_t save, void *ctx)
 {
     s_level    = clamp_level(level);
-    s_carry    = 0;
-    s_last_ms  = 0;
+    scroll_filter_reset();
     s_save     = save;
     s_save_ctx = ctx;
 }
@@ -45,7 +48,7 @@ static void apply_level(int level)
 
     /* The carry was measured in the old level's units; keeping it would spend
      * it at the new rate. */
-    s_carry = 0;
+    s_wheel.carry = s_pan.carry = 0;
 
     if (s_save != NULL) {
         s_save(s_level, s_save_ctx);
@@ -58,50 +61,61 @@ void scroll_filter_reset_level(void)          { apply_level(SCROLL_LEVEL_DEFAULT
 
 void scroll_filter_reset(void)
 {
-    s_carry   = 0;
-    s_last_ms = 0;
+    s_wheel.carry = s_pan.carry = 0;
+    s_wheel.last_ms = s_pan.last_ms = 0;
 }
 
 uint32_t scroll_filter_rejected(void)
 {
-    return s_rejected;
+    return s_wheel.rejected;
 }
 
-int16_t scroll_filter_step(int8_t raw_wheel, uint32_t now_ms)
+uint32_t scroll_filter_pan_rejected(void)
+{
+    return s_pan.rejected;
+}
+
+static int16_t step_axis(scroll_axis_t *axis, int8_t raw, uint32_t now_ms)
 {
     /* Not rotation this device can produce. Drop it, but fall through so the
      * carry still ages -- a burst must not freeze the idle logic. */
-    if (raw_wheel > SCROLL_INPUT_MAX || raw_wheel < -SCROLL_INPUT_MAX) {
-        s_rejected++;
-        raw_wheel = 0;
+    if (raw > SCROLL_INPUT_MAX || raw < -SCROLL_INPUT_MAX) {
+        axis->rejected++;
+        raw = 0;
     }
 
-    if (s_last_ms != 0 && (now_ms - s_last_ms) > SCROLL_IDLE_MS) {
-        s_carry   = 0;
-        s_last_ms = 0;
+    if (axis->last_ms != 0 && (now_ms - axis->last_ms) > SCROLL_IDLE_MS) {
+        axis->carry   = 0;
+        axis->last_ms = 0;
     }
 
-    if (raw_wheel == 0) {
+    if (raw == 0) {
         return 0;
     }
 
     /* Reversing abandons the carry rather than spending the new rotation
      * paying it off -- otherwise the first move back up feels dead. */
-    if ((raw_wheel > 0) != (s_carry >= 0)) {
-        s_carry = 0;
+    if ((raw > 0) != (axis->carry >= 0)) {
+        axis->carry = 0;
     }
-    s_last_ms = now_ms;
+    axis->last_ms = now_ms;
 
     /* Scale with the remainder carried, so slow rotation is not rounded away
      * at exactly the speeds where fine positioning happens. */
-    int32_t scaled = (int32_t)raw_wheel * (int32_t)s_level + s_carry;
+    int32_t scaled = (int32_t)raw * (int32_t)s_level + axis->carry;
     int16_t out    = (int16_t)(scaled / SCROLL_SCALE);
-    s_carry        = scaled % SCROLL_SCALE;
-
-    /* Never bank more than one output unit's worth. A legitimate stream never
-     * exceeds this, so it costs nothing and makes a runaway impossible. */
-    if (s_carry >=  SCROLL_SCALE) s_carry =  SCROLL_SCALE - 1;
-    if (s_carry <= -SCROLL_SCALE) s_carry = -(SCROLL_SCALE - 1);
+    /* The signed remainder has magnitude strictly below SCROLL_SCALE. */
+    axis->carry = scaled % SCROLL_SCALE;
 
     return out;
+}
+
+int16_t scroll_filter_step(int8_t raw_wheel, uint32_t now_ms)
+{
+    return step_axis(&s_wheel, raw_wheel, now_ms);
+}
+
+int16_t scroll_filter_step_pan(int8_t raw_pan, uint32_t now_ms)
+{
+    return step_axis(&s_pan, raw_pan, now_ms);
 }

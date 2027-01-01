@@ -4,6 +4,7 @@
  */
 
 #include "unity.h"
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -12,6 +13,17 @@
 
 /* ---- Fakes -------------------------------------------------------------- */
 
+typedef enum {
+    OK, CREATE_FAIL, ALLOC_OUT_FAIL, ALLOC_IN_FAIL, REGISTER_FAIL,
+    OPEN_FAIL, CONFIG_FAIL, NO_INTERFACE, NO_ENDPOINT, ONLY_IN, ONLY_OUT,
+    CLAIM_FAIL, RELEASE_FAIL, CLOSE_FAIL, SUBMIT_IN_FAIL, SUBMIT_OUT_FAIL,
+    INVALID_MODE, DETACH, DETACH_COMPLETE, NEW_SLOT, STOP_TASK
+} scenario_t;
+static scenario_t scenario;
+static int allocations, deleted;
+static jmp_buf task_exit;
+static usb_transfer_status_t status;
+static int length;
 static TickType_t s_now;
 static int s_halt_calls;
 static int s_flush_calls;
@@ -48,12 +60,12 @@ static struct mock_usb_device s_fake_dev_2;
 static int s_next_dev_idx;
 
 static const usb_config_desc_t s_cfg_desc = { .wTotalLength = 32, .bNumInterfaces = 2 };
-static const usb_intf_desc_t s_intf_desc = {
+static usb_intf_desc_t s_intf_desc = {
     .bInterfaceNumber = 1,
     .bNumEndpoints = 2,
     .bInterfaceClass = USB_CLASS_HID,
 };
-static const usb_ep_desc_t s_ep_out = {
+static usb_ep_desc_t s_ep_out = {
     .bEndpointAddress = 0x02,
     .bmAttributes = USB_BM_ATTRIBUTES_XFER_INT,
     .wMaxPacketSize = VIAL_RGB_PACKET_SIZE,
@@ -66,28 +78,47 @@ static const usb_ep_desc_t s_ep_in = {
 
 TickType_t xTaskGetTickCount(void) { return s_now; }
 void vTaskDelay(TickType_t ticks) { s_now += ticks; }
-void vTaskDelete(TaskHandle_t task) { (void)task; }
+void vTaskDelete(TaskHandle_t task) { (void)task; deleted++; }
 BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name,
                                    unsigned stack, void *arg, unsigned priority,
                                    TaskHandle_t *out, int core)
 {
     (void)fn; (void)name; (void)stack; (void)arg; (void)priority; (void)out; (void)core;
-    return pdPASS;
+    return scenario == CREATE_FAIL ? pdFALSE : pdPASS;
 }
 
 esp_err_t usb_host_client_register(const usb_host_client_config_t *cfg,
                                    usb_host_client_handle_t *client)
 {
     (void)cfg;
+    if (scenario == REGISTER_FAIL) return ESP_FAIL;
     *client = &s_fake_client_obj;
     return ESP_OK;
 }
 esp_err_t usb_host_client_deregister(usb_host_client_handle_t client) { (void)client; return ESP_OK; }
 esp_err_t usb_host_client_unblock(usb_host_client_handle_t client) { (void)client; return ESP_OK; }
 
+static void complete_out(usb_transfer_status_t status, int bytes);
+static void complete_in(usb_transfer_status_t status, int bytes, const uint8_t *payload);
+static void send_dev_gone(usb_device_handle_t dev);
+
 esp_err_t usb_host_client_handle_events(usb_host_client_handle_t client, TickType_t ticks)
 {
     (void)client;
+    if (scenario == STOP_TASK) longjmp(task_exit, 1);
+    if (scenario == DETACH || scenario == DETACH_COMPLETE) {
+        send_dev_gone(s_dev);
+        if (scenario == DETACH_COMPLETE) {
+            if (s_mock_out_inflight) complete_out(USB_TRANSFER_STATUS_NO_DEVICE, 0);
+            if (s_mock_in_inflight) complete_in(USB_TRANSFER_STATUS_NO_DEVICE, 0, NULL);
+        }
+        return ESP_OK;
+    }
+    if (scenario == NEW_SLOT) {
+        scenario = OK;
+        vial_rgb_adapter_flash_slot(2);
+        return ESP_OK;
+    }
     if (ticks != portMAX_DELAY) {
         s_now += ticks;
     }
@@ -99,6 +130,7 @@ esp_err_t usb_host_device_open(usb_host_client_handle_t client, uint8_t addr,
 {
     (void)client; (void)addr;
     s_open_calls++;
+    if (scenario == OPEN_FAIL) return ESP_FAIL;
     *dev = (s_next_dev_idx++ == 0) ? &s_fake_dev_1 : &s_fake_dev_2;
     return ESP_OK;
 }
@@ -109,13 +141,14 @@ esp_err_t usb_host_device_close(usb_host_client_handle_t client, usb_device_hand
     TEST_ASSERT_FALSE_MESSAGE(s_mock_out_inflight, "closed device while OUT transfer in flight");
     TEST_ASSERT_FALSE_MESSAGE(s_mock_in_inflight, "closed device while IN transfer in flight");
     s_close_calls++;
-    return ESP_OK;
+    return scenario == CLOSE_FAIL ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t usb_host_get_active_config_descriptor(usb_device_handle_t dev,
                                                 const usb_config_desc_t **desc)
 {
     (void)dev;
+    if (scenario == CONFIG_FAIL) return ESP_FAIL;
     *desc = &s_cfg_desc;
     return ESP_OK;
 }
@@ -124,13 +157,16 @@ const usb_intf_desc_t *usb_parse_interface_descriptor(const usb_config_desc_t *c
                                                       uint8_t iface, uint8_t alt, int *offset)
 {
     (void)cfg; (void)iface; (void)alt; (void)offset;
-    return &s_intf_desc;
+    return scenario == NO_INTERFACE ? NULL : &s_intf_desc;
 }
 
 const usb_ep_desc_t *usb_parse_endpoint_descriptor_by_index(const usb_intf_desc_t *iface,
                                                             int index, uint16_t total, int *offset)
 {
     (void)iface; (void)total; (void)offset;
+    if (scenario == NO_ENDPOINT) return NULL;
+    if (scenario == ONLY_IN) return &s_ep_in;
+    if (scenario == ONLY_OUT) return &s_ep_out;
     return (index == 0) ? &s_ep_out : &s_ep_in;
 }
 
@@ -139,7 +175,7 @@ esp_err_t usb_host_interface_claim(usb_host_client_handle_t client, usb_device_h
 {
     (void)client; (void)dev; (void)iface; (void)alt;
     s_claim_calls++;
-    return ESP_OK;
+    return scenario == CLAIM_FAIL ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t usb_host_interface_release(usb_host_client_handle_t client, usb_device_handle_t dev,
@@ -149,7 +185,7 @@ esp_err_t usb_host_interface_release(usb_host_client_handle_t client, usb_device
     TEST_ASSERT_FALSE_MESSAGE(s_mock_out_inflight, "released interface while OUT transfer in flight");
     TEST_ASSERT_FALSE_MESSAGE(s_mock_in_inflight, "released interface while IN transfer in flight");
     s_release_calls++;
-    return ESP_OK;
+    return scenario == RELEASE_FAIL ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t usb_host_endpoint_halt(usb_device_handle_t dev, uint8_t ep)
@@ -175,7 +211,11 @@ esp_err_t usb_host_endpoint_clear(usb_device_handle_t dev, uint8_t ep)
 
 esp_err_t usb_host_transfer_alloc(size_t size, int isoc, usb_transfer_t **transfer)
 {
-    (void)size; (void)isoc; (void)transfer;
+    (void)size; (void)isoc;
+    allocations++;
+    if ((allocations == 1 && scenario == ALLOC_OUT_FAIL) ||
+        (allocations == 2 && scenario == ALLOC_IN_FAIL)) return ESP_ERR_NO_MEM;
+    *transfer = allocations == 1 ? &s_mock_out_xfer : &s_mock_in_xfer;
     return ESP_OK;
 }
 
@@ -225,6 +265,10 @@ esp_err_t usb_host_transfer_submit(usb_transfer_t *transfer)
 {
     if (transfer == &s_mock_out_xfer) {
         TEST_ASSERT_FALSE_MESSAGE(s_mock_out_inflight, "resubmitted OUT while in flight");
+        if (scenario == SUBMIT_OUT_FAIL) {
+            scenario = OK;
+            return ESP_FAIL;
+        }
         s_out_submits++;
         s_mock_out_inflight = true;
         memcpy(s_saved_out_pkt, transfer->data_buffer, VIAL_RGB_PACKET_SIZE);
@@ -234,20 +278,22 @@ esp_err_t usb_host_transfer_submit(usb_transfer_t *transfer)
             memcpy(s_last_set_mode_pkt, transfer->data_buffer, VIAL_RGB_PACKET_SIZE);
         }
         if (s_auto_complete_out) {
-            complete_out(USB_TRANSFER_STATUS_COMPLETED, VIAL_RGB_PACKET_SIZE);
+            complete_out(status, length);
         }
         return ESP_OK;
     }
     if (transfer == &s_mock_in_xfer) {
         TEST_ASSERT_FALSE_MESSAGE(s_mock_in_inflight, "resubmitted IN while in flight");
+        if (scenario == SUBMIT_IN_FAIL) return ESP_FAIL;
         s_in_submits++;
         s_mock_in_inflight = true;
         if (s_last_out_was_get_mode && s_auto_complete_in_get_mode) {
             uint8_t reply[VIAL_RGB_PACKET_SIZE];
             make_get_mode_reply(reply);
-            complete_in(USB_TRANSFER_STATUS_COMPLETED, VIAL_RGB_PACKET_SIZE, reply);
+            if (scenario == INVALID_MODE) reply[0] = 0;
+            complete_in(status, length, reply);
         } else if (!s_last_out_was_get_mode && s_auto_complete_in_set_echo) {
-            complete_in(USB_TRANSFER_STATUS_COMPLETED, VIAL_RGB_PACKET_SIZE, s_saved_out_pkt);
+            complete_in(status, length, s_saved_out_pkt);
         }
         return ESP_OK;
     }
@@ -266,6 +312,14 @@ static void send_dev_gone(usb_device_handle_t dev)
 
 void setUp(void)
 {
+    scenario = OK;
+    status = USB_TRANSFER_STATUS_COMPLETED;
+    length = VIAL_RGB_PACKET_SIZE;
+    allocations = deleted = 0;
+    s_intf_desc.bNumEndpoints = 2;
+    s_intf_desc.bInterfaceClass = USB_CLASS_HID;
+    s_ep_out.bmAttributes = USB_BM_ATTRIBUTES_XFER_INT;
+    s_ep_out.wMaxPacketSize = VIAL_RGB_PACKET_SIZE;
     s_now = 0;
     s_halt_calls = 0;
     s_flush_calls = 0;
@@ -433,9 +487,213 @@ void test_keyboard_without_set_echo_flashes_and_restores_without_halt(void)
     TEST_ASSERT_NULL(s_dev);
 }
 
+static void test_task_resource_failures(void)
+{
+    scenario = CREATE_FAIL;
+    int logs = mock_logw_calls;
+    vial_rgb_adapter_init();
+    TEST_ASSERT_EQUAL(logs + 1, mock_logw_calls);
+    s_client = NULL;
+    vial_rgb_adapter_attach(2, 1);
+    vial_rgb_adapter_flash_slot(1);
+    TEST_ASSERT_EQUAL(-1, s_slot);
+    const scenario_t faults[] = { ALLOC_OUT_FAIL, ALLOC_IN_FAIL, REGISTER_FAIL };
+    for (int i = 0; i < 3; i++) {
+        scenario = faults[i];
+        allocations = s_free_calls = 0;
+        vial_rgb_task(NULL);
+        TEST_ASSERT_EQUAL(i, s_free_calls);
+        TEST_ASSERT_EQUAL(i + 1, deleted);
+        TEST_ASSERT_NULL(s_client);
+    }
+    scenario = STOP_TASK;
+    allocations = 0;
+    vial_rgb_adapter_init();
+    if (setjmp(task_exit) == 0) vial_rgb_task(NULL);
+    TEST_ASSERT_TRUE(s_attached);
+    TEST_ASSERT_EQUAL_PTR(&s_fake_client_obj, s_client);
+}
+
+static void test_invalid_endpoints_and_failed_claim_do_not_attach(void)
+{
+    const scenario_t faults[] = { OPEN_FAIL, CONFIG_FAIL, NO_INTERFACE, NO_ENDPOINT,
+                                  ONLY_IN, ONLY_OUT, CLAIM_FAIL };
+    for (unsigned i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+        scenario = faults[i];
+        attach(2, 1);
+        TEST_ASSERT_FALSE(s_attached);
+        vial_rgb_step(s_client);
+        TEST_ASSERT_NULL(s_dev);
+    }
+    scenario = OK;
+    s_intf_desc.bNumEndpoints = 1;
+    TEST_ASSERT_FALSE(find_endpoints());
+    s_intf_desc.bNumEndpoints = 2;
+    s_intf_desc.bInterfaceClass = 0;
+    TEST_ASSERT_FALSE(find_endpoints());
+    s_intf_desc.bInterfaceClass = USB_CLASS_HID;
+    s_ep_out.bmAttributes = 0;
+    TEST_ASSERT_FALSE(find_endpoints());
+    s_ep_out.bmAttributes = USB_BM_ATTRIBUTES_XFER_INT;
+    s_ep_out.wMaxPacketSize--;
+    TEST_ASSERT_FALSE(find_endpoints());
+}
+
+static void test_disconnect_retries_release_then_close(void)
+{
+    attach(2, 1);
+    usb_host_client_event_msg_t msg = { .event = USB_HOST_CLIENT_EVENT_NEW_DEV };
+    client_event(&msg, NULL);
+    send_dev_gone(&s_fake_dev_2);
+    TEST_ASSERT_TRUE(s_attached);
+    send_dev_gone(s_dev);
+    scenario = RELEASE_FAIL;
+    vial_rgb_step(s_client);
+    TEST_ASSERT_TRUE(s_claimed);
+    TEST_ASSERT_EQUAL(0, s_close_calls);
+    scenario = CLOSE_FAIL;
+    vial_rgb_step(s_client);
+    TEST_ASSERT_FALSE(s_claimed);
+    TEST_ASSERT_NOT_NULL(s_dev);
+    scenario = OK;
+    s_slot = 1;
+    vial_rgb_step(s_client);
+    TEST_ASSERT_NULL(s_dev);
+    TEST_ASSERT_EQUAL(2, s_close_calls);
+    TEST_ASSERT_EQUAL(2, s_release_calls);
+    TEST_ASSERT_EQUAL(0, s_out_submits);
+}
+
+static void test_transfer_errors_do_not_accept_partial_packets(void)
+{
+    TEST_ASSERT_FALSE(send_out(1));
+    TEST_ASSERT_FALSE(set_mode(&s_baseline, NULL));
+    TEST_ASSERT_FALSE(recv_in(1, true));
+    attach(2, 1);
+    scenario = SUBMIT_OUT_FAIL;
+    TEST_ASSERT_FALSE(flash(1));
+    TEST_ASSERT_FALSE(s_out_busy);
+    scenario = SUBMIT_IN_FAIL;
+    TEST_ASSERT_FALSE(flash(1));
+    TEST_ASSERT_FALSE(s_in_busy);
+    scenario = INVALID_MODE;
+    TEST_ASSERT_FALSE(flash(1));
+    TEST_ASSERT_FALSE(s_saved);
+    scenario = OK;
+    length--;
+    TEST_ASSERT_FALSE(send_out(10));
+    TEST_ASSERT_FALSE(recv_in(10, true));
+    TEST_ASSERT_EQUAL(0, s_clear_calls);
+    status = USB_TRANSFER_STATUS_STALL;
+    TEST_ASSERT_FALSE(send_out(10));
+    TEST_ASSERT_FALSE(recv_in(10, true));
+    TEST_ASSERT_EQUAL(2, s_clear_calls);
+    status = USB_TRANSFER_STATUS_CANCELED;
+    TEST_ASSERT_FALSE(recv_in(10, true));
+    TEST_ASSERT_EQUAL(2, s_clear_calls);
+}
+
+static void test_late_errors_clear_once_and_bound_restore_attempts(void)
+{
+    attach(2, 1);
+    s_auto_complete_in_set_echo = false;
+    TEST_ASSERT_FALSE(recv_in(1, true));
+    TEST_ASSERT_TRUE(arm_in());
+    TEST_ASSERT_EQUAL(1, s_in_submits);
+    complete_in(USB_TRANSFER_STATUS_STALL, 0, NULL);
+    TEST_ASSERT_TRUE(arm_in());
+    TEST_ASSERT_EQUAL(1, s_clear_calls);
+    complete_in(USB_TRANSFER_STATUS_STALL, 0, NULL);
+    vial_rgb_step(s_client);
+    TEST_ASSERT_EQUAL(2, s_clear_calls);
+    s_auto_complete_out = false;
+    TEST_ASSERT_FALSE(send_out(1));
+    TEST_ASSERT_FALSE(send_out(1));
+    TEST_ASSERT_FALSE(flash(1));
+    TEST_ASSERT_FALSE(set_mode(&s_baseline, NULL));
+    TEST_ASSERT_FALSE(restore_baseline());
+    complete_out(USB_TRANSFER_STATUS_STALL, 0);
+    vial_rgb_step(s_client);
+    TEST_ASSERT_EQUAL(3, s_clear_calls);
+    s_saved = true;
+    status = USB_TRANSFER_STATUS_STALL;
+    s_auto_complete_out = true;
+    TEST_ASSERT_FALSE(restore_baseline());
+    TEST_ASSERT_EQUAL(2, s_restore_attempts);
+    scenario = OK;
+    s_auto_complete_out = false;
+    TEST_ASSERT_FALSE(send_out(1));
+    complete_out(USB_TRANSFER_STATUS_COMPLETED, VIAL_RGB_PACKET_SIZE);
+    vial_rgb_step(s_client);
+    TEST_ASSERT_EQUAL(4, s_out_submits);
+    TEST_ASSERT_TRUE(s_saved);
+}
+
+static void test_pending_disconnect_and_completion_races(void)
+{
+    for (int i = 0; i < 2; i++) {
+        scenario = i ? DETACH_COMPLETE : DETACH;
+        attach(2, 1);
+        s_auto_complete_out = false;
+        TEST_ASSERT_FALSE(send_out(10));
+        if (s_mock_out_inflight) complete_out(USB_TRANSFER_STATUS_NO_DEVICE, 0);
+        vial_rgb_step(s_client);
+        vial_rgb_step(s_client);
+        TEST_ASSERT_NULL(s_dev);
+        attach(2, 1);
+        s_auto_complete_in_set_echo = false;
+        TEST_ASSERT_FALSE(recv_in(10, true));
+        if (s_mock_in_inflight) complete_in(USB_TRANSFER_STATUS_STALL, 0, NULL);
+        vial_rgb_step(s_client);
+        TEST_ASSERT_NULL(s_dev);
+    }
+    TEST_ASSERT_EQUAL(0, s_clear_calls);
+}
+
+static void test_slot_preemption_and_unplug_during_flash(void)
+{
+    attach(2, 1);
+    scenario = NEW_SLOT;
+    TEST_ASSERT_TRUE(flash(1));
+    TEST_ASSERT_EQUAL(5, s_set_mode_count);
+    scenario = DETACH;
+    TEST_ASSERT_FALSE(flash(1));
+    TEST_ASSERT_FALSE(s_attached);
+    TEST_ASSERT_FALSE(s_saved);
+}
+
+static void test_unplug_during_echo_stops_phase(void)
+{
+    attach(2, 1);
+    scenario = DETACH_COMPLETE;
+    s_auto_complete_in_set_echo = false;
+    TEST_ASSERT_FALSE(flash(1));
+    TEST_ASSERT_FALSE(s_attached);
+    TEST_ASSERT_EQUAL(1, s_set_mode_count);
+}
+
+static void test_failed_phase_restores_but_does_not_report_success(void)
+{
+    attach(2, 1);
+    s_saved = true;
+    scenario = SUBMIT_OUT_FAIL;
+    TEST_ASSERT_FALSE(flash(1));
+    TEST_ASSERT_FALSE(s_saved);
+    TEST_ASSERT_EQUAL(1, s_restore_attempts);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_failed_phase_restores_but_does_not_report_success);
+    RUN_TEST(test_task_resource_failures);
+    RUN_TEST(test_invalid_endpoints_and_failed_claim_do_not_attach);
+    RUN_TEST(test_disconnect_retries_release_then_close);
+    RUN_TEST(test_transfer_errors_do_not_accept_partial_packets);
+    RUN_TEST(test_late_errors_clear_once_and_bound_restore_attempts);
+    RUN_TEST(test_pending_disconnect_and_completion_races);
+    RUN_TEST(test_slot_preemption_and_unplug_during_flash);
+    RUN_TEST(test_unplug_during_echo_stops_phase);
     RUN_TEST(test_timeout_never_calls_halt_and_late_completion_restores_baseline);
     RUN_TEST(test_disconnect_with_inflight_transfer_waits_for_completion_then_reenumerates);
     RUN_TEST(test_keyboard_without_set_echo_flashes_and_restores_without_halt);

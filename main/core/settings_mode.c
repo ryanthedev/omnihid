@@ -67,9 +67,7 @@ bool settings_mode_is_active(void)
 
 static bool key_in(const uint8_t *keys, uint8_t key)
 {
-    if (key == 0) {
-        return false;
-    }
+    /* Callers supply a nonzero key, never a padding slot. */
     for (int i = 0; i < 6; i++) {
         if (keys[i] == key) {
             return true;

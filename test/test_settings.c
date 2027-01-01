@@ -7,6 +7,7 @@
 #include "core/mouse_settings.h"
 #include "core/settings_mode.h"
 #include "core/diag.h"
+#include "core/scroll_filter.h"
 #include "unity.h"
 
 #include <string.h>
@@ -694,9 +695,61 @@ static void test_backspace_outside_settings_mode_is_forwarded(void)
     TEST_ASSERT_EQUAL_INT(0, forget_arm_calls);
 }
 
+static void test_local_settings_without_callbacks(void)
+{
+    mouse_settings_init(MOUSE_SENS_DEFAULT, NULL, NULL);
+    mouse_settings_set_level(0);
+    TEST_ASSERT_EQUAL(MOUSE_SENS_MIN, mouse_settings_get_level());
+    mouse_settings_set_level(UINT8_MAX);
+    TEST_ASSERT_EQUAL(MOUSE_SENS_MAX, mouse_settings_get_level());
+
+    diag_init(NULL, NULL);
+    settings_mode_set_forget_cb(NULL, NULL);
+    scroll_filter_init(SCROLL_LEVEL_DEFAULT, NULL, NULL);
+    tap(HID_MOD_LEFT_ALT, HID_KEY_S);
+    tap(0, HID_KEY_L);
+    TEST_ASSERT_TRUE(diag_enabled());
+    tap(0, HID_KEY_LBRACKET);
+    TEST_ASSERT_EQUAL(SCROLL_LEVEL_DEFAULT - 1, scroll_filter_get_level());
+    tap(0, HID_KEY_RBRACKET);
+    tap(0, HID_KEY_RBRACKET);
+    TEST_ASSERT_EQUAL(SCROLL_LEVEL_DEFAULT + 1, scroll_filter_get_level());
+    tap(0, HID_KEY_9);
+    TEST_ASSERT_EQUAL(SCROLL_LEVEL_DEFAULT, scroll_filter_get_level());
+    tap(0, HID_KEY_BACKSPACE);
+    TEST_ASSERT_TRUE(settings_mode_forget_is_armed());
+}
+
+static void test_held_mode_keys_and_duplicate_escape(void)
+{
+    settings_mode_set_key_cb(NULL, NULL);
+    hid_keyboard_report_t r = kb(HID_MOD_LEFT_ALT, HID_KEY_S);
+    r.keys[1] = HID_KEY_ESC;
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+    TEST_ASSERT_TRUE(settings_mode_is_active());
+    r = kb(0, HID_KEY_K);
+    r.keys[1] = HID_KEY_ESC;
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+    r.keys[0] = 0;
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+    TEST_ASSERT_TRUE(settings_mode_keyid_is_active());
+    r = kb(0, 0);
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+    tap(0, HID_KEY_ESC);
+    TEST_ASSERT_FALSE(settings_mode_keyid_is_active());
+    r = kb(0, HID_KEY_ESC);
+    r.keys[1] = HID_KEY_ESC;
+    TEST_ASSERT_TRUE(settings_mode_check_and_consume(&r));
+    TEST_ASSERT_FALSE(settings_mode_is_active());
+    TEST_ASSERT_EQUAL(2, mode_change_calls);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_local_settings_without_callbacks);
+    RUN_TEST(test_held_mode_keys_and_duplicate_escape);
 
     RUN_TEST(test_init_uses_stored_level);
     RUN_TEST(test_init_falls_back_to_default_when_unset);

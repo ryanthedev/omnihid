@@ -175,11 +175,11 @@ static esp_err_t read_var(nvs_handle_t h, const nvs_entry_info_t *info,
 static bool entry_equal(nvs_handle_t a_h, nvs_handle_t b_h,
                         const nvs_entry_info_t *info)
 {
-#define SAME_SCALAR(T, getter) do {                                         \
+#define SAME_SCALAR(T, getter) {                                            \
         T a, b;                                                             \
         return getter(a_h, info->key, &a) == ESP_OK &&                      \
                getter(b_h, info->key, &b) == ESP_OK && a == b;              \
-    } while (0)
+    }
 
     switch (info->type) {
     case NVS_TYPE_U8:  SAME_SCALAR(uint8_t,  nvs_get_u8);

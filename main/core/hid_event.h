@@ -69,6 +69,7 @@ typedef struct {
      * than a byte's worth of output. Clamping belongs to the output adapter,
      * at the moment it builds the packet. */
     int16_t wheel;       /* Scroll displacement (relative), full resolution */
+    int16_t pan;         /* Horizontal scroll, positive to the right */
 } hid_mouse_report_t;
 
 /* Maximum number of switchable targets */

@@ -34,6 +34,11 @@ static int s_submit_calls;
 static int s_handle_events_calls;
 static int s_pending_new_dev_events;
 
+typedef enum {
+    NO_FAULT, ALLOC_ERROR, REGISTER_ERROR, LIST_ERROR, OPEN_ERROR, OPEN_NULL,
+    DESC_ERROR, DESC_NULL, CLOSE_ERROR, PUMP_ERROR
+} probe_fault_t;
+static probe_fault_t fault;
 static esp_err_t s_submit_err;
 static bool s_auto_complete;
 static usb_transfer_status_t s_reply_status;
@@ -47,6 +52,7 @@ void vTaskDelay(TickType_t ticks) { s_now += ticks; }
 esp_err_t usb_host_transfer_alloc(size_t size, int isoc, usb_transfer_t **transfer)
 {
     (void)size; (void)isoc;
+    if (fault == ALLOC_ERROR) return ESP_ERR_NO_MEM;
     s_mock_xfer = (usb_transfer_t){
         .data_buffer = s_xfer_buf,
         .data_buffer_size = sizeof(s_xfer_buf),
@@ -66,6 +72,7 @@ esp_err_t usb_host_transfer_free(usb_transfer_t *transfer)
 esp_err_t usb_host_client_register(const usb_host_client_config_t *cfg,
                                    usb_host_client_handle_t *client)
 {
+    if (fault == REGISTER_ERROR) return ESP_FAIL;
     s_registered_cb = cfg->async.client_event_callback;
     *client = &s_fake_client;
     return ESP_OK;
@@ -73,6 +80,7 @@ esp_err_t usb_host_client_register(const usb_host_client_config_t *cfg,
 
 esp_err_t usb_host_device_addr_list_fill(int list_len, uint8_t *dev_addr_list, int *num_dev_ret)
 {
+    if (fault == LIST_ERROR) return ESP_FAIL;
     int n = s_num_devs < list_len ? s_num_devs : list_len;
     for (int i = 0; i < n; i++) {
         dev_addr_list[i] = s_fake_devs[i].addr;
@@ -87,6 +95,8 @@ esp_err_t usb_host_device_open(usb_host_client_handle_t client, uint8_t addr,
     (void)client;
     for (int i = 0; i < s_num_devs; i++) {
         if (s_fake_devs[i].addr == addr) {
+            if (fault == OPEN_ERROR) return ESP_FAIL;
+            if (fault == OPEN_NULL) return ESP_OK;
             s_open_calls++;
             *dev = &s_fake_devs[i];
             return ESP_OK;
@@ -102,13 +112,15 @@ esp_err_t usb_host_device_close(usb_host_client_handle_t client, usb_device_hand
         TEST_ASSERT_FALSE_MESSAGE(s_mock_inflight, "closed hub device while URB in flight");
     }
     s_close_calls++;
-    return ESP_OK;
+    return fault == CLOSE_ERROR ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t usb_host_get_device_descriptor(usb_device_handle_t dev, const usb_device_desc_t **desc)
 {
     for (int i = 0; i < s_num_devs; i++) {
         if (&s_fake_devs[i] == dev) {
+            if (fault == DESC_ERROR) return ESP_FAIL;
+            if (fault == DESC_NULL) return ESP_OK;
             *desc = &s_fake_descs[i];
             return ESP_OK;
         }
@@ -150,6 +162,7 @@ esp_err_t usb_host_client_handle_events(usb_host_client_handle_t client, TickTyp
 {
     (void)client;
     s_handle_events_calls++;
+    if (fault == PUMP_ERROR) return ESP_FAIL;
 
     if (s_pending_new_dev_events > 0) {
         s_pending_new_dev_events--;
@@ -178,6 +191,7 @@ esp_err_t usb_host_client_handle_events(usb_host_client_handle_t client, TickTyp
 
 void setUp(void)
 {
+    fault = NO_FAULT;
     s_client = NULL;
     s_xfer = NULL;
     s_dev = NULL;
@@ -312,9 +326,95 @@ void test_hub_probe_poll_drains_new_dev_events(void)
     TEST_ASSERT_EQUAL(0, s_pending_new_dev_events);
 }
 
+static void test_partial_init_and_unavailable_client(void)
+{
+    usb_hub_probe_init();
+    s_xfer = NULL;
+    TEST_ASSERT_EQUAL(USB_HUB_PROBE_UNAVAIL, usb_hub_probe_run());
+    s_client = NULL;
+    s_dev = &s_fake_devs[0];
+    usb_hub_probe_after_power_off();
+    TEST_ASSERT_EQUAL(0, s_close_calls);
+    s_dev = NULL;
+    usb_hub_probe_poll();
+    TEST_ASSERT_EQUAL(0, s_handle_events_calls);
+    fault = ALLOC_ERROR;
+    usb_hub_probe_init();
+    TEST_ASSERT_EQUAL(USB_HUB_PROBE_UNAVAIL, usb_hub_probe_run());
+    TEST_ASSERT_EQUAL(0, s_free_calls);
+    fault = REGISTER_ERROR;
+    usb_hub_probe_init();
+    TEST_ASSERT_NULL(s_xfer);
+    TEST_ASSERT_NULL(s_client);
+    TEST_ASSERT_EQUAL(1, s_free_calls);
+}
+
+static void test_discovery_faults_close_only_open_handles(void)
+{
+    TEST_ASSERT_EQUAL(USB_HUB_PROBE_UNAVAIL, usb_hub_probe_run());
+    add_dev(1, USB_CLASS_HUB);
+    const probe_fault_t faults[] = { LIST_ERROR, OPEN_ERROR, OPEN_NULL, DESC_ERROR, DESC_NULL };
+    for (unsigned i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+        fault = faults[i];
+        TEST_ASSERT_EQUAL(USB_HUB_PROBE_UNAVAIL, usb_hub_probe_run());
+        TEST_ASSERT_EQUAL(s_open_calls, s_close_calls);
+    }
+    TEST_ASSERT_EQUAL(2, s_close_calls);
+    TEST_ASSERT_EQUAL(0, s_submit_calls);
+}
+
+static void test_probe_rejects_bad_replies_and_logs_close_failure(void)
+{
+    add_dev(1, USB_CLASS_HUB);
+    s_reply_status = USB_TRANSFER_STATUS_NO_DEVICE;
+    TEST_ASSERT_EQUAL(USB_HUB_PROBE_ERROR, usb_hub_probe_run());
+    s_reply_status = USB_TRANSFER_STATUS_COMPLETED;
+    s_reply_actual--;
+    fault = CLOSE_ERROR;
+    int warnings = mock_logw_calls;
+    TEST_ASSERT_EQUAL(USB_HUB_PROBE_ERROR, usb_hub_probe_run());
+    TEST_ASSERT_EQUAL(warnings + 2, mock_logw_calls);
+    TEST_ASSERT_EQUAL(2, s_close_calls);
+    TEST_ASSERT_NULL(s_dev);
+}
+
+static void test_bounded_poll_and_failed_pump_preserve_pending_transfer(void)
+{
+    s_pending_new_dev_events = USB_HUB_PROBE_POLL_MAX_ITERS + 1;
+    usb_hub_probe_poll();
+    TEST_ASSERT_EQUAL(1, s_pending_new_dev_events);
+    add_dev(1, USB_CLASS_HUB);
+    s_auto_complete = false;
+    fault = PUMP_ERROR;
+    TEST_ASSERT_EQUAL(USB_HUB_PROBE_TIMEOUT, usb_hub_probe_run());
+    TEST_ASSERT_EQUAL(USB_HUB_PROBE_TIMEOUT, usb_hub_probe_run());
+    TEST_ASSERT_EQUAL(1, s_submit_calls);
+    usb_hub_probe_after_power_off();
+    TEST_ASSERT_TRUE(s_inflight);
+    TEST_ASSERT_EQUAL(0, s_close_calls);
+    finish_hub_urb(USB_TRANSFER_STATUS_NO_DEVICE, 0, 0, 0);
+    usb_hub_probe_after_power_off();
+    TEST_ASSERT_EQUAL(1, s_close_calls);
+}
+
+static void test_delayed_success_during_blocking_pump(void)
+{
+    add_dev(1, USB_CLASS_HUB);
+    s_auto_complete = false;
+    s_complete_on_pump_call = 2;
+    TEST_ASSERT_EQUAL(USB_HUB_PROBE_OK, usb_hub_probe_run());
+    TEST_ASSERT_EQUAL(1, s_close_calls);
+    TEST_ASSERT_FALSE(s_inflight);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_partial_init_and_unavailable_client);
+    RUN_TEST(test_discovery_faults_close_only_open_handles);
+    RUN_TEST(test_probe_rejects_bad_replies_and_logs_close_failure);
+    RUN_TEST(test_bounded_poll_and_failed_pump_preserve_pending_transfer);
+    RUN_TEST(test_delayed_success_during_blocking_pump);
     RUN_TEST(test_hub_probe_success_sends_standard_get_status_and_closes);
     RUN_TEST(test_hub_probe_absence_returns_unavail_and_closes_non_hubs);
     RUN_TEST(test_hub_probe_submit_failure_rolls_back_and_closes);

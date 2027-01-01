@@ -252,9 +252,59 @@ static void test_survives_millisecond_clock_wraparound(void)
     TEST_ASSERT_EQUAL_INT16(1, feed(1));
 }
 
+static void test_vertical_reference_sequence(void)
+{
+    const int8_t input[] = { 1, 1, 1, 0, -1, -2, 8, 9, 1, 1 };
+    const int16_t expected[] = { 0, 0, 1, 0, 0, -1, 3, 0, 0, 1 };
+    scroll_filter_set_level(5);
+    for (size_t i = 0; i < sizeof(input); i++)
+        TEST_ASSERT_EQUAL(expected[i], feed(input[i]));
+}
+
+static void test_scroll_axis_isolation_in_both_directions(void)
+{
+    typedef int16_t (*step_fn)(int8_t, uint32_t);
+    step_fn axes[] = { scroll_filter_step, scroll_filter_step_pan };
+    for (int i = 0; i < 2; i++) {
+        step_fn a = axes[i], b = axes[1 - i];
+        scroll_filter_init(6, NULL, NULL);
+        TEST_ASSERT_EQUAL(0, a(1, 10));
+        TEST_ASSERT_EQUAL(0, b(-1, 10));
+        TEST_ASSERT_EQUAL(0, a(127, 11));
+        TEST_ASSERT_EQUAL(-1, b(-1, 11));
+        TEST_ASSERT_EQUAL(1, a(1, 12));
+        TEST_ASSERT_EQUAL(0, b(1, 20));
+        TEST_ASSERT_EQUAL(0, a(1, 20));
+        TEST_ASSERT_EQUAL(0, a(-1, 21));
+        TEST_ASSERT_EQUAL(1, b(1, 21));
+        TEST_ASSERT_EQUAL(-1, a(-1, 22));
+        TEST_ASSERT_EQUAL(0, a(1, 30));
+        TEST_ASSERT_EQUAL(0, b(1, 200));
+        TEST_ASSERT_EQUAL(0, a(1, 231));
+        TEST_ASSERT_EQUAL(1, b(1, 231));
+    }
+}
+
+static void test_reset_and_level_change_clear_both_axes(void)
+{
+    scroll_filter_set_level(6);
+    for (int i = 0; i < 2; i++) {
+        scroll_filter_reset();
+        TEST_ASSERT_EQUAL(0, scroll_filter_step(1, 10));
+        TEST_ASSERT_EQUAL(0, scroll_filter_step_pan(1, 10));
+        if (i) scroll_filter_set_level(7);
+        else scroll_filter_reset();
+        TEST_ASSERT_EQUAL(0, scroll_filter_step(1, 12));
+        TEST_ASSERT_EQUAL(0, scroll_filter_step_pan(1, 12));
+    }
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_vertical_reference_sequence);
+    RUN_TEST(test_scroll_axis_isolation_in_both_directions);
+    RUN_TEST(test_reset_and_level_change_clear_both_axes);
     RUN_TEST(test_init_uses_stored_level);
     RUN_TEST(test_init_falls_back_when_unset);
     RUN_TEST(test_init_falls_back_when_corrupt);

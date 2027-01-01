@@ -336,9 +336,53 @@ void test_frame_list_summary_valid_and_invalid(void)
     TEST_ASSERT_FALSE(sum.valid);
 }
 
+static void test_invalid_windows_and_optional_destinations(void)
+{
+    TEST_ASSERT_FALSE(usb_dwc_guard_safe(0, 0));
+    TEST_ASSERT_FALSE(usb_dwc_addr_in_internal_ram(0, 1, 1, 0, 16));
+    TEST_ASSERT_FALSE(usb_dwc_addr_in_internal_ram(4, 0, 1, 0, 16));
+    TEST_ASSERT_FALSE(usb_dwc_addr_in_internal_ram(4, 1, 1, 4, 4));
+    TEST_ASSERT_FALSE(usb_dwc_addr_in_internal_ram(16, 1, 1, 4, 16));
+    TEST_ASSERT_TRUE(usb_dwc_addr_in_internal_ram(15, 1, 1, 4, 16));
+    usb_dwc_trace_record_intr(NULL, 0, 1);
+    usb_dwc_trace_record_activate(NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    usb_dwc_summarize_frame_list(0, 0, 0, 0, 0, NULL);
+    usb_dwc_capture_qtds(0, 0, NULL, 0, 0, NULL);
+    TEST_ASSERT_EQUAL(0, s_trace[0].activate_seq);
+    TEST_ASSERT_EQUAL(0, s_trace[0].intr_seq);
+}
+
+static void test_capture_requires_live_trace_and_limits_dump(void)
+{
+    static _Alignas(512) uint32_t words[12] = { 42 };
+    uintptr_t base = (uintptr_t)words;
+    uintptr_t end = base + sizeof(words);
+    uint32_t enabled = USB_DWC_HCCHAR_CHENA_MASK;
+    usb_dwc_qtd_capture_t cap = { .valid = true };
+    usb_dwc_trace_chan_t tr = { .desc_list_len = 6 };
+    usb_dwc_capture_qtds(enabled, (uint32_t)base, NULL, base, end, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+    usb_dwc_capture_qtds(enabled, (uint32_t)base, &tr, base, end, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+    tr.activate_seq = 1;
+    usb_dwc_capture_qtds(enabled, (uint32_t)base, &tr, base, end, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+    tr.xfer_desc_list = base;
+    tr.start_idx = -1;
+    usb_dwc_capture_qtds(enabled, (uint32_t)base, &tr, base, end, &cap);
+    TEST_ASSERT_FALSE(cap.valid);
+    tr.start_idx = 0;
+    usb_dwc_capture_qtds(enabled, (uint32_t)base, &tr, base, end, &cap);
+    TEST_ASSERT_TRUE(cap.valid);
+    TEST_ASSERT_EQUAL(USB_DWC_MAX_CAPTURED_QTDS, cap.captured_count);
+    TEST_ASSERT_EQUAL(42, cap.status[0]);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_invalid_windows_and_optional_destinations);
+    RUN_TEST(test_capture_requires_live_trace_and_limits_dump);
     RUN_TEST(test_guard_policy);
     RUN_TEST(test_guard_invalid_interval);
     RUN_TEST(test_guard_rollover_and_limits);

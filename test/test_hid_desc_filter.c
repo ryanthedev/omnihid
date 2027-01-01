@@ -320,9 +320,16 @@ void test_pop_on_empty_stack_is_ignored(void)
     TEST_ASSERT_EQUAL(HID_DESC_MOUSE, hid_desc_classify(d, LEN(d), NULL));
 }
 
+static void test_unmatched_end_does_not_hide_next_collection(void)
+{
+    const uint8_t desc[] = { 0xc0, 0x05, 1, 0x09, 2, 0xa1, 1, 0xc0 };
+    TEST_ASSERT_EQUAL(HID_DESC_MOUSE, hid_desc_classify(desc, LEN(desc), NULL));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_unmatched_end_does_not_hide_next_collection);
     RUN_TEST(test_mouse_is_mouse);
     RUN_TEST(test_composite_mouse_with_report_id_is_mouse);
     RUN_TEST(test_keyboard_is_keyboard);

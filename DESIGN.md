@@ -80,6 +80,10 @@ Byte 2: Y displacement (int8_t, relative)
 Byte 3: Wheel displacement (int8_t, relative)
 ```
 
+Cyboard interface 2 uses report ID `0x02`, followed by buttons, signed X,
+signed Y, wheel and pan. Read signed pan at byte 5 only for this ID with at
+least six bytes. Shorter reports and other IDs contribute zero pan.
+
 #### USB Host Flow
 
 1. `usb_host_install()` — initialize USB Host Library
@@ -206,6 +210,11 @@ static const uint8_t hid_report_map[] = {
     0x75, 0x08,       //     Report Size (8 bits)
     0x95, 0x03,       //     Report Count (3)
     0x81, 0x06,       //     Input (Data, Variable, Relative)
+    // AC Pan inherits the signed range and 8-bit size above
+    0x05, 0x0C,       //     Usage Page (Consumer)
+    0x0A, 0x38, 0x02, //     Usage (AC Pan)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x06,       //     Input (Data, Variable, Relative)
     0xC0,             //   End Collection (Physical)
     0xC0,             // End Collection (Application)
 };
@@ -214,7 +223,14 @@ static const uint8_t hid_report_map[] = {
 **Report sizes** (excluding Report ID byte, which BLE handles separately):
 - Keyboard Input: 8 bytes (1 modifier + 1 reserved + 6 keys)
 - Keyboard Output: 1 byte (LED indicators)
-- Mouse Input: 4 bytes (1 buttons + 1 X + 1 Y + 1 wheel)
+- Mouse Input: 5 bytes (buttons, X, Y, wheel, pan)
+
+Both relative scroll axes use the same persisted speed level. Each has
+independent carry, idle and reversal handling. Wheel and pan share the BLE
+rate gate with X/Y. A successful notification consumes up to 12 scroll units
+per axis, with up to 36 banked on each. Allocation and notify failures retain
+the deltas for retry after one interval. A target change clears fractional
+and pending scroll on both axes.
 
 ### BLE HID Client (BT Input)
 
@@ -432,9 +448,10 @@ typedef struct {
 
 typedef struct {
     uint8_t buttons;
-    int8_t x;
-    int8_t y;
-    int8_t wheel;
+    int16_t x;
+    int16_t y;
+    int16_t wheel;
+    int16_t pan;  // positive right
 } hid_mouse_report_t;
 
 typedef struct {

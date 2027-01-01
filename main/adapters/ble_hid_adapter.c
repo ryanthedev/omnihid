@@ -70,6 +70,8 @@ static const uint8_t s_hid_report_map[] = {
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
     0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03,
     0x81, 0x06,
+    /* Consumer AC Pan, one signed relative byte with the same logical range. */
+    0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06,
     0xC0, 0xC0,
 };
 
@@ -302,11 +304,10 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
  * Motion arriving with holes punched in it is what the cursor jumping was.
  *
  * So movement is ACCUMULATED here and flushed at most once per connection
- * interval, combining however many input reports landed in between. Nothing is
- * dropped; it is merged. Two consequences follow:
+ * interval. Each axis has a bounded accumulator.
  *
  *   - The wire format is 8-bit (see s_hid_report_map), so a flush can only
- *     carry +-127 per axis. Whatever exceeds that stays in the accumulator and
+ *     carry +-127 per pointer axis. Whatever exceeds that stays in the accumulator and
  *     goes out on the next interval, which is why fast flicks land over a few
  *     transmissions rather than being truncated.
  *   - Button changes must not wait for the rate gate -- a click delayed by an
@@ -318,34 +319,9 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
 #define MOUSE_WIRE_MAX      127   /* descriptor logical max (0x25 0x7F) */
 #define MOUSE_PEND_MAX      (MOUSE_WIRE_MAX * 4)  /* cap on banked motion */
 
-/*
- * The wheel is paced, not summed. Coalescing is right for the pointer -- two
- * 5-pixel moves and one 10-pixel move put the cursor in the same place -- but
- * a scroll tick is a discrete notch, and hosts apply scroll acceleration to
- * the magnitude of a single event non-linearly. Measured on hardware
- * (2026-08-22): detents arrive every 4-8ms while the link only has a slot
- * every 15ms, so 2-3 ticks were merging into one packet routinely, landing as
- * wheel=-2 and wheel=-3. That is what makes scrolling feel lumpy, and what
- * lets a brief radio stall arrive as a jump.
- *
- * So at most one notch leaves per packet and the rest stays banked. This is
- * lossless -- the remainder goes out on the next interval -- and there is room
- * for it: ~41 ticks/sec generated against ~66 packets/sec at a 15ms interval.
- */
-/*
- * Most scroll one packet may carry. NOT 1: the input is a trackball, not a
- * detented wheel, so it produces more scroll units per second than the link
- * has packets (~165 units/sec of ball rotation against ~66 packets/sec at a
- * 15ms interval). Capping at one unit throttled scrolling to a quarter of the
- * ball's motion and it went weak enough to feel broken.
- *
- * It is capped all the same, and far below the descriptor's 127, because the
- * bug that started this was an UNBOUNDED merge: hosts apply scroll
- * acceleration to a single event's magnitude non-linearly, so a large value
- * does not arrive as "a lot of scroll", it arrives as a page jump. This bound
- * is high enough to carry a fast ball and low enough that no single packet can
- * throw the page to its end.
- */
+/* The ball can report ~165 units/s against ~66 BLE packets/s. Combine
+ * deltas up to 12 units per axis per packet to limit host acceleration.
+ * Each axis has its own bounded backlog and uses the existing rate gate. */
 #define MOUSE_WHEEL_WIRE_MAX  12
 
 /*
@@ -359,17 +335,19 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base,
 #define MOUSE_ITVL_MS_DFLT  15    /* assumed interval until the link reports one */
 #define MOUSE_FAIL_LOG_MS   1000  /* at most one TX-failure warning per this long */
 
-/* 4-byte BLE mouse report -- must match the descriptor byte-for-byte. */
+/* 5-byte BLE mouse report -- must match the descriptor byte-for-byte. */
 typedef struct {
     uint8_t buttons;
     int8_t  x;
     int8_t  y;
     int8_t  wheel;
+    int8_t  pan;
 } __attribute__((packed)) ble_mouse_wire_t;
 
 static int32_t  s_pend_x       = 0;   /* motion accepted but not yet transmitted */
 static int32_t  s_pend_y       = 0;
 static int32_t  s_pend_wheel   = 0;
+static int32_t  s_pend_pan     = 0;
 static uint8_t  s_pend_buttons = 0;
 static uint8_t  s_sent_buttons = 0;   /* button state the peer last saw */
 static uint32_t s_last_tx_ms   = 0;
@@ -412,7 +390,7 @@ static inline int32_t clamp_i32(int32_t v, int32_t lim)
 
 static void mouse_pending_reset(void)
 {
-    s_pend_x = s_pend_y = s_pend_wheel = 0;
+    s_pend_x = s_pend_y = s_pend_wheel = s_pend_pan = 0;
 }
 
 /* A send attempt failed: wait one connection interval before the next one, and
@@ -434,6 +412,30 @@ static void mouse_tx_failed(uint32_t now, const char *what, int rc)
     s_tx_fail_suppressed = 0;
 }
 
+/* Check the final wire value independently of the clamp. A value beyond
+ * the per-packet limit means the pacing invariant has been violated. */
+static void check_wire_scroll(const char *axis, int8_t value, int32_t pending, uint32_t now)
+{
+    if ((value > MOUSE_WHEEL_WIRE_MAX || value < -MOUSE_WHEEL_WIRE_MAX)
+        && diag_enabled()) {
+        ESP_LOGW(TAG, "scroll: merged %s=%d (pend=%ld, %lums since tx, "
+                      "itvl=%ums)",
+                 axis, (int)value, (long)pending,
+                 (unsigned long)(now - s_last_tx_ms),
+                 (unsigned)s_conn_itvl_ms);
+    }
+}
+
+static void check_wire_wheel(int8_t wheel, int32_t pending, uint32_t now)
+{
+    check_wire_scroll("wheel", wheel, pending, now);
+}
+
+static void check_wire_pan(int8_t pan, int32_t pending, uint32_t now)
+{
+    check_wire_scroll("pan", pan, pending, now);
+}
+
 /* Transmit one combined report if the link is ready for another one.
  * force: bypass the rate gate (button change -- must not be delayed).
  * Caller must hold s_mouse_lock. */
@@ -444,7 +446,8 @@ static void mouse_flush_locked(bool force)
     }
 
     bool buttons_changed = (s_pend_buttons != s_sent_buttons);
-    if (s_pend_x == 0 && s_pend_y == 0 && s_pend_wheel == 0 && !buttons_changed) {
+    if (s_pend_x == 0 && s_pend_y == 0 && s_pend_wheel == 0 &&
+        s_pend_pan == 0 && !buttons_changed) {
         return;
     }
 
@@ -463,25 +466,11 @@ static void mouse_flush_locked(bool force)
         .x       = (int8_t)clamp_i32(s_pend_x, MOUSE_WIRE_MAX),
         .y       = (int8_t)clamp_i32(s_pend_y, MOUSE_WIRE_MAX),
         .wheel   = (int8_t)clamp_i32(s_pend_wheel, MOUSE_WHEEL_WIRE_MAX),
+        .pan     = (int8_t)clamp_i32(s_pend_pan, MOUSE_WHEEL_WIRE_MAX),
     };
 
-    /* Never-instrumented path (flagged as the prime suspect in the 2026-07-23
-     * notes and still unmeasured). A scroll tick is a discrete event, but
-     * coalescing SUMS them, so a radio stall makes several ticks leave as one
-     * packet carrying a magnitude. Hosts apply scroll acceleration to that
-     * magnitude non-linearly, so a merged wheel is not "the same scroll,
-     * later" -- it can land as a page jump. Log every merge, with how long the
-     * link went without a slot, before deciding whether to stop doing it. */
-    /* Tripwire: with pacing in place this must never fire. If it does, the
-     * clamp above was bypassed and lumpy scrolling is back. */
-    if ((wire.wheel > MOUSE_WHEEL_WIRE_MAX || wire.wheel < -MOUSE_WHEEL_WIRE_MAX)
-        && diag_enabled()) {
-        ESP_LOGW(TAG, "scroll: merged wheel=%d (pend=%ld, %lums since tx, "
-                      "itvl=%ums)",
-                 (int)wire.wheel, (long)s_pend_wheel,
-                 (unsigned long)(now - s_last_tx_ms),
-                 (unsigned)s_conn_itvl_ms);
-    }
+    check_wire_wheel(wire.wheel, s_pend_wheel, now);
+    check_wire_pan(wire.pan, s_pend_pan, now);
 
     struct os_mbuf *om = ble_hs_mbuf_from_flat(&wire, sizeof(wire));
     if (om == NULL) {
@@ -507,6 +496,7 @@ static void mouse_flush_locked(bool force)
     s_pend_x     -= wire.x;
     s_pend_y     -= wire.y;
     s_pend_wheel -= wire.wheel;
+    s_pend_pan   -= wire.pan;
     s_sent_buttons = wire.buttons;
     /* 0 means "never sent", so nudge it -- otherwise a transmission in the
      * first millisecond after boot would leave the rate gate wide open. */
@@ -547,11 +537,12 @@ static int ble_send_mouse(uint8_t target, const hid_mouse_report_t *report,
     /* A zero report with zero buttons is the bridge releasing the old target
      * on a switch -- it must land as an actual packet, not merge into nothing. */
     bool is_release = (report->x == 0 && report->y == 0 && report->wheel == 0 &&
-                       report->buttons == 0 && s_sent_buttons != 0);
+                       report->pan == 0 && report->buttons == 0 && s_sent_buttons != 0);
 
     s_pend_x       = clamp_i32(s_pend_x + report->x, MOUSE_PEND_MAX);
     s_pend_y       = clamp_i32(s_pend_y + report->y, MOUSE_PEND_MAX);
     s_pend_wheel   = clamp_i32(s_pend_wheel + report->wheel, MOUSE_WHEEL_PEND_MAX);
+    s_pend_pan     = clamp_i32(s_pend_pan + report->pan, MOUSE_WHEEL_PEND_MAX);
     s_pend_buttons = report->buttons;
 
     mouse_flush_locked(is_release);
@@ -942,7 +933,12 @@ static void ble_on_target_switch(uint8_t old_target, uint8_t new_target, void *c
 {
     (void)old_target;
     (void)ctx;
+    /* Even a quick switch back can cancel the worker's stack restart.
+     * Discard old scroll at the request boundary as well as on teardown. */
+    xSemaphoreTake(s_mouse_lock, portMAX_DELAY);
     s_pending_slot = new_target;
+    s_pend_wheel = s_pend_pan = 0;
+    xSemaphoreGive(s_mouse_lock);
     xTaskNotifyGive(s_switch_task);
 }
 

@@ -2,6 +2,7 @@
 #ifndef MOCK_BLE_HS_H
 #define MOCK_BLE_HS_H
 #include <stdint.h>
+#include <string.h>
 
 /* os_mbuf type needed by multiple NimBLE headers */
 struct os_mbuf {
@@ -15,10 +16,10 @@ struct os_mbuf {
 #define BLE_HS_ETIMEOUT          13
 
 /* ble_uuid types */
-typedef struct { uint8_t type; } ble_uuid_t;
+typedef struct { uint16_t value; } ble_uuid_t;
 typedef struct { ble_uuid_t u; uint16_t value; } ble_uuid16_t;
-#define BLE_UUID16_INIT(val) { .u = {0}, .value = (val) }
-static inline uint16_t ble_uuid_u16(const ble_uuid_t *uuid) { (void)uuid; return 0; }
+#define BLE_UUID16_INIT(val) { .u = {val}, .value = (val) }
+static inline uint16_t ble_uuid_u16(const ble_uuid_t *uuid) { return uuid->value; }
 
 /* ble_hs_cfg */
 struct ble_gatt_register_ctxt;
@@ -44,15 +45,19 @@ extern struct ble_hs_cfg_t ble_hs_cfg;
 struct os_mbuf *ble_hs_mbuf_from_flat(const void *buf, uint16_t len);
 static inline int ble_hs_mbuf_to_flat(struct os_mbuf *om, void *dst,
                                        uint16_t max_len, uint16_t *out_len) {
-    (void)om; (void)dst; (void)max_len; (void)out_len; return 0;
+    if (om->om_len > max_len) return -1;
+    memcpy(dst, om->data, om->om_len);
+    if (out_len) *out_len = om->om_len;
+    return 0;
 }
 
 /* os_mbuf_free_chain -- declared here, defined in test file as mock */
 int os_mbuf_free_chain(struct os_mbuf *om);
 
-/* ble_att stubs */
+static struct os_mbuf *mock_reference;
+static int mock_read_rc;
 static inline int ble_att_svr_read_local(uint16_t handle, struct os_mbuf **om) {
-    (void)handle; (void)om; return -1;
+    (void)handle; *om = mock_reference; return mock_read_rc;
 }
 
 #define BLE_HS_ENOTCONN 7

@@ -33,10 +33,11 @@ typedef struct {
     int report_maps_len;
 } esp_hid_device_config_t;
 
+static int mock_hid_rc;
 static inline esp_err_t esp_hidd_dev_init(esp_hid_device_config_t *cfg, int transport,
                                            void (*cb)(void *, esp_event_base_t, int32_t, void *),
                                            esp_hidd_dev_t **dev) {
-    (void)cfg; (void)transport; (void)cb; (void)dev; return ESP_OK;
+    (void)cfg; (void)transport; (void)cb; (void)dev; return mock_hid_rc;
 }
 esp_err_t esp_hidd_dev_deinit(esp_hidd_dev_t *dev);
 #endif

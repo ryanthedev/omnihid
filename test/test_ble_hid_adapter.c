@@ -14,7 +14,26 @@
 /* Guard out the real nvs_bond_manager.h -- we provide inline stubs below */
 #define NVS_BOND_MANAGER_H
 
+#include <stdbool.h>
 #include "esp_err.h"
+#include <setjmp.h>
+static jmp_buf fatal_exit;
+static esp_err_t fatal_error;
+#undef ESP_ERROR_CHECK
+#define ESP_ERROR_CHECK(expr) check_init(expr)
+static void check_init(esp_err_t err)
+{
+    if (err != ESP_OK) {
+        fatal_error = err;
+        longjmp(fatal_exit, 1);
+    }
+}
+
+static int resource, fail_resource;
+static int timer_start_rc, timer_stop_rc, unregister_rc, deinit_rc, bt_deinit_rc;
+static int bt_enable_rc, init_rc, persist_rc, restore_rc;
+static bool skip_ready, skip_disconnect, lock_timeout;
+static void (*after_take)(void);
 #include "host/ble_hs.h"
 #include <stdint.h>
 #include <stdbool.h>
@@ -53,13 +72,13 @@ static inline esp_err_t nvs_bond_manager_set_active_slot(uint8_t slot)
 {
     persisted = slot;
     record("persist ");
-    return ESP_OK;
+    return persist_rc;
 }
 esp_err_t nvs_bond_manager_restore_bonds(uint8_t slot)
 {
     restored = slot;
     record("restore ");
-    return ESP_OK;
+    return restore_rc;
 }
 esp_err_t nvs_bond_manager_set_slot_mac(uint8_t slot)
 {
@@ -100,7 +119,7 @@ struct os_mbuf *ble_hs_mbuf_from_flat(const void *buf, uint16_t len)
     return mock_mbuf_from_flat_return;
 }
 
-/* Byte 3 of the 4-byte report (buttons, x, y, wheel). */
+/* Byte 3 of the 5-byte report (buttons, x, y, wheel, pan). */
 static int8_t sent_wheel(void) { return (int8_t)mock_last_flat[3]; }
 
 /* Mock state for ble_gatts_notify_custom */
@@ -141,6 +160,7 @@ esp_err_t esp_timer_create(const esp_timer_create_args_t *args,
                            esp_timer_handle_t *out_handle)
 {
     (void)args;
+    if (++resource == fail_resource) return ESP_ERR_NO_MEM;
     *out_handle = (esp_timer_handle_t)1;
     return ESP_OK;
 }
@@ -148,7 +168,7 @@ esp_err_t esp_timer_start_periodic(esp_timer_handle_t timer, uint64_t period_us)
 {
     record("timer-start");
     (void)timer; (void)period_us;
-    return ESP_OK;
+    return timer_start_rc;
 }
 
 /* Mutex mock -- tests are single-threaded; track depth to prove take/give pair. */
@@ -156,22 +176,24 @@ static mock_mutex_t mutexes[4];
 static int mutex_count;
 #define mock_lock_depth mutexes[0].depth
 #define mock_lock_max_depth mutexes[0].max_depth
-SemaphoreHandle_t xSemaphoreCreateMutex(void) { return &mutexes[mutex_count++]; }
+SemaphoreHandle_t xSemaphoreCreateMutex(void) { return ++resource == fail_resource ? NULL : &mutexes[mutex_count++]; }
 static bool signals[3];
 static int binary_count;
 static void during_wait(void);
-SemaphoreHandle_t xSemaphoreCreateBinary(void) { return &signals[binary_count++]; }
+SemaphoreHandle_t xSemaphoreCreateBinary(void) { return ++resource == fail_resource ? NULL : &signals[binary_count++]; }
 int xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
 {
     for (int i = 0; i < binary_count; ++i) {
         if (sem == &signals[i]) {
-            if (ticks == 150) during_wait();
+            if (ticks == 150 && !skip_disconnect) during_wait();
             bool signalled = signals[i];
             if (ticks == 150) disc_signalled = signalled;
             signals[i] = false;
             return signalled;
         }
     }
+    if (lock_timeout) return pdFALSE;
+    if (after_take) after_take();
     return mock_mutex_take(sem);
 }
 int xSemaphoreGive(SemaphoreHandle_t sem) {
@@ -188,7 +210,9 @@ int xSemaphoreGive(SemaphoreHandle_t sem) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wunused-variable"
+#include "checked_format.h"
 #include "adapters/ble_hid_adapter.c"
+#undef snprintf
 #pragma GCC diagnostic pop
 
 static void (*host_fn)(void *);
@@ -201,6 +225,7 @@ BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name,
                                    TaskHandle_t *out, int core)
 {
     (void)core; (void)name; (void)stack; (void)arg; (void)priority;
+    if (++resource == fail_resource) return pdFALSE;
     worker_fn = fn;
     *out = &worker_fn;
     return pdPASS;
@@ -218,13 +243,13 @@ esp_err_t esp_timer_stop(esp_timer_handle_t timer)
 {
     (void)timer;
     record("timer-stop ");
-    return ESP_OK;
+    return timer_stop_rc;
 }
 int ble_gap_event_listener_unregister(struct ble_gap_event_listener *l)
 {
     (void)l;
     record("unregister ");
-    return 0;
+    return unregister_rc;
 }
 esp_err_t esp_hidd_dev_deinit(esp_hidd_dev_t *dev)
 {
@@ -240,9 +265,9 @@ int nimble_port_stop(void)
     return 0;
 }
 void nimble_port_freertos_deinit(void) { record("delete "); }
-esp_err_t esp_nimble_deinit(void) { record("deinit "); return ESP_OK; }
+esp_err_t esp_nimble_deinit(void) { record("deinit "); return deinit_rc; }
 esp_err_t esp_bt_controller_disable(void) { record("bt-off "); return fail_bt_off ? ESP_FAIL : ESP_OK; }
-esp_err_t esp_bt_controller_deinit(void) { record("bt-deinit "); return ESP_OK; }
+esp_err_t esp_bt_controller_deinit(void) { record("bt-deinit "); return bt_deinit_rc; }
 esp_err_t esp_bt_controller_init(esp_bt_controller_config_t *cfg)
 {
     (void)cfg;
@@ -253,9 +278,9 @@ esp_err_t esp_bt_controller_enable(int mode)
 {
     (void)mode;
     record("bt-on ");
-    return ESP_OK;
+    return bt_enable_rc;
 }
-esp_err_t esp_nimble_init(void) { record("init "); return ESP_OK; }
+esp_err_t esp_nimble_init(void) { record("init "); return init_rc; }
 
 /* Records whether the mouse lock existed when the host task was started --
  * GAP events take it from the first moment NimBLE runs. */
@@ -265,7 +290,7 @@ esp_err_t esp_nimble_enable(void (*fn)(void *))
     record("enable ");
     if (fail_enable) return ESP_FAIL;
     host_fn = fn;
-    hidd_event_callback(NULL, NULL, ESP_HIDD_START_EVENT, NULL);
+    if (!skip_ready) hidd_event_callback(NULL, NULL, ESP_HIDD_START_EVENT, NULL);
     mock_lock_at_enable = (s_mouse_lock != NULL);
     return ESP_OK;
 }
@@ -277,6 +302,16 @@ esp_err_t esp_nimble_enable(void (*fn)(void *))
 
 void setUp(void)
 {
+    resource = fail_resource = fatal_error = 0;
+    timer_start_rc = timer_stop_rc = unregister_rc = deinit_rc = bt_deinit_rc = 0;
+    bt_enable_rc = init_rc = persist_rc = restore_rc = 0;
+    skip_ready = skip_disconnect = lock_timeout = false;
+    after_take = mock_after_log = NULL;
+    mock_adv_stop_rc = mock_terminate_rc = mock_register_rc = mock_hid_rc = 0;
+    mock_pnp_rc = mock_name_rc = mock_appearance_rc = mock_read_rc = 0;
+    mock_reference = NULL;
+    s_hidd_register_cb = NULL;
+    s_pending_rpt_val_handle = 0;
     binary_count = notifications = restarts = 0;
     memset(signals, 0, sizeof(signals));
     fail_stop = fail_enable = host_timeout = switch_again = disc_signalled = false;
@@ -305,7 +340,7 @@ void setUp(void)
     s_mouse_val_handle = 0;
 
     /* Mouse accumulator + rate gate */
-    s_pend_x = s_pend_y = s_pend_wheel = 0;
+    s_pend_x = s_pend_y = s_pend_wheel = s_pend_pan = 0;
     s_pend_buttons = 0;
     s_sent_buttons = 0;
     s_last_tx_ms   = 0;
@@ -561,11 +596,11 @@ static int send_wheel(int8_t w)
     return ble_send_mouse(0, &report, NULL);
 }
 
-/* The descriptor declares 4 bytes (buttons + 3 signed axes). If this struct
+/* The descriptor declares 5 bytes (buttons + 4 signed axes). If this struct
  * ever grows, the peer parses garbage. */
-void test_mouse_wire_report_is_4_bytes(void)
+void test_mouse_wire_report_is_5_bytes(void)
 {
-    TEST_ASSERT_EQUAL(4, sizeof(ble_mouse_wire_t));
+    TEST_ASSERT_EQUAL(5, sizeof(ble_mouse_wire_t));
 }
 
 void test_send_mouse_first_move_transmits(void)
@@ -1563,9 +1598,542 @@ static void test_ready_subscription(void)
     ble_hid_adapter_set_ready_cb(NULL, NULL);
 }
 
+static void count_registration(struct ble_gatt_register_ctxt *ctxt, void *arg)
+{
+    (void)ctxt;
+    unsigned *calls = arg;
+    (*calls)++;
+}
+
+static void test_registration_filters_report_references(void)
+{
+    unsigned calls = 0;
+    ble_uuid_t uuid = {0};
+    struct ble_gatt_chr_def chr = { .uuid = &uuid };
+    struct ble_gatt_dsc_def dsc = { .uuid = &uuid };
+    struct ble_gatt_register_ctxt ctx = { .chr = { &chr, 10 }, .dsc = { &dsc, 15 } };
+    our_gatts_register_cb(&ctx, NULL);
+    s_hidd_register_cb = count_registration;
+    ctx.op = BLE_GATT_REGISTER_OP_CHR;
+    our_gatts_register_cb(&ctx, &calls);
+    ctx.op = BLE_GATT_REGISTER_OP_DSC;
+    our_gatts_register_cb(&ctx, &calls);
+    uuid.value = 0x2908;
+    our_gatts_register_cb(&ctx, &calls);
+    TEST_ASSERT_EQUAL(3, calls);
+    TEST_ASSERT_EQUAL(0, s_pending_rpt_val_handle);
+    const uint8_t refs[][2] = { {1,2}, {3,1}, {1,1}, {2,1}, {1,1}, {2,1} };
+    for (unsigned i = 0; i < sizeof(refs) / sizeof(refs[0]); i++) {
+        ctx.op = BLE_GATT_REGISTER_OP_CHR;
+        ctx.chr.val_handle = 10 + i;
+        uuid.value = 0x2a4d;
+        our_gatts_register_cb(&ctx, &calls);
+        ctx.op = BLE_GATT_REGISTER_OP_DSC;
+        uuid.value = 0x2908;
+        if (!i) {
+            mock_read_rc = ESP_FAIL;
+            our_gatts_register_cb(&ctx, &calls);
+            mock_read_rc = 0;
+            our_gatts_register_cb(&ctx, &calls);
+            TEST_ASSERT_EQUAL(0, mock_mbuf_free_chain_calls);
+        }
+        mock_reference = &mock_mbuf_storage;
+        mock_reference->om_len = 2;
+        memcpy(mock_reference->data, refs[i], 2);
+        our_gatts_register_cb(&ctx, &calls);
+        TEST_ASSERT_EQUAL(0, s_pending_rpt_val_handle);
+    }
+    TEST_ASSERT_EQUAL(6, mock_mbuf_free_chain_calls);
+    TEST_ASSERT_EQUAL(12, s_kb_val_handle);
+    TEST_ASSERT_EQUAL(13, s_mouse_val_handle);
+    s_hidd_register_cb = NULL;
+}
+
+static void test_resource_creation_failures_stop_before_ble(void)
+{
+    for (int n = 1; n <= 9; n++) {
+        setUp();
+        fail_resource = n;
+        if (setjmp(fatal_exit) == 0) {
+            ble_hid_adapter_create(0);
+            TEST_FAIL_MESSAGE("failed allocation did not stop startup");
+        }
+        TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, fatal_error);
+        TEST_ASSERT_EQUAL(0, mock_adv_start_calls);
+    }
+}
+
+static void test_startup_failures_request_restart(void)
+{
+    int *failures[] = { &bt_enable_rc, &init_rc, &mock_name_rc, &mock_appearance_rc,
+                        &mock_hid_rc, &mock_pnp_rc, &mock_register_rc, &timer_start_rc };
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        setUp();
+        *failures[i] = ESP_FAIL;
+        ble_hid_adapter_create(0);
+        TEST_ASSERT_EQUAL(1, restarts);
+        tearDown();
+    }
+    setUp();
+    skip_ready = true;
+    ble_hid_adapter_create(0);
+    TEST_ASSERT_EQUAL(1, restarts);
+    TEST_ASSERT_EQUAL(0, mock_adv_start_calls);
+}
+
+static void test_switch_step_failures_request_restart(void)
+{
+    int *failures[] = { &timer_stop_rc, &mock_adv_stop_rc, &mock_terminate_rc,
+                        &persist_rc, &unregister_rc, &deinit_rc, &bt_deinit_rc, &restore_rc };
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        setUp();
+        boot_for_switch();
+        set_connected();
+        *failures[i] = ESP_FAIL;
+        run_switch();
+        TEST_ASSERT_EQUAL(1, restarts);
+        TEST_ASSERT_EQUAL(0, mock_adv_start_calls);
+        tearDown();
+    }
+}
+
+static void test_already_stopped_and_disconnect_timeout_are_tolerated(void)
+{
+    for (int i = 0; i < 2; i++) {
+        setUp();
+        boot_for_switch();
+        set_connected();
+        mock_terminate_rc = i ? BLE_HS_ENOTCONN : BLE_HS_EALREADY;
+        timer_stop_rc = ESP_ERR_INVALID_STATE;
+        mock_adv_stop_rc = BLE_HS_EALREADY;
+        skip_disconnect = true;
+        run_switch();
+        TEST_ASSERT_EQUAL(0, restarts);
+        TEST_ASSERT_EQUAL(1, s_active_slot);
+        TEST_ASSERT_EQUAL(1, mock_adv_start_calls);
+        tearDown();
+    }
+}
+
+static void test_hidd_events_and_restart_advertising(void)
+{
+    esp_hidd_event_data_t param = {0};
+    for (int id = ESP_HIDD_CONNECT_EVENT; id <= ESP_HIDD_STOP_EVENT + 1; id++)
+        hidd_event_callback(NULL, NULL, id, &param);
+    param.protocol_mode.protocol_mode = 1;
+    hidd_event_callback(NULL, NULL, ESP_HIDD_PROTOCOL_MODE_EVENT, &param);
+    TEST_ASSERT_NOT_NULL(strstr(mock_last_log, "REPORT"));
+    mock_adv_rc = BLE_HS_EALREADY;
+    hidd_event_callback(NULL, NULL, ESP_HIDD_START_EVENT, &param);
+    TEST_ASSERT_EQUAL(1, mock_adv_start_calls);
+    s_switching = true;
+    hidd_event_callback(NULL, NULL, ESP_HIDD_START_EVENT, &param);
+    TEST_ASSERT_EQUAL(1, mock_adv_start_calls);
+}
+
+static void test_gap_failures_and_stale_events_preserve_current_link(void)
+{
+    struct ble_gap_event e = { .type = BLE_GAP_EVENT_CONNECT };
+    e.connect.status = 1;
+    our_gap_event(&e, NULL);
+    TEST_ASSERT_EQUAL(1, mock_adv_start_calls);
+    set_connected();
+    connect_event(77);
+    TEST_ASSERT_EQUAL(1, mock_terminate_calls);
+    mock_conn_find_rc = ESP_FAIL;
+    connect_event(77);
+    gap_event(BLE_GAP_EVENT_CONN_UPDATE);
+    mock_conn_find_rc = 0;
+    gap_event(BLE_GAP_EVENT_CONN_UPDATE);
+    gap_event(BLE_GAP_EVENT_NOTIFY_TX);
+    e.type = BLE_GAP_EVENT_DISCONNECT;
+    e.disconnect.conn.conn_handle = 77;
+    our_gap_event(&e, NULL);
+    TEST_ASSERT_EQUAL(42, s_conn_handle);
+    TEST_ASSERT_EQUAL(2, mock_adv_start_calls);
+    e.type = BLE_GAP_EVENT_PASSKEY_ACTION;
+    TEST_ASSERT_EQUAL(0, conn_gap_event(&e, NULL));
+    e.type = BLE_GAP_EVENT_REPEAT_PAIRING;
+    mock_conn_find_rc = ESP_FAIL;
+    TEST_ASSERT_EQUAL(BLE_GAP_REPEAT_PAIRING_IGNORE, conn_gap_event(&e, NULL));
+    s_switching = true;
+    TEST_ASSERT_EQUAL(BLE_GAP_REPEAT_PAIRING_IGNORE, conn_gap_event(&e, NULL));
+    TEST_ASSERT_EQUAL(0, mock_delete_peer_calls);
+}
+
+static void begin_switch_during_lock(void)
+{
+    s_switching = true;
+    after_take = NULL;
+}
+
+static void test_lock_contention_and_quiescence_drop_input(void)
+{
+    set_connected();
+    ble_hid_adapter_log_diag();
+    TEST_ASSERT_NOT_NULL(strstr(mock_last_log, "conn_handle=42"));
+    lock_timeout = true;
+    ble_hid_adapter_log_diag();
+    mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL(1, mock_loge_calls);
+    lock_timeout = false;
+    s_mouse_lock = NULL;
+    mouse_flush_timer_cb(NULL);
+    send_move(1, 0);
+    s_mouse_lock = &mutexes[0];
+    s_pending_slot = 1;
+    mouse_flush_timer_cb(NULL);
+    send_move(1, 0);
+    hid_keyboard_report_t kb = {0};
+    ble_send_keyboard(0, &kb, NULL);
+    s_pending_slot = 0;
+    after_take = begin_switch_during_lock;
+    mouse_flush_timer_cb(NULL);
+    s_switching = false;
+    after_take = begin_switch_during_lock;
+    send_move(1, 0);
+    s_switching = false;
+    after_take = begin_switch_during_lock;
+    ble_send_keyboard(0, &kb, NULL);
+    TEST_ASSERT_EQUAL(0, mock_mbuf_from_flat_calls);
+    TEST_ASSERT_EQUAL(0, s_pend_x);
+}
+
+static void test_timer_without_link_and_zero_button_release(void)
+{
+    mouse_flush_timer_cb(NULL);
+    s_conn_handle = 42;
+    mouse_flush_timer_cb(NULL);
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+    hid_mouse_report_t m = { .buttons = 1 };
+    ble_send_mouse(0, &m, NULL);
+    TEST_ASSERT_EQUAL(1, mock_last_flat[0]);
+    m.buttons = 0;
+    ble_send_mouse(0, &m, NULL);
+    TEST_ASSERT_EQUAL(2, mock_notify_custom_calls);
+    TEST_ASSERT_EQUAL(0, mock_last_flat[0]);
+}
+
+static void test_forget_disconnected_skips_termination(void)
+{
+    ble_hid_adapter_forget_current_target();
+    TEST_ASSERT_EQUAL(0, mock_terminate_calls);
+    TEST_ASSERT_EQUAL(1, restarts);
+}
+
+static void test_y_only_then_idle_is_not_a_release(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+    send_move(0, -4);
+    TEST_ASSERT_EQUAL(252, mock_last_flat[2]);
+    send_move(0, 0);
+    TEST_ASSERT_EQUAL(1, mock_notify_custom_calls);
+}
+
+static void switch_during_gap_log(void)
+{
+    s_switching = true;
+    mock_after_log = NULL;
+}
+
+static void test_switch_after_gap_entry_blocks_side_effects(void)
+{
+    struct ble_gap_event event = { .type = BLE_GAP_EVENT_ADV_COMPLETE };
+    mock_after_log = switch_during_gap_log;
+    conn_gap_event(&event, NULL);
+    TEST_ASSERT_EQUAL(0, mock_adv_start_calls);
+    s_switching = false;
+    mock_conn_find_rc = ESP_FAIL;
+    mock_after_log = switch_during_gap_log;
+    connect_event(4);
+    TEST_ASSERT_EQUAL(0, mock_adv_start_calls);
+    s_switching = false;
+    mock_after_log = switch_during_gap_log;
+    gap_event(BLE_GAP_EVENT_ENC_CHANGE);
+    TEST_ASSERT_EQUAL(0, save_bonds_calls);
+    s_switching = false;
+    unsigned calls = 0;
+    s_active_slot = 2;
+    set_connected();
+    event = (struct ble_gap_event){ .type = BLE_GAP_EVENT_SUBSCRIBE };
+    event.subscribe.attr_handle = 99;
+    our_gap_event(&event, NULL);
+    TEST_ASSERT_NOT_NULL(strstr(mock_last_log, "GAP SUBSCRIBE"));
+    ble_hid_adapter_set_ready_cb(record_ready, &calls);
+    event.subscribe.attr_handle = s_kb_val_handle;
+    event.subscribe.cur_notify = event.subscribe.prev_notify = 1;
+    our_gap_event(&event, NULL);
+    event.subscribe.prev_notify = 0;
+    mock_after_log = switch_during_gap_log;
+    our_gap_event(&event, NULL);
+    ble_hid_adapter_set_ready_cb(NULL, NULL);
+    TEST_ASSERT_EQUAL(0, calls);
+}
+
+static void test_wheel_tripwire_only_logs_out_of_bounds_with_diagnostics(void)
+{
+    diag_init(NULL, NULL);
+    check_wire_wheel(13, 30, 40);
+    TEST_ASSERT_EQUAL(0, mock_logw_calls);
+    diag_set(true);
+    check_wire_wheel(12, 30, 40);
+    check_wire_wheel(-12, -30, 40);
+    TEST_ASSERT_EQUAL(0, mock_logw_calls);
+    check_wire_wheel(13, 30, 40);
+    TEST_ASSERT_NOT_NULL(strstr(mock_last_log, "wheel=13"));
+    check_wire_wheel(-13, -30, 40);
+    TEST_ASSERT_NOT_NULL(strstr(mock_last_log, "wheel=-13"));
+    TEST_ASSERT_EQUAL(2, mock_logw_calls);
+    diag_set(false);
+}
+
+static void test_mouse_map_ends_with_relative_consumer_ac_pan(void)
+{
+    unsigned id = 0, page = 0, usage = 0, size = 0, count = 0, bits = 0;
+    unsigned depth = 0, physical = 0, pan_fields = 0;
+    int min = 0, max = 0;
+    for (size_t pos = 0; pos < sizeof(s_hid_report_map); ) {
+        uint8_t item = s_hid_report_map[pos++];
+        TEST_ASSERT_NOT_EQUAL(0xfe, item);
+        unsigned len = item & 3;
+        if (len == 3) len = 4;
+        TEST_ASSERT_TRUE(pos + len <= sizeof(s_hid_report_map));
+        uint32_t value = 0;
+        for (unsigned i = 0; i < len; i++)
+            value |= (uint32_t)s_hid_report_map[pos++] << (8 * i);
+        switch (item & 0xfc) {
+        case 0x04: page = value; break;
+        case 0x08: usage = value; break;
+        case 0x14: min = (int8_t)value; break;
+        case 0x24: max = (int8_t)value; break;
+        case 0x74: size = value; break;
+        case 0x84: id = value; break;
+        case 0x94: count = value; break;
+        case 0xa0:
+            depth++;
+            if (id == 2 && value == 0) physical = depth;
+            usage = 0;
+            break;
+        case 0xc0:
+            if (depth == physical) physical = 0;
+            TEST_ASSERT_TRUE(depth > 0);
+            depth--;
+            break;
+        case 0x80:
+            if (id == 2) {
+                TEST_ASSERT_EQUAL(0, pan_fields);
+                if (page == 0x0c && usage == 0x238) {
+                    TEST_ASSERT_EQUAL(32, bits);
+                    TEST_ASSERT_EQUAL(2, depth);
+                    TEST_ASSERT_EQUAL(physical, depth);
+                    TEST_ASSERT_EQUAL(8, size);
+                    TEST_ASSERT_EQUAL(1, count);
+                    TEST_ASSERT_EQUAL(-127, min);
+                    TEST_ASSERT_EQUAL(127, max);
+                    TEST_ASSERT_EQUAL(6, value);
+                    pan_fields++;
+                }
+                bits += size * count;
+            }
+            usage = 0;
+            break;
+        }
+    }
+    TEST_ASSERT_EQUAL(0, depth);
+    TEST_ASSERT_EQUAL(40, bits);
+    TEST_ASSERT_EQUAL(1, pan_fields);
+    TEST_ASSERT_EQUAL(sizeof(ble_mouse_wire_t) * 8, bits);
+}
+
+static void scroll_link(void)
+{
+    set_connected();
+    mock_mbuf_from_flat_return = &mock_mbuf_storage;
+    advance_ms(100);
+}
+
+static void scroll_input(uint8_t buttons, int16_t wheel, int16_t pan)
+{
+    hid_mouse_report_t m = { .buttons = buttons, .wheel = wheel, .pan = pan };
+    ble_send_mouse(0, &m, NULL);
+}
+
+static void expect_mouse_bytes(int calls, int buttons, int x, int y, int wheel, int pan)
+{
+    const uint8_t expected[] = { (uint8_t)buttons, (uint8_t)x, (uint8_t)y,
+                                 (uint8_t)wheel, (uint8_t)pan };
+    TEST_ASSERT_EQUAL(calls, mock_mbuf_from_flat_calls);
+    TEST_ASSERT_EQUAL(sizeof(expected), mock_last_flat_len);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, mock_last_flat, sizeof(expected));
+}
+
+static void test_wire_pan_diagonal_coalescing_and_pointer(void)
+{
+    scroll_link();
+    scroll_input(0, 0, 1);
+    expect_mouse_bytes(1, 0, 0, 0, 0, 1);
+    advance_ms(15);
+    scroll_input(0, 0, -1);
+    expect_mouse_bytes(2, 0, 0, 0, 0, -1);
+    advance_ms(1);
+    scroll_input(0, 1, 1);
+    send_move(4, -5);
+    scroll_input(0, 2, 3);
+    advance_ms(13);
+    mouse_flush_timer_cb(NULL);
+    TEST_ASSERT_EQUAL(2, mock_mbuf_from_flat_calls);
+    advance_ms(1);
+    mouse_flush_timer_cb(NULL);
+    expect_mouse_bytes(3, 0, 4, -5, 3, 4);
+}
+
+static void test_pan_bank_caps_both_signs_independently(void)
+{
+    scroll_link();
+    int calls = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        advance_ms(15);
+        scroll_input(0, -sign, sign * 1000);
+        expect_mouse_bytes(++calls, 0, 0, 0, -sign, sign * 12);
+        for (int i = 0; i < 2; i++) {
+            advance_ms(15);
+            mouse_flush_timer_cb(NULL);
+            expect_mouse_bytes(++calls, 0, 0, 0, 0, sign * 12);
+        }
+        advance_ms(15);
+        mouse_flush_timer_cb(NULL);
+        TEST_ASSERT_EQUAL(calls, mock_mbuf_from_flat_calls);
+        scroll_input(0, sign * 1000, -sign * 14);
+        expect_mouse_bytes(++calls, 0, 0, 0, sign * 12, -sign * 12);
+        advance_ms(15);
+        mouse_flush_timer_cb(NULL);
+        expect_mouse_bytes(++calls, 0, 0, 0, sign * 12, -sign * 2);
+        advance_ms(15);
+        mouse_flush_timer_cb(NULL);
+        expect_mouse_bytes(++calls, 0, 0, 0, sign * 12, 0);
+    }
+}
+
+static void test_failed_scroll_retries_both_axes_once_with_buttons(void)
+{
+    for (int notify = 0; notify < 2; notify++) {
+        setUp();
+        scroll_link();
+        if (notify) mock_notify_custom_return = BLE_HS_EBUSY;
+        else mock_mbuf_from_flat_return = NULL;
+        scroll_input(0, -15, 17);
+        expect_mouse_bytes(1, 0, 0, 0, -12, 12);
+        TEST_ASSERT_EQUAL(-15, s_pend_wheel);
+        TEST_ASSERT_EQUAL(17, s_pend_pan);
+        mock_mbuf_from_flat_return = &mock_mbuf_storage;
+        mock_notify_custom_return = 0;
+        advance_ms(14);
+        scroll_input(1, 0, 0);
+        mouse_flush_timer_cb(NULL);
+        TEST_ASSERT_EQUAL(1, mock_mbuf_from_flat_calls);
+        advance_ms(1);
+        mouse_flush_timer_cb(NULL);
+        expect_mouse_bytes(2, 1, 0, 0, -12, 12);
+        advance_ms(15);
+        mouse_flush_timer_cb(NULL);
+        expect_mouse_bytes(3, 1, 0, 0, -3, 5);
+        advance_ms(15);
+        mouse_flush_timer_cb(NULL);
+        TEST_ASSERT_EQUAL(3, mock_mbuf_from_flat_calls);
+        TEST_ASSERT_EQUAL(2 + notify, mock_notify_custom_calls);
+        tearDown();
+    }
+}
+
+static void test_button_edges_during_pan_and_release_backoff(void)
+{
+    scroll_link();
+    scroll_input(0, 0, 1);
+    scroll_input(1, 0, 2);
+    expect_mouse_bytes(2, 1, 0, 0, 0, 2);
+    scroll_input(0, 0, -1);
+    expect_mouse_bytes(3, 0, 0, 0, 0, -1);
+    scroll_input(1, 0, 3);
+    scroll_input(0, 0, 0);
+    expect_mouse_bytes(5, 0, 0, 0, 0, 0);
+    scroll_input(1, 0, 1);
+    advance_ms(15);
+    mock_notify_custom_return = BLE_HS_EBUSY;
+    scroll_input(1, 2, 4);
+    mock_notify_custom_return = 0;
+    advance_ms(14);
+    scroll_input(0, 0, 0);
+    TEST_ASSERT_EQUAL(7, mock_mbuf_from_flat_calls);
+    advance_ms(1);
+    mouse_flush_timer_cb(NULL);
+    expect_mouse_bytes(8, 0, 0, 0, 2, 4);
+}
+
+static void test_scroll_link_lifetime(void)
+{
+    boot_for_switch();
+    scroll_input(0, 1, 1);
+    TEST_ASSERT_EQUAL(0, s_pend_pan);
+    scroll_link();
+    scroll_input(0, 20, 20);
+    TEST_ASSERT_EQUAL(8, s_pend_pan);
+    gap_event(BLE_GAP_EVENT_DISCONNECT);
+    TEST_ASSERT_EQUAL(0, s_pend_pan);
+    TEST_ASSERT_EQUAL(0, s_pend_wheel);
+    s_pend_pan = -4;
+    connect_event(42);
+    TEST_ASSERT_EQUAL(0, s_pend_pan);
+    advance_ms(15);
+    scroll_input(0, 20, -20);
+    TEST_ASSERT_EQUAL(-8, s_pend_pan);
+    ble_on_target_switch(0, 1, NULL);
+    TEST_ASSERT_EQUAL(0, s_pend_pan);
+    TEST_ASSERT_EQUAL(0, s_pend_wheel);
+    scroll_input(0, 7, 8);
+    TEST_ASSERT_EQUAL(0, s_pend_pan);
+    s_switching = true;
+    scroll_input(0, 6, 7);
+    TEST_ASSERT_EQUAL(0, s_pend_pan);
+    TEST_ASSERT_EQUAL(2, mock_mbuf_from_flat_calls);
+    s_pend_pan = 5;
+    TEST_ASSERT_TRUE(ble_stack_stop());
+    TEST_ASSERT_EQUAL(0, s_pend_pan);
+}
+
+static void test_pan_tripwire_names_axis(void)
+{
+    diag_init(NULL, NULL);
+    diag_set(true);
+    check_wire_pan(-13, -24, 40);
+    TEST_ASSERT_NOT_NULL(strstr(mock_last_log, "pan=-13"));
+    diag_set(false);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_wire_pan_diagonal_coalescing_and_pointer);
+    RUN_TEST(test_pan_bank_caps_both_signs_independently);
+    RUN_TEST(test_failed_scroll_retries_both_axes_once_with_buttons);
+    RUN_TEST(test_button_edges_during_pan_and_release_backoff);
+    RUN_TEST(test_scroll_link_lifetime);
+    RUN_TEST(test_pan_tripwire_names_axis);
+    RUN_TEST(test_mouse_map_ends_with_relative_consumer_ac_pan);
+    RUN_TEST(test_wheel_tripwire_only_logs_out_of_bounds_with_diagnostics);
+    RUN_TEST(test_y_only_then_idle_is_not_a_release);
+    RUN_TEST(test_switch_after_gap_entry_blocks_side_effects);
+    RUN_TEST(test_registration_filters_report_references);
+    RUN_TEST(test_resource_creation_failures_stop_before_ble);
+    RUN_TEST(test_startup_failures_request_restart);
+    RUN_TEST(test_switch_step_failures_request_restart);
+    RUN_TEST(test_already_stopped_and_disconnect_timeout_are_tolerated);
+    RUN_TEST(test_hidd_events_and_restart_advertising);
+    RUN_TEST(test_gap_failures_and_stale_events_preserve_current_link);
+    RUN_TEST(test_lock_contention_and_quiescence_drop_input);
+    RUN_TEST(test_timer_without_link_and_zero_button_release);
+    RUN_TEST(test_forget_disconnected_skips_termination);
     RUN_TEST(test_ready_subscription);
 
     /* Keyboard send paths */
@@ -1581,7 +2149,7 @@ int main(void)
     /* Mouse send paths */
     RUN_TEST(test_send_mouse_not_connected_returns_0);
     RUN_TEST(test_send_mouse_no_val_handle_returns_0);
-    RUN_TEST(test_mouse_wire_report_is_4_bytes);
+    RUN_TEST(test_mouse_wire_report_is_5_bytes);
     RUN_TEST(test_send_mouse_first_move_transmits);
     RUN_TEST(test_send_mouse_within_interval_accumulates_instead_of_sending);
     RUN_TEST(test_send_mouse_next_interval_sends_combined_delta);
